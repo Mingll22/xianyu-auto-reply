@@ -133,6 +133,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
   // 单个菜单项组件
   const NavItemComponent = ({ item, indent = false }: { item: NavItem; indent?: boolean }) => {
     const Icon = item.icon
+    const successAccent = item.accent === 'success'
     return (
       <NavLink
         to={item.path}
@@ -144,8 +145,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
             !showLabel && 'justify-center px-2',
             indent && showLabel && 'pl-9',
             isActive
-              ? 'bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+              ? successAccent ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-950/70 shadow-sm' : 'bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
+              : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )
         }
       >
@@ -161,6 +162,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
     const isExpanded = expandedGroups.has(group.key)
     const currentPath = location.pathname
     const isChildActive = group.children.some((child) => currentPath.startsWith(child.path))
+    const successAccent = group.accent === 'success'
 
     // 收缩模式下，点击图标展开子菜单或跳转到第一个子菜单
     if (!showLabel) {
@@ -172,8 +174,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
             className={cn(
               'flex items-center justify-center w-full px-2 py-2.5 rounded-md text-sm transition-all duration-150',
               isChildActive
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+                ? successAccent ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300' : 'bg-blue-600 text-white'
+                : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
             )}
           >
             <Icon className="w-4 h-4 flex-shrink-0" />
@@ -193,8 +195,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
                     cn(
                       'flex items-center gap-2 px-3 py-2 text-sm transition-colors',
                       isActive
-                        ? 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        ? successAccent ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/20 dark:text-emerald-300' : 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400'
+                        : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700'
                     )
                   }
                 >
@@ -215,8 +217,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
           className={cn(
             'flex items-center gap-3 w-full px-3 py-2.5 rounded-md text-sm transition-all duration-150',
             isChildActive
-              ? 'text-blue-600 dark:text-blue-400'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+              ? successAccent ? 'text-emerald-600 dark:text-emerald-400' : 'text-blue-600 dark:text-blue-400'
+              : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )}
         >
           <Icon className="w-4 h-4 flex-shrink-0" />

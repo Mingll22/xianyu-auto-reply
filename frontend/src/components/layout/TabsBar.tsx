@@ -27,6 +27,11 @@ interface TabsStore {
 
 // 路由标题映射
 const routeTitles: Record<string, string> = {
+  '/admin/agent/key': 'Key 与模型',
+  '/admin/agent/prompt': '提示词与工具',
+  '/admin/agent/status': '运行状态',
+  '/admin/agent/logs': '调用日志',
+  '/admin/agent/products': '商品查询',
   '/dashboard': '仪表盘',
   '/accounts': '账号管理',
   '/items': '商品管理',

@@ -77,8 +77,66 @@ export interface AgentProviderFailure {
   credential_version: number
 }
 
+export interface AgentLogPage<T> {
+  page: number
+  page_size: number
+  total: number
+  items: T[]
+}
+
+export interface AgentRunLog {
+  id: number
+  conversation_id: number
+  source_message_id: string
+  status: string
+  model: string
+  credential_version: number
+  provider_call_count: number
+  tool_call_count: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  error_code: string | null
+  error_message_summary: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+}
+
+export interface AgentProviderCallLog {
+  id: number
+  agent_run_id: number | null
+  model: string
+  request_type: string
+  success: boolean
+  http_status: number | null
+  error_type: string | null
+  error_code: string | null
+  latency_ms: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  total_tokens: number | null
+  tool_call_count: number
+  credential_version: number
+  started_at: string
+}
+
+export interface AgentToolCallLog {
+  id: number
+  agent_run_id: number
+  sequence_no: number
+  tool_name: string
+  success: boolean
+  error_code: string | null
+  latency_ms: number | null
+  created_at: string
+}
+
 export const getAgentSettings = () => get<AgentSettings>(ADMIN_SETTINGS_PREFIX)
 export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<AgentSettings>(ADMIN_SETTINGS_PREFIX, payload)
 export const testAgentSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/test`)
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
+export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?page=1&page_size=50`)
+export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
+export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)

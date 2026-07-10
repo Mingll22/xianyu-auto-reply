@@ -1,11 +1,13 @@
 import type React from 'react'
 import {
+  Activity,
   AlertTriangle,
   Ban,
   BarChart3,
   Bell,
   BellOff,
   BookOpen,
+  Bot,
   Database,
   FileText,
   Filter,
@@ -13,8 +15,10 @@ import {
   Image,
   Info,
   Key,
+  KeyRound,
   Layers,
   LayoutDashboard,
+  ListTree,
   LineChart,
   Link2,
   LogIn,
@@ -48,6 +52,7 @@ export interface NavItem {
   label: string
   path: string
   adminOnly?: boolean
+  accent?: 'success'
 }
 
 export interface NavGroup {
@@ -55,6 +60,7 @@ export interface NavGroup {
   icon: React.ElementType
   label: string
   adminOnly?: boolean
+  accent?: 'success'
   children: NavItem[]
 }
 
@@ -143,6 +149,16 @@ export const adminNavItems: NavEntry[] = [
   { key: 'settings', icon: Settings, label: '系统设置', path: '/settings', adminOnly: true },
   { key: 'admin-users', icon: UserCog, label: '用户管理', path: '/admin/users', adminOnly: true },
   {
+    key: 'agent-management', icon: Bot, label: 'Agent 管理', adminOnly: true, accent: 'success',
+    children: [
+      { key: 'agent-key-model', icon: KeyRound, label: 'Key 与模型', path: '/admin/agent/key', adminOnly: true, accent: 'success' },
+      { key: 'agent-prompt-tools', icon: ScrollText, label: '提示词与工具', path: '/admin/agent/prompt', adminOnly: true, accent: 'success' },
+      { key: 'agent-status', icon: Activity, label: '运行状态', path: '/admin/agent/status', adminOnly: true, accent: 'success' },
+      { key: 'agent-logs', icon: ListTree, label: '调用日志', path: '/admin/agent/logs', adminOnly: true, accent: 'success' },
+      { key: 'agent-products', icon: PackageSearch, label: '商品查询', path: '/admin/agent/products', adminOnly: true, accent: 'success' },
+    ],
+  },
+  {
     key: 'admin-logs',
     icon: ScrollText,
     label: '日志管理',
@@ -184,8 +200,8 @@ export const bottomNavItems: NavItem[] = [
   { key: 'about', icon: Info, label: '关于', path: '/about' },
 ]
 
-const hideableFirstLevelMenuOptions: FirstLevelMenuOption[] = [...mainNavItems, ...bottomNavItems]
-  .filter((entry) => !('adminOnly' in entry && entry.adminOnly))
+const hideableFirstLevelMenuOptions: FirstLevelMenuOption[] = [...mainNavItems, ...bottomNavItems, ...adminNavItems.filter((entry) => entry.key === 'agent-management')]
+  .filter((entry) => !('adminOnly' in entry && entry.adminOnly) || entry.key === 'agent-management')
   .map((entry) => ({ key: entry.key, label: entry.label }))
 
 function matchesPath(currentPath: string, targetPath: string): boolean {
@@ -219,7 +235,7 @@ export function getVisibleNavEntries(entries: NavEntry[], hiddenMenuKeys: string
     if (entry.adminOnly && !isAdmin) {
       return false
     }
-    if (!isAdmin && hiddenMenuKeys.includes(entry.key)) {
+    if (hiddenMenuKeys.includes(entry.key) && (!isAdmin || entry.key === 'agent-management')) {
       return false
     }
     return true
