@@ -20,7 +20,7 @@ import traceback
 from typing import Optional, List, Dict, Any
 from contextvars import ContextVar
 
-from sqlalchemy import select, text, exists, update
+from sqlalchemy import select, text, exists
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
@@ -586,18 +586,12 @@ class AutoReplyService:
                 pause_manager.pause_chat(chat_id, self.cookie_id)
                 # Agent 草稿不能在人工接管后继续被确认发送。
                 try:
-                    from common.agent.runtime import conversation_key
-                    from common.models import AgentConversation, AgentReplyDraft
+                    from common.agent.drafts import supersede_for_human_takeover
+                    from common.models import XYAccount
                     async with async_session_maker() as session:
-                        conversation = (await session.execute(select(AgentConversation).where(AgentConversation.conversation_key == conversation_key(self.cookie_id, chat_id, item_id)))).scalar_one_or_none()
-                        if conversation:
-                            conversation.status = "human_takeover"
-                            await session.execute(
-                                update(AgentReplyDraft).where(
-                                    AgentReplyDraft.conversation_id == conversation.id,
-                                    AgentReplyDraft.status.in_(["pending", "edited"]),
-                                ).values(status="superseded")
-                            )
+                        account = (await session.execute(select(XYAccount).where(XYAccount.account_id == self.cookie_id))).scalar_one_or_none()
+                        if account:
+                            await supersede_for_human_takeover(session, cookie_id=self.cookie_id, chat_id=chat_id, actor_user_id=account.owner_id)
                             await session.commit()
                 except Exception:
                     logger.warning(f"【{self.cookie_id}】人工接管草稿状态更新失败")
@@ -1122,15 +1116,28 @@ class AutoReplyService:
                 from common.services.agent_global_service import AgentGlobalSettingsService
                 agent_settings = await AgentGlobalSettingsService(session).get_or_create()
                 if agent_settings.enabled:
-                    from common.agent.runtime import AgentRuntime
-                    source_message_id = str((reply_trace or {}).get("source_message_id") or f"fallback:{chat_id}:{send_user_id}:{msg_time}")
-                    result = await AgentRuntime(session).generate(
+                    from common.agent.runtime import AgentRuntime, stable_source_message_id
+                    source_message_id = str((reply_trace or {}).get("source_message_id") or stable_source_message_id(
+                        cookie_id=self.cookie_id, chat_id=chat_id, item_id=item_id, sender_id=send_user_id,
+                        message_time=msg_time, content=send_message,
+                    ))
+                    runtime = AgentRuntime(session)
+                    await runtime.record_incoming_message(
                         cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
                         item_id=item_id, source_message_id=source_message_id, content=send_message,
                     )
+                    if agent_settings.trigger_mode == "incoming_draft":
+                        result = await runtime.generate(
+                            cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
+                            item_id=item_id, source_message_id=source_message_id, content=send_message,
+                        )
+                        await session.commit()
+                    else:
+                        result = None
+                        await session.commit()
                     if reply_trace is not None:
-                        reply_trace["process_status"] = "success" if result.status == "draft_pending" else "failed"
-                        reply_trace["decision_reason"] = "agent_draft_generated" if result.status == "draft_pending" else (result.error_code or "agent_failed")
+                        reply_trace["process_status"] = "success" if result is None or result.status == "draft_pending" else "failed"
+                        reply_trace["decision_reason"] = "agent_manual_waiting" if result is None else ("agent_draft_generated" if result.status == "draft_pending" else (result.error_code or "agent_failed"))
                         reply_trace["reply_strategy"] = "agent_draft"
                     # draft/auto 均安全降级为人工审批；本轮没有自动发送。
                     return None

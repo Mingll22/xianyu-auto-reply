@@ -24,7 +24,9 @@ class AgentSettingsUpdate(BaseModel):
     thinking_enabled: bool | None = None
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     system_prompt: str | None = Field(default=None, max_length=20000)
+    # 保留旧字段兼容历史配置，但运行时始终不会自动发送。
     reply_mode: Literal["draft", "auto"] | None = None
+    trigger_mode: Literal["manual", "incoming_draft"] | None = None
     max_tool_rounds: int | None = Field(default=None, ge=0, le=10)
     request_timeout_seconds: int | None = Field(default=None, ge=5, le=120)
     allowed_tools: list[str] | None = Field(default=None, max_length=len(DEFAULT_ALLOWED_TOOLS))
@@ -64,6 +66,7 @@ class AgentSettingsAdminResponse(BaseModel):
     reasoning_effort: str | None
     system_prompt: str
     reply_mode: str
+    trigger_mode: str
     max_tool_rounds: int
     request_timeout_seconds: int
     allowed_tools: list[str]
@@ -78,6 +81,7 @@ class AgentRuntimeStatusResponse(BaseModel):
     available: bool
     health_status: Literal["unconfigured", "unknown", "healthy", "degraded", "unavailable", "disabled"]
     default_model: str
+    trigger_mode: Literal["manual", "incoming_draft"]
 
 
 class HealthCheckSummary(BaseModel):

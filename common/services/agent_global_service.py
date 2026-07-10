@@ -110,6 +110,7 @@ class AgentGlobalSettingsService:
             default_model="deepseek-v4-flash",
             thinking_enabled=False,
             reply_mode="draft",
+            trigger_mode="manual",
             max_tool_rounds=3,
             request_timeout_seconds=30,
             allowed_tools_json=list(DEFAULT_ALLOWED_TOOLS),
@@ -144,6 +145,7 @@ class AgentGlobalSettingsService:
             "reasoning_effort": "reasoning_effort",
             "system_prompt": "system_prompt",
             "reply_mode": "reply_mode",
+            "trigger_mode": "trigger_mode",
             "max_tool_rounds": "max_tool_rounds",
             "request_timeout_seconds": "request_timeout_seconds",
         }
@@ -169,6 +171,7 @@ class AgentGlobalSettingsService:
             reasoning_effort=setting.reasoning_effort,
             system_prompt=setting.system_prompt,
             reply_mode=setting.reply_mode,
+            trigger_mode=setting.trigger_mode,
             max_tool_rounds=setting.max_tool_rounds,
             request_timeout_seconds=setting.request_timeout_seconds,
             allowed_tools=list(setting.allowed_tools_json or []),
@@ -512,6 +515,7 @@ async def get_agent_public_status(session: AsyncSession) -> AgentRuntimeStatusRe
         available=runtime.available,
         health_status=runtime.health_status,
         default_model=runtime.settings.default_model,
+        trigger_mode=runtime.settings.trigger_mode if runtime.settings.trigger_mode in {"manual", "incoming_draft"} else "manual",
     )
 
 

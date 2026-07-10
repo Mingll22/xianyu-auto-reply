@@ -26,6 +26,8 @@ class AgentGlobalSettings(Base):
     reasoning_effort: Mapped[str | None] = mapped_column(String(32), nullable=True)
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="")
     reply_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    # 触发策略独立于回复模式：所有 Agent 回复都必须经过人工确认。
+    trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
     max_tool_rounds: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     request_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     allowed_tools_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)

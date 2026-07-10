@@ -21,6 +21,7 @@ export interface AgentSettings {
   reasoning_effort: 'low' | 'medium' | 'high' | null
   system_prompt: string
   reply_mode: 'draft' | 'auto'
+  trigger_mode: 'manual' | 'incoming_draft'
   max_tool_rounds: number
   request_timeout_seconds: number
   allowed_tools: string[]

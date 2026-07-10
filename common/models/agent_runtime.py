@@ -77,13 +77,19 @@ class AgentToolCall(Base):
 
 class AgentReplyDraft(Base):
     __tablename__ = "xy_agent_reply_drafts"
-    __table_args__ = (Index("idx_ard_conversation_status", "conversation_id", "status"), Index("idx_ard_run", "agent_run_id"))
+    __table_args__ = (
+        UniqueConstraint("agent_run_id", name="uk_agent_draft_run"),
+        UniqueConstraint("send_idempotency_key", name="uk_agent_draft_send_idempotency"),
+        Index("idx_ard_conversation_status", "conversation_id", "status"),
+        Index("idx_ard_run", "agent_run_id"),
+    )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     agent_run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     conversation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     edited_content: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    send_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

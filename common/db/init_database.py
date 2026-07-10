@@ -1319,7 +1319,8 @@ class DatabaseInitializer:
                 thinking_enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否开启思考模式',
                 reasoning_effort VARCHAR(32) DEFAULT NULL COMMENT '推理强度',
                 system_prompt TEXT NOT NULL COMMENT '系统提示词',
-                reply_mode VARCHAR(32) NOT NULL DEFAULT 'draft' COMMENT 'draft或auto',
+                reply_mode VARCHAR(32) NOT NULL DEFAULT 'draft' COMMENT '历史兼容字段，运行时不自动发送',
+                trigger_mode VARCHAR(32) NOT NULL DEFAULT 'manual' COMMENT 'manual或incoming_draft',
                 max_tool_rounds INT NOT NULL DEFAULT 3 COMMENT '后续工具循环最大轮数',
                 request_timeout_seconds INT NOT NULL DEFAULT 30 COMMENT '请求超时秒数',
                 allowed_tools_json JSON NOT NULL COMMENT '允许的固定工具白名单',
@@ -1355,7 +1356,7 @@ class DatabaseInitializer:
             CREATE TABLE IF NOT EXISTS xy_agent_tool_calls (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, sequence_no BIGINT NOT NULL, tool_name VARCHAR(80) NOT NULL, arguments_json JSON NOT NULL, result_summary_json JSON NOT NULL, success TINYINT(1) NOT NULL, error_code VARCHAR(120) NULL, latency_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_tool_sequence (agent_run_id, sequence_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_reply_drafts": """
-            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_approval_actions": """
             CREATE TABLE IF NOT EXISTS xy_agent_approval_actions (id BIGINT AUTO_INCREMENT PRIMARY KEY, draft_id BIGINT NOT NULL, actor_user_id BIGINT NOT NULL, action VARCHAR(32) NOT NULL, before_content TEXT NULL, after_content TEXT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_aaa_draft_created (draft_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -1745,9 +1746,13 @@ class DatabaseInitializer:
     COLUMN_MIGRATIONS = {
         "xy_agent_global_settings": [
             ("active_credential_id", "BIGINT DEFAULT NULL COMMENT '当前生效凭据ID'", "credential_version"),
+            ("trigger_mode", "VARCHAR(32) NOT NULL DEFAULT 'manual' COMMENT 'manual或incoming_draft'", "reply_mode"),
         ],
         "xy_agent_runs": [
             ("run_source", "VARCHAR(32) NOT NULL DEFAULT 'message' COMMENT 'message或debug_console'", "status"),
+        ],
+        "xy_agent_reply_drafts": [
+            ("send_idempotency_key", "VARCHAR(128) DEFAULT NULL", "status"),
         ],
         "xy_agent_provider_call_logs": [
             ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
@@ -2201,6 +2206,32 @@ class DatabaseInitializer:
         logger.info("检查索引迁移...")
         
         async with async_engine.begin() as conn:
+            # Agent 草稿的最终幂等保障。Redis 仅用于缩小并发窗口，发送与建稿均以
+            # 数据库唯一约束为准；历史重复数据不自动删除，改为跳过并留给人工审计。
+            for index_name, columns in (
+                ("uk_agent_draft_run", "agent_run_id"),
+                ("uk_agent_draft_send_idempotency", "send_idempotency_key"),
+            ):
+                try:
+                    exists = (await conn.execute(text("""
+                        SELECT COUNT(*) FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                          AND TABLE_NAME = 'xy_agent_reply_drafts'
+                          AND INDEX_NAME = :index_name
+                    """), {"index_name": index_name})).scalar() > 0
+                    if not exists:
+                        duplicates = (await conn.execute(text(
+                            f"SELECT COUNT(*) FROM (SELECT {columns} FROM xy_agent_reply_drafts "
+                            f"WHERE {columns} IS NOT NULL GROUP BY {columns} HAVING COUNT(*) > 1) AS dup"
+                        ))).scalar() or 0
+                        if duplicates:
+                            logger.warning("✗ xy_agent_reply_drafts 存在 %s 组重复 %s，未自动删除历史数据，跳过 %s", duplicates, columns, index_name)
+                        else:
+                            await conn.execute(text(f"ALTER TABLE xy_agent_reply_drafts ADD UNIQUE KEY {index_name} ({columns})"))
+                            logger.info("✓ xy_agent_reply_drafts: 创建 %s", index_name)
+                except Exception as e:
+                    logger.warning("✗ xy_agent_reply_drafts %s 迁移失败: %s", index_name, e)
+
             try:
                 # xy_card_item_relations: 将旧的 uk_card_item(card_id, item_id) 替换为 uk_card_item_dock(card_id, item_id, dock_record_id)
                 # 检查旧索引是否存在

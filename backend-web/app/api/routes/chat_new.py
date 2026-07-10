@@ -419,6 +419,7 @@ async def send_message(
     account_id: str,
     req: SendMessageRequest,
     current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db_session),
 ):
     """
     发送文本消息
@@ -428,6 +429,9 @@ async def send_message(
         req: 包含 cid（会话ID）、toUserId（对方用户ID）、text（消息内容）
     """
     try:
+        account = await _get_owned_chat_account(account_id, current_user, db)
+        if not account or account.status != "active":
+            return ApiResponse(success=False, message="账号不存在、已停用或无权操作")
         manager = get_im_session_manager()
         client = manager.clients.get(account_id)
         if not client or not client.is_connected:
@@ -441,6 +445,11 @@ async def send_message(
             to_user_id=req.toUserId,
             text=req.text,
         )
+        # 在线聊天使用独立 IM 客户端，不一定能被自动回复 websocket 看见；
+        # 成功人工发送后在同一事务中显式使待审批草稿失效。
+        from common.agent.drafts import supersede_for_human_takeover
+        await supersede_for_human_takeover(db, cookie_id=account_id, chat_id=req.cid, actor_user_id=current_user.id)
+        await db.commit()
         logger.info(
             f"【{account_id}】发送消息到 {req.toUserId}: {req.text[:50]}"
         )

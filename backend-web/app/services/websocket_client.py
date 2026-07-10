@@ -99,7 +99,7 @@ class WebSocketServiceClient:
             logger.error(f"查询账号任务状态失败: {account_id}, 错误: {e}")
             return {"success": False, "message": f"查询账号任务状态失败: {str(e)}"}
 
-    async def send_message(self, account_id: str, chat_id: str, content: str, message_type: str = "text") -> dict:
+    async def send_message(self, account_id: str, chat_id: str, content: str, message_type: str = "text", wait_result: bool = False) -> dict:
         """发送消息
         
         Args:
@@ -115,8 +115,9 @@ class WebSocketServiceClient:
         try:
             response = await self.http_client.post(url, json={
                 "chat_id": chat_id,
-                "content": content,
-                "message_type": message_type
+                # websocket 内部 API 的稳定契约为 message；旧 content 字段从未被消费。
+                "message": content,
+                "wait_result": wait_result,
             })
             return response
         except Exception as e:

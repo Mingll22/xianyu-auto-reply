@@ -1,11 +1,11 @@
 from __future__ import annotations
-import asyncio, json, time, uuid
+import asyncio, hashlib, json, time, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
 from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall
@@ -31,6 +31,11 @@ class AgentRunResult:
 def conversation_key(cookie_id: str, chat_id: str, item_id: str|None) -> str: return f"{cookie_id}:{chat_id}:{item_id or ''}"
 def idempotency_key(cookie_id: str, chat_id: str, item_id: str|None, source_message_id: str) -> str: return f"agent:{conversation_key(cookie_id, chat_id, item_id)}:{source_message_id}"
 
+def stable_source_message_id(*, cookie_id: str, chat_id: str, item_id: str | None, sender_id: str, message_time: str | None, content: str) -> str:
+    """没有平台消息 ID 时的稳定兜底键，绝不使用当前时间制造重复 Run。"""
+    raw = "\x1f".join((cookie_id, chat_id, item_id or "", sender_id, message_time or "", content.strip()))
+    return f"fallback:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:48]}"
+
 class AgentConversationLock:
     def __init__(self, cookie_id:str, chat_id:str, item_id:str|None): self.key=f"agent:conversation-lock:{cookie_id}:{chat_id}:{item_id or ''}"; self.token=str(uuid.uuid4()); self.locked=False
     async def acquire(self) -> bool:
@@ -45,6 +50,22 @@ class AgentRuntime:
         key=conversation_key(cookie_id,chat_id,item_id); result=await self.session.execute(select(AgentConversation).where(AgentConversation.conversation_key==key)); conv=result.scalar_one_or_none()
         if not conv:
             conv=AgentConversation(conversation_key=key,cookie_id=cookie_id,chat_id=chat_id,buyer_id=buyer_id,item_id=item_id or ""); self.session.add(conv); await self.session.flush()
+        return conv
+
+    async def record_incoming_message(self, *, cookie_id: str, chat_id: str, buyer_id: str | None, item_id: str | None, source_message_id: str, content: str) -> AgentConversation:
+        """保存真实买家消息，manual 模式只保存而不启动 Provider。"""
+        conv = await self._conversation(cookie_id, chat_id, buyer_id, item_id)
+        exists = (await self.session.execute(select(AgentConversationMessage.id).where(
+            AgentConversationMessage.conversation_id == conv.id,
+            AgentConversationMessage.source_message_id == source_message_id,
+        ))).scalar_one_or_none()
+        if exists is None:
+            self.session.add(AgentConversationMessage(
+                conversation_id=conv.id, source_message_id=source_message_id, role="user",
+                content=content[:2000], message_type="text",
+            ))
+            conv.last_message_at = utc_now()
+            await self.session.flush()
         return conv
     async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str]):
         started=time.perf_counter(); success=False; code=None; summary:dict[str,Any]={}
@@ -97,7 +118,11 @@ class AgentRuntime:
             existing=(await self.session.execute(select(AgentRun).where(AgentRun.idempotency_key==key))).scalar_one_or_none()
             if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
             run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=settings.default_model,credential_version=credential.credential_version,started_at=utc_now()); self.session.add(run); await self.session.flush()
-            self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
+            message_row=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id,AgentConversationMessage.source_message_id==source_message_id))).scalar_one_or_none()
+            if message_row is None:
+                self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
+            elif message_row.agent_run_id is None:
+                message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
             history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
@@ -124,7 +149,7 @@ class AgentRuntime:
                     except Exception: args={}; result,ok,code=({"error":"参数不合法"},False,"TOOL_ARGUMENT_VALIDATION_FAILED")
                     else: result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
                     run.tool_call_count+=1; messages.append({"role":"tool","tool_call_id":call.get("id",""),"content":json.dumps(result,ensure_ascii=False)[:8192]})
-                    if debug and not ok:
+                    if not ok:
                         run.status="tool_failed";run.error_code=code;break
                 if run.status == "tool_failed": break
             else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
