@@ -139,3 +139,72 @@ class AgentProviderFailureResponse(BaseModel):
     latency_ms: int | None
     request_type: str
     credential_version: int
+
+
+class AgentRunLogResponse(BaseModel):
+    id: int
+    conversation_id: int
+    source_message_id: str
+    status: str
+    model: str
+    credential_version: int
+    provider_call_count: int
+    tool_call_count: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    error_code: str | None
+    error_message_summary: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+
+
+class AgentProviderCallLogResponse(BaseModel):
+    id: int
+    agent_run_id: int | None
+    model: str
+    request_type: str
+    success: bool
+    http_status: int | None
+    error_type: str | None
+    error_code: str | None
+    latency_ms: int | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    tool_call_count: int
+    credential_version: int
+    started_at: datetime
+
+
+class AgentToolCallLogResponse(BaseModel):
+    id: int
+    agent_run_id: int
+    sequence_no: int
+    tool_name: str
+    success: bool
+    error_code: str | None
+    latency_ms: int | None
+    created_at: datetime
+
+
+class AgentRunLogPageResponse(BaseModel):
+    page: int
+    page_size: int
+    total: int
+    items: list[AgentRunLogResponse]
+
+
+class AgentProviderCallLogPageResponse(BaseModel):
+    page: int
+    page_size: int
+    total: int
+    items: list[AgentProviderCallLogResponse]
+
+
+class AgentToolCallLogPageResponse(BaseModel):
+    page: int
+    page_size: int
+    total: int
+    items: list[AgentToolCallLogResponse]

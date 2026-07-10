@@ -1,19 +1,27 @@
 """管理员全局 Agent 配置与可观测性 API。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import User
+from common.models import AgentProviderCallLog, AgentRun, AgentToolCall, User
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
     AgentProviderFailureResponse,
+    AgentProviderCallLogPageResponse,
+    AgentProviderCallLogResponse,
+    AgentRunLogPageResponse,
+    AgentRunLogResponse,
     AgentRuntimeStatusResponse,
     AgentSettingsAdminResponse,
     AgentSettingsUpdate,
+    AgentToolCallLogPageResponse,
+    AgentToolCallLogResponse,
 )
 from common.schemas.common import ApiResponse
 from common.services.agent_global_service import (
@@ -94,6 +102,50 @@ async def get_agent_observability_failures(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> list[AgentProviderFailureResponse]:
     return await AgentObservabilityService(session).failures(limit)
+
+
+def _page_offset(page: int, page_size: int) -> int:
+    return (page - 1) * page_size
+
+
+@admin_observability_router.get("/runs", response_model=AgentRunLogPageResponse)
+async def get_agent_runs(
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), start_time: datetime | None = None, end_time: datetime | None = None,
+    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+) -> AgentRunLogPageResponse:
+    conditions = [AgentRun.status == status] if status else []
+    if model: conditions.append(AgentRun.model == model)
+    if start_time: conditions.append(AgentRun.created_at >= start_time)
+    if end_time: conditions.append(AgentRun.created_at <= end_time)
+    total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
+    rows = (await session.execute(select(AgentRun).where(*conditions).order_by(AgentRun.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
+    return AgentRunLogPageResponse(page=page, page_size=page_size, total=total, items=[AgentRunLogResponse.model_validate(row, from_attributes=True) for row in rows])
+
+
+@admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)
+async def get_agent_provider_calls(
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), start_time: datetime | None = None, end_time: datetime | None = None,
+    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+) -> AgentProviderCallLogPageResponse:
+    conditions = [AgentProviderCallLog.model == model] if model else []
+    if start_time: conditions.append(AgentProviderCallLog.started_at >= start_time)
+    if end_time: conditions.append(AgentProviderCallLog.started_at <= end_time)
+    total = (await session.execute(select(func.count()).select_from(AgentProviderCallLog).where(*conditions))).scalar_one()
+    rows = (await session.execute(select(AgentProviderCallLog).where(*conditions).order_by(AgentProviderCallLog.started_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
+    return AgentProviderCallLogPageResponse(page=page, page_size=page_size, total=total, items=[AgentProviderCallLogResponse.model_validate(row, from_attributes=True) for row in rows])
+
+
+@admin_observability_router.get("/tool-calls", response_model=AgentToolCallLogPageResponse)
+async def get_agent_tool_calls(
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), start_time: datetime | None = None, end_time: datetime | None = None,
+    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+) -> AgentToolCallLogPageResponse:
+    conditions = [AgentToolCall.tool_name == tool_name] if tool_name else []
+    if start_time: conditions.append(AgentToolCall.created_at >= start_time)
+    if end_time: conditions.append(AgentToolCall.created_at <= end_time)
+    total = (await session.execute(select(func.count()).select_from(AgentToolCall).where(*conditions))).scalar_one()
+    rows = (await session.execute(select(AgentToolCall).where(*conditions).order_by(AgentToolCall.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
+    return AgentToolCallLogPageResponse(page=page, page_size=page_size, total=total, items=[AgentToolCallLogResponse.model_validate(row, from_attributes=True) for row in rows])
 
 
 @status_router.get("/status", response_model=AgentRuntimeStatusResponse)
