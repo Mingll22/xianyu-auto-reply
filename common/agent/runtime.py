@@ -26,7 +26,7 @@ TOOL_SCHEMAS = [{"type":"function","function":{"name":name,"description":"查询
 
 @dataclass
 class AgentRunResult:
-    run_id: int|None; status: str; reply_text: str|None=None; provider_call_count:int=0; tool_call_count:int=0; prompt_tokens:int=0; completion_tokens:int=0; total_tokens:int=0; error_code:str|None=None; history_message_count:int=0; allowed_tool_count:int=0; elapsed_ms:int=0
+    run_id: int|None; status: str; reply_text: str|None=None; provider_call_count:int=0; tool_call_count:int=0; prompt_tokens:int=0; completion_tokens:int=0; total_tokens:int=0; error_code:str|None=None; history_message_count:int=0; allowed_tool_count:int=0; elapsed_ms:int=0; item_attached:bool=False
 
 def conversation_key(cookie_id: str, chat_id: str, item_id: str|None) -> str: return f"{cookie_id}:{chat_id}:{item_id or ''}"
 def idempotency_key(cookie_id: str, chat_id: str, item_id: str|None, source_message_id: str) -> str: return f"agent:{conversation_key(cookie_id, chat_id, item_id)}:{source_message_id}"
@@ -123,5 +123,5 @@ class AgentRuntime:
                 if run.status == "tool_failed": break
             else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             if run.status=="running":run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
-            run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000))
+            run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))
         finally: await lock.release()

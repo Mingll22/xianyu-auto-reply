@@ -98,6 +98,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert result.provider_call_count == 2
     assert result.tool_call_count == 1
     assert result.total_tokens == 34
+    assert result.item_attached is True
     assert provider_credentials == [credential, credential]
     assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
     assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]

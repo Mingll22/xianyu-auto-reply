@@ -72,7 +72,7 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     if not result.run_id:
         trace.append(_trace_event(2, "run_failed", "failed", "Run 失败", result.error_code or "调试任务未执行", result.elapsed_ms))
         return trace
-    trace.append(_trace_event(2, "context_built", "success", "上下文构建", "已加载当前调试会话的有限历史。", None, history_message_count=result.history_message_count, item_attached=False, allowed_tool_count=result.allowed_tool_count))
+    trace.append(_trace_event(2, "context_built", "success", "上下文构建", "已加载当前调试会话的有限历史。", None, history_message_count=result.history_message_count, item_attached=result.item_attached, allowed_tool_count=result.allowed_tool_count))
     calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
     sequence = 3
     for index, call in enumerate(calls, 1):
