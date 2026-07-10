@@ -1,0 +1,26 @@
+"""Debug history response helpers must remain privacy-safe and deterministic."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.api.routes.agent import _debug_title, _historical_trace_event
+
+
+def test_debug_history_title_normalizes_and_bounds_first_user_message():
+    assert _debug_title("  Wilson\n网球拍  ") == "Wilson 网球拍"
+    assert _debug_title(None) == "未命名调试会话"
+    assert _debug_title("测" * 31) == f"{'测' * 30}…"
+
+
+def test_historical_trace_keeps_only_safe_whitelisted_fields():
+    event = _historical_trace_event(
+        3, "provider_call", "success", "Provider 调用", "模型调用完成", "2026-07-10T00:00:00Z",
+        provider_call_index=1, prompt_tokens=12,
+        api_key="must-not-leak", Authorization="must-not-leak", reasoning_content="must-not-leak",
+        raw_json={"must": "not leak"}, request={"must": "not leak"},
+    )
+    assert event["provider_call_index"] == 1
+    assert event["prompt_tokens"] == 12
+    assert not {"api_key", "Authorization", "reasoning_content", "raw_json", "request"} & set(event)

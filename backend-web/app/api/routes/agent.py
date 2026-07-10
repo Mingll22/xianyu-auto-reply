@@ -51,10 +51,19 @@ class DebugRunPayload(BaseModel):
     item_id: str | None = Field(default=None, max_length=80)
 
 
+_TRACE_EXTRA_FIELDS = frozenset({
+    "history_message_count", "item_attached", "allowed_tool_count",
+    "provider_call_index", "model", "finish_reason", "prompt_tokens",
+    "completion_tokens", "total_tokens", "success", "http_status",
+    "tool_name", "arguments_summary", "result_count", "error_code",
+    "sequence_no", "credential_name", "credential_version",
+})
+
+
 def _trace_event(sequence: int, type: str, status: str, title: str, summary: str, latency_ms: int | None = None, **extra: object) -> dict:
     """调试台只返回字段白名单；永不透传异常、请求、响应或工具原始结果。"""
     event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": datetime.now().astimezone().isoformat()}
-    event.update({key: value for key, value in extra.items() if value is not None})
+    event.update({key: value for key, value in extra.items() if key in _TRACE_EXTRA_FIELDS and value is not None})
     return event
 
 
@@ -79,7 +88,7 @@ def _debug_title(value: str | None) -> str:
 
 def _historical_trace_event(sequence: int, type: str, status: str, title: str, summary: str, created_at, latency_ms: int | None = None, **extra: object) -> dict:
     event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": created_at}
-    event.update({key: value for key, value in extra.items() if value is not None})
+    event.update({key: value for key, value in extra.items() if key in _TRACE_EXTRA_FIELDS and value is not None})
     return event
 
 
