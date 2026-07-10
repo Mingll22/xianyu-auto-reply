@@ -75,7 +75,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     async def conversation(*_args):
         return SimpleNamespace(id=100)
 
-    async def provider(_settings, used_credential, _messages):
+    async def provider(_settings, used_credential, _messages, **_kwargs):
         provider_credentials.append(used_credential)
         return calls.pop(0)
 
@@ -153,7 +153,10 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     async def get_settings(_self): return settings
     async def resolve(_session, _settings): return credential, None
     async def conversation(*_args): return SimpleNamespace(id=101)
-    async def provider(*_args): return provider_responses.pop(0)
+    provider_tools_enabled = []
+    async def provider(*_args, **kwargs):
+        provider_tools_enabled.append(kwargs["tools_enabled"])
+        return provider_responses.pop(0)
     async def tool(*_args):
         nonlocal tool_calls
         tool_calls += 1
@@ -169,6 +172,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     assert result.status == "generated"
     assert result.provider_call_count == 2
     assert tool_calls == 1
+    assert provider_tools_enabled == [True, False]
 
 def test_debug_conversation_key_is_admin_session_and_item_scoped():
     key = conversation_key("debug:77", "123e4567-e89b-12d3-a456-426614174000", "item-a")

@@ -63,10 +63,12 @@ class AgentRuntime:
         except Exception: payload={"error":"工具执行失败"}; code="TOOL_EXECUTION_FAILED"
         self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary or {"error":code},success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush(); return payload,success,code
-    async def _call_provider(self,settings,credential,messages):
+    async def _call_provider(self,settings,credential,messages, *, tools_enabled: bool = True):
         timeout=aiohttp.ClientTimeout(total=min(max(settings.request_timeout_seconds, 5), 120)); started=utc_now(); timer=time.perf_counter(); status=None
         try:
-            payload={"model":settings.default_model,"messages":messages,"tools":TOOL_SCHEMAS,"tool_choice":"auto","stream":False}
+            payload={"model":settings.default_model,"messages":messages,"stream":False}
+            if tools_enabled:
+                payload.update({"tools":TOOL_SCHEMAS,"tool_choice":"auto"})
             async with aiohttp.ClientSession(timeout=timeout) as client:
                 async with client.post(settings.base_url.rstrip('/')+"/chat/completions",json=payload,headers={"Authorization":f"Bearer {credential.api_key}","Content-Type":"application/json"}) as response:
                     status=response.status; body=await response.json(content_type=None)
@@ -102,7 +104,7 @@ class AgentRuntime:
             max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
             for round_no in range(max_tool_rounds + 1):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
-                message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages,tools_enabled=round_no < max_tool_rounds); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                 await AgentProviderCallRecorder(self.session).record(settings,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []))
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
