@@ -1,0 +1,135 @@
+# 本地二次开发 override：与 docker-compose.yml 合并使用，绝不改变生产启动方式。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  backend-web:
+    # 复用现有生产镜像中的已安装依赖和浏览器，避免开发启动再次下载 Chromium。
+    build: !reset null
+    image: xianyu-auto-reply-backend-web:latest
+    restart: "no"
+    environment:
+      ENVIRONMENT: development
+      PYTHONDONTWRITEBYTECODE: "1"
+      AUTO_START_CRAWL_JOBS: "false"
+      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
+      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - uvicorn
+      - main:app
+      - --app-dir
+      - /app/backend-web
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8089"
+      - --reload
+      - --reload-dir
+      - /app/backend-web
+      - --reload-dir
+      - /app/common
+      - --log-level
+      - info
+    volumes: !override
+      - backend_web_logs:/app/backend-web/logs
+      - static-files:/app/static
+      - backup-files:/app/backups
+      # 日志卷位于源码目录下方，父挂载必须可写才能让 Docker 安装该子挂载。
+      # PYTHONDONTWRITEBYTECODE 避免解释器把 pyc 写回宿主机源码。
+      - ./backend-web:/app/backend-web
+      - ./common:/app/common:ro
+
+  websocket:
+    # --reload 只保留一个子进程运行 lifespan；父进程仅监视文件，不建立闲鱼连接。
+    build: !reset null
+    image: xianyu-auto-reply-websocket:latest
+    restart: "no"
+    environment:
+      ENVIRONMENT: development
+      PYTHONDONTWRITEBYTECODE: "1"
+    command:
+      - uvicorn
+      - main:app
+      - --app-dir
+      - /app/websocket
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8090"
+      - --reload
+      - --reload-dir
+      - /app/websocket
+      - --reload-dir
+      - /app/common
+      - --log-level
+      - info
+    volumes: !override
+      - websocket_logs:/app/websocket/logs
+      - static-files:/app/static
+      - browser_data:/app/browser_data
+      - ./websocket:/app/websocket
+      - ./common:/app/common:ro
+
+  scheduler:
+    # Uvicorn reloader 父进程不执行 lifespan；每次只会有一个 scheduler 工作进程。
+    build: !reset null
+    image: xianyu-auto-reply-scheduler:latest
+    restart: "no"
+    environment:
+      ENVIRONMENT: development
+      PYTHONDONTWRITEBYTECODE: "1"
+      SCHEDULER_DEV_HEALTH_ONLY: "true"
+      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
+      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - uvicorn
+      - main:app
+      - --app-dir
+      - /app/scheduler
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8091"
+      - --reload
+      - --reload-dir
+      - /app/scheduler
+      - --reload-dir
+      - /app/common
+      - --log-level
+      - info
+    volumes: !override
+      - scheduler_logs:/app/scheduler/logs
+      - static-files:/app/static:ro
+      - backup-files:/app/backups
+      - ./scheduler:/app/scheduler
+      - ./common:/app/common:ro
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile.dev
+    restart: "no"
+    environment:
+      CHOKIDAR_USEPOLLING: "true"
+      CHOKIDAR_INTERVAL: "500"
+      VITE_API_PROXY_TARGET: http://backend-web:8089
+      TZ: Asia/Shanghai
+    command:
+      - sh
+      - -c
+      - |
+        if [ ! -x node_modules/.bin/vite ]; then
+          npm ci --no-audit --no-fund
+        fi
+        exec npm run dev
+    ports: !override
+      - "${FRONTEND_PORT:-9000}:9000"
+    volumes: !override
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+
+volumes:
+  frontend_node_modules:
+    driver: local

@@ -48,16 +48,21 @@ export default defineConfig({
       'xy.zhinianboke.com',
       'xy-back.zhinianboke.com'
     ],
+    watch: {
+      // WSL / Docker Desktop 的 bind mount 事件偶有丢失；开发 Compose 会显式开启轮询。
+      usePolling: process.env.CHOKIDAR_USEPOLLING === 'true',
+      interval: Number(process.env.CHOKIDAR_INTERVAL || 500),
+    },
     proxy: {
       // 所有 API 请求统一代理到后端（含WebSocket升级）
       '/api': {
-        target: 'http://localhost:8089',
+        target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:8089',
         changeOrigin: true,
         ws: true,
       },
       // 静态文件代理到后端（包含上传的图片）
       '/static': {
-        target: 'http://localhost:8089',
+        target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:8089',
         changeOrigin: true,
       },
     },
