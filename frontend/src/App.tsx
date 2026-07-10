@@ -97,7 +97,7 @@ const CloseNoticeBatches = React.lazy(() => import('@/pages/closeNoticeLogs/Clos
 const CloseNoticeBatchDetailPage = React.lazy(() => import('@/pages/closeNoticeLogs/CloseNoticeBatchDetail').then(m => ({ default: m.CloseNoticeBatchDetailPage })))
 const RedFlowerBatches = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatches').then(m => ({ default: m.RedFlowerBatches })))
 const RedFlowerBatchDetailPage = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatchDetail').then(m => ({ default: m.RedFlowerBatchDetailPage })))
-const AgentKeyModelPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentKeyModelPage })))
+const AgentKeyModelPage = React.lazy(() => import('@/pages/agent/AgentCredentialPage').then(m => ({ default: m.AgentCredentialPage })))
 const AgentPromptToolsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentPromptToolsPage })))
 const AgentStatusPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentStatusPage })))
 const AgentLogsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentLogsPage })))

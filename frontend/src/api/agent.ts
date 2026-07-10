@@ -12,8 +12,10 @@ export interface AgentSettings {
   enabled: boolean
   provider_preset: 'deepseek_official'
   base_url: string
-  api_key: string
-  credential_version: number
+  active_credential_id: number | null
+  // 兼容旧页面的临时字段；后端不返回、也不用于保存。
+  api_key?: string
+  credential_version?: number
   default_model: string
   thinking_enabled: boolean
   reasoning_effort: 'low' | 'medium' | 'high' | null
@@ -26,6 +28,8 @@ export interface AgentSettings {
   created_at: string
   updated_at: string
 }
+export interface AgentCredential { id:number; name:string; masked_key:string; enabled:boolean; active:boolean; credential_version:number; last_test_status:string|null; last_test_at:string|null; last_success_at:string|null }
+export interface AgentCredentialDetail extends AgentCredential { api_key:string }
 
 export interface HealthCheckSummary {
   service_type: string
@@ -137,6 +141,13 @@ export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<Agen
 export const testAgentSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/test`)
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
+export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)
+export const getAgentCredential = (id:number) => get<AgentCredentialDetail>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}`)
+export const createAgentCredential = (payload:{name:string;api_key:string;enabled:boolean}) => post<AgentCredential>(`${ADMIN_SETTINGS_PREFIX}/credentials`,payload)
+export const updateAgentCredential = (id:number,payload:Partial<{name:string;api_key:string;enabled:boolean}>) => put<AgentCredential>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}`,payload)
+export const deleteAgentCredential = (id:number) => import('@/utils/request').then(({del})=>del<void>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}`))
+export const activateAgentCredential = (id:number) => post<AgentCredential>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/activate`)
+export const testAgentCredential = (id:number) => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/test`)
 export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?page=1&page_size=50`)
 export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
