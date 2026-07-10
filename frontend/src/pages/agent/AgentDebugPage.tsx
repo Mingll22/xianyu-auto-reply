@@ -1,25 +1,32 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Bot, Eraser, Loader2, Plus, SendHorizontal, ShieldCheck } from 'lucide-react'
-import { deleteAgentDebugSession, getAgentCredentials, getAgentMetrics, getAgentSettings, runAgentDebug, type AgentCredential, type AgentMetrics, type AgentSettings, type DebugRunResult } from '@/api/agent'
+import { deleteAgentDebugSession, getAgentCredentials, getAgentDebugSession, getAgentMetrics, getAgentSettings, runAgentDebug, type AgentCredential, type AgentMetrics, type AgentSettings, type DebugRunResult } from '@/api/agent'
 import { getApiErrorMessage } from '@/utils/apiError'
 
 const quickQuestions = ['帮我查一下有没有 Wilson 的网球拍，大概多少钱？', '便宜一点的还有吗？', '这个商品还有多少库存？', '这个价格还能便宜吗？', '可以保证明天发货吗？']
+const lastSessionStorageKey = 'agent-debug:last-session-id'
 const card = 'rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-800'
 const field = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-500 dark:border-slate-600 dark:bg-slate-900'
 
 export function AgentDebugPage() {
   const [settings, setSettings] = useState<AgentSettings | null>(null); const [credentials, setCredentials] = useState<AgentCredential[]>([]); const [metrics, setMetrics] = useState<AgentMetrics | null>(null)
-  const [sessionId, setSessionId] = useState<string | null>(null); const [messages, setMessages] = useState<Array<{ role:'user'|'assistant'; content:string }>>([]); const [input, setInput] = useState(''); const [last, setLast] = useState<DebugRunResult | null>(null); const [loading, setLoading] = useState(false); const [error, setError] = useState<string | null>(null)
+  const [sessionId, setSessionId] = useState<string | null>(() => localStorage.getItem(lastSessionStorageKey)); const [messages, setMessages] = useState<Array<{ role:'user'|'assistant'; content:string }>>([]); const [input, setInput] = useState(''); const [last, setLast] = useState<DebugRunResult | null>(null); const [loading, setLoading] = useState(false); const [error, setError] = useState<string | null>(null)
   const loadStatus = useCallback(async () => { try { const [s, c, m] = await Promise.all([getAgentSettings(), getAgentCredentials(), getAgentMetrics('24h')]); setSettings(s); setCredentials(c); setMetrics(m) } catch (e) { setError(getApiErrorMessage(e, '无法加载调试台状态')) } }, [])
   useEffect(() => { void loadStatus() }, [loadStatus])
+  useEffect(() => {
+    if (!sessionId) return
+    void getAgentDebugSession(sessionId)
+      .then(session => setMessages(session.messages.filter(message => message.role === 'user' || message.role === 'assistant').map(message => ({ role: message.role, content: message.content }))))
+      .catch(() => { localStorage.removeItem(lastSessionStorageKey); setSessionId(null) })
+  }, [sessionId])
   const active = credentials.find(item => item.active)
-  const createSession = () => { setSessionId(null); setMessages([]); setLast(null); setInput(''); setError(null) }
+  const createSession = () => { localStorage.removeItem(lastSessionStorageKey); setSessionId(null); setMessages([]); setLast(null); setInput(''); setError(null) }
   const clearSession = async () => { try { if (sessionId) await deleteAgentDebugSession(sessionId); createSession() } catch (e) { setError(getApiErrorMessage(e, '清空会话失败')) } }
   const send = async (message = input) => {
     const content = message.trim(); if (!content || loading) return
     setLoading(true); setError(null); setMessages(rows => [...rows, { role: 'user', content }]); setInput('')
     try {
-      const result = await runAgentDebug({ session_id: sessionId || undefined, message: content }); setSessionId(result.run_id ? result.session_id : null); setLast(result)
+      const result = await runAgentDebug({ session_id: sessionId || undefined, message: content }); const nextSessionId = result.run_id ? result.session_id : null; setSessionId(nextSessionId); if (nextSessionId) localStorage.setItem(lastSessionStorageKey, nextSessionId); setLast(result)
       if (result.reply_text) setMessages(rows => [...rows, { role: 'assistant', content: result.reply_text! }])
       if (result.status !== 'generated') setError(result.trace.at(-1)?.summary || '调试运行未生成回复')
     } catch (e) { setError(getApiErrorMessage(e, '调试运行失败')); setMessages(rows => rows.slice(0, -1)) } finally { setLoading(false) }
