@@ -157,6 +157,8 @@ export interface DebugTraceEvent {
   result_count?: number
   success?: boolean
   error_code?: string
+  query?: string
+  top_matches?: Array<{ product_id:string; title:string; brand:string|null; category_path:string|null; reference_price:string|number|null; reported_quantity:string|number|null }>
   history_message_count?: number
   item_attached?: boolean
   allowed_tool_count?: number

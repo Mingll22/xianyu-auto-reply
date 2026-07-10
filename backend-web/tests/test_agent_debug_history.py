@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.api.routes.agent import _debug_title, _historical_trace_event
+from app.api.routes.agent import _debug_title, _historical_trace_event, _safe_product_grounding
 
 
 def test_debug_history_title_normalizes_and_bounds_first_user_message():
@@ -24,3 +24,15 @@ def test_historical_trace_keeps_only_safe_whitelisted_fields():
     assert event["provider_call_index"] == 1
     assert event["prompt_tokens"] == 12
     assert not {"api_key", "Authorization", "reasoning_content", "raw_json", "request"} & set(event)
+
+
+def test_product_grounding_projects_only_safe_fields():
+    query, matches = _safe_product_grounding({
+        "query": "Clash V3", "top_matches": [{
+            "product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson",
+            "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5,
+            "raw_json": {"secret": 1}, "cost": 1, "barcode": "private",
+        }],
+    })
+    assert query == "Clash V3"
+    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5}]

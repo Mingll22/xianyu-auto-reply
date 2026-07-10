@@ -57,6 +57,7 @@ _TRACE_EXTRA_FIELDS = frozenset({
     "completion_tokens", "total_tokens", "success", "http_status",
     "tool_name", "arguments_summary", "result_count", "error_code",
     "sequence_no", "credential_name", "credential_version",
+    "query", "top_matches",
 })
 
 
@@ -90,6 +91,22 @@ def _historical_trace_event(sequence: int, type: str, status: str, title: str, s
     event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": created_at}
     event.update({key: value for key, value in extra.items() if key in _TRACE_EXTRA_FIELDS and value is not None})
     return event
+
+
+def _safe_product_grounding(summary: object) -> tuple[str | None, list[dict]]:
+    """防御性投影持久化 JSON；历史异常字段也不能穿透到调试页面。"""
+    data = summary if isinstance(summary, dict) else {}
+    query = data.get("query")
+    matches = data.get("top_matches")
+    safe = []
+    if isinstance(matches, list):
+        for row in matches[:5]:
+            if not isinstance(row, dict):
+                continue
+            safe.append({key: row.get(key) for key in (
+                "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
+            )})
+    return (str(query)[:100] if isinstance(query, str) else None, safe)
 
 
 @debug_router.get("/sessions")
@@ -129,8 +146,9 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
         sequence += 1
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == result.run_id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
     for call in tools:
-        result_count = call.result_summary_json.get("result_count") if isinstance(call.result_summary_json, dict) else None
-        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=result_count or 0, success=call.success, error_code=call.error_code))
+        summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
+        query, top_matches = _safe_product_grounding(summary)
+        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=call.error_code))
         sequence += 1
     valid = result.status == "generated"
     trace.append(_trace_event(sequence, "output_validation", "success" if valid else "failed", "输出校验", "回复文本已通过安全输出校验。" if valid else "回复未通过安全输出校验。", None)); sequence += 1
@@ -190,7 +208,8 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
         trace.append(_historical_trace_event(sequence, "provider_call", "success" if call.success else "failed", "Provider 调用", "模型调用完成" if call.success else "模型调用失败", call.started_at, call.latency_ms, provider_call_index=index, model=call.model, success=call.success, http_status=call.http_status, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0, error_code=call.error_code, credential_name=call.credential_name_snapshot, credential_version=call.credential_version)); sequence += 1
     for call in tools:
         summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
-        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), success=call.success, error_code=call.error_code)); sequence += 1
+        query, top_matches = _safe_product_grounding(summary)
+        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=call.error_code)); sequence += 1
     generated = run.status == "generated"
     trace.append(_historical_trace_event(sequence, "output_validation", "success" if generated else "failed", "输出校验", "回复已通过安全输出校验。" if generated else "回复未生成或未通过安全输出校验。", run.finished_at or run.created_at)); sequence += 1
     trace.append(_historical_trace_event(sequence, "run_completed" if generated else "run_failed", "success" if generated else "failed", "Run 完成" if generated else "Run 失败", "历史调试结果已生成。" if generated else (run.error_code or "历史调试失败"), run.finished_at or run.created_at, None, error_code=run.error_code))

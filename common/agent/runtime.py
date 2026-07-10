@@ -67,17 +67,32 @@ class AgentRuntime:
             conv.last_message_at = utc_now()
             await self.session.flush()
         return conv
+    @staticmethod
+    def _safe_product_matches(rows: list[Any]) -> list[dict[str, Any]]:
+        """仅保留管理员调试可见的商品依据白名单，绝不保存上游原文。"""
+        return [{
+            "product_id": row.id, "title": row.title, "brand": row.brand,
+            "category_path": row.category_path, "reference_price": row.reference_price,
+            "reported_quantity": row.reported_quantity,
+        } for row in rows[:5]]
+
     async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str]):
         started=time.perf_counter(); success=False; code=None; summary:dict[str,Any]={}
         try:
             if name not in ALLOWED_TOOL_NAMES or name not in allowed: raise ValueError("TOOL_NOT_ALLOWED")
             data=TOOL_MODELS[name].model_validate(args)
-            if name=="get_product_detail": payload=(await self.product_service.product(data.product_id)).model_dump()
+            if name=="get_product_detail":
+                product = await self.product_service.product(data.product_id)
+                payload = product.model_dump()
+                summary = {"result_count": 1, "top_matches": self._safe_product_matches([product])}
             elif name=="list_product_categories":
                 rows=await self.product_service.category_tree(); payload={"categories":[x.model_dump() for x in rows[:20]]}
             else:
                 query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=getattr(data,"page_size",5))); payload={"items":[x.model_dump() for x in rows[:10]]}
-            summary={"result_count":len(payload.get("items",payload.get("categories",[]))) if isinstance(payload,dict) else 1}; success=True
+                summary={"result_count": len(payload["items"]), "query": query[:100], "top_matches": self._safe_product_matches(rows)}
+            if not summary:
+                summary={"result_count":len(payload.get("items",payload.get("categories",[]))) if isinstance(payload,dict) else 1}
+            success=True
         except ValidationError: payload={"error":"参数不合法"}; code="TOOL_ARGUMENT_VALIDATION_FAILED"
         except ValueError as exc: payload={"error":"工具不允许"}; code=str(exc)
         except ProductIntelligenceError as exc: payload={"error":"商品服务暂不可用","code":exc.code}; code=exc.code
@@ -100,8 +115,9 @@ class AgentRuntime:
     @staticmethod
     def _validate_reply(content:Any)->str|None:
         text=str(content or "").strip()
-        forbidden=("api_key","raw_json","host.docker.internal","/api/products",'"tool_calls"')
-        if not text or any(x.lower() in text.lower() for x in forbidden): return None
+        forbidden=("api_key","raw_json","host.docker.internal","/api/products",'"tool_calls"',"reported_quantity","reference_price")
+        unsafe_promises=("实时库存","保证有货","一定有货","最低价","最终成交价","保证价格")
+        if not text or any(x.lower() in text.lower() for x in forbidden) or any(x in text for x in unsafe_promises): return None
         return text[:500]
     async def generate(self, *, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False)->AgentRunResult:
         overall_timer=time.perf_counter()

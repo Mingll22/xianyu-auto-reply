@@ -2,6 +2,8 @@
 from __future__ import annotations
 import asyncio
 import json
+import re
+import unicodedata
 from typing import Any
 import aiohttp
 from common.core.config import get_settings
@@ -9,6 +11,72 @@ from common.schemas.product_intelligence import CategoryOut, ProductOut, Product
 
 class ProductIntelligenceError(Exception):
     def __init__(self, code: str): self.code = code
+
+
+# 仅保留已由当前商品库调查验证过的别名，集中在此处以避免业务代码散落硬编码。
+PRODUCT_BRAND_ALIASES = {"wilson": "威尔胜", "威尔胜": "Wilson"}
+
+
+def normalize_product_query(query: str) -> str:
+    """规范化用户检索文本，但候选列表始终保留原始查询。"""
+    text = unicodedata.normalize("NFKC", query or "").strip()
+    text = re.sub(r"[-_/]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def build_product_search_candidates(query: str) -> list[str]:
+    """最多四个有限只读候选；不把 V3 解释为任意特定系列。"""
+    original = (query or "").strip()
+    normalized = normalize_product_query(original)
+    candidates: list[str] = []
+    for value in (original, normalized):
+        if value and value.casefold() not in {x.casefold() for x in candidates}:
+            candidates.append(value)
+    tokens = normalized.split()
+    for index, token in enumerate(tokens):
+        alias = PRODUCT_BRAND_ALIASES.get(token.casefold())
+        if alias:
+            variant = " ".join([*tokens[:index], alias, *tokens[index + 1:]])
+            if variant.casefold() not in {x.casefold() for x in candidates}:
+                candidates.append(variant)
+    # 去除品牌后的系列/版本候选可兼容上游多词语义；单独 V3 不会走此路径。
+    core = [token for token in tokens if token.casefold() not in PRODUCT_BRAND_ALIASES]
+    if len(core) >= 2:
+        variant = " ".join(core)
+        if variant.casefold() not in {x.casefold() for x in candidates}:
+            candidates.append(variant)
+    return candidates[:4]
+
+
+def _tokens(value: str) -> list[str]:
+    return [token for token in re.findall(r"[\w\u4e00-\u9fff]+", normalize_product_query(value).casefold()) if token]
+
+
+def _match_score(product: ProductOut, query: str) -> int:
+    title = (product.title or "").casefold()
+    sku = (product.sku or "").casefold()
+    context = " ".join(filter(None, (product.title, product.brand, product.category_path, product.sku))).casefold()
+    normalized = normalize_product_query(query).casefold()
+    tokens = _tokens(query)
+    score = 0
+    if normalized and normalized in title:
+        score += 1000
+    if tokens and all(token in title for token in tokens):
+        score += 700
+    elif tokens:
+        score += sum(40 for token in tokens if token in title)
+    if any(token.startswith("v") and token[1:].isdigit() for token in tokens) and "clash" in tokens and "clash" in title and any(token in title for token in tokens if token.startswith("v")):
+        score += 250
+    if any(token in {"wilson", "威尔胜"} and token in context for token in tokens):
+        score += 100
+    score += sum(80 for token in tokens if token and token in sku)
+    return score
+
+
+def rank_product_matches(products: list[ProductOut], query: str) -> list[ProductOut]:
+    """确定性相关性排序；不以价格、数量影响排序。"""
+    indexed = list(enumerate(products))
+    return [product for _, product in sorted(indexed, key=lambda item: (-_match_score(item[1], query), item[1].id or "", item[0]))]
 
 class ProductIntelligenceService:
     def __init__(self, base_url: str | None = None): self.base_url = (base_url if base_url is not None else get_settings().product_intelligence_base_url).rstrip("/")
@@ -62,9 +130,27 @@ class ProductIntelligenceService:
         return [self._category(x) for x in (rows if isinstance(rows, list) else [])]
     async def category(self, category_id: str):
         raw = await self._get(f"/api/categories/{category_id}"); return self._category(raw.get("data", raw) if isinstance(raw, dict) else {})
-    async def search(self, payload: ProductSearchInput):
-        raw = await self._get("/api/products", {"q": payload.query, "query": payload.query, "brand": payload.brand, "category_id": payload.category_id, "include_children": str(payload.include_children).lower(), "limit": min(payload.page_size, 20)})
+    async def _search_candidate(self, payload: ProductSearchInput, query: str) -> list[ProductOut]:
+        raw = await self._get("/api/products", {"q": query, "query": query, "brand": payload.brand, "category_id": payload.category_id, "include_children": str(payload.include_children).lower(), "limit": min(payload.page_size, 20)})
         rows = raw.get("items", raw.get("data", raw)) if isinstance(raw, dict) else raw
-        return [self._product(x) for x in (rows if isinstance(rows, list) else []) if isinstance(x, dict)][:20]
+        return [self._product(x) for x in (rows if isinstance(rows, list) else []) if isinstance(x, dict)]
+
+    async def search(self, payload: ProductSearchInput):
+        candidates = build_product_search_candidates(payload.query)
+        merged: list[ProductOut] = []
+        seen: set[str] = set()
+        # 所有候选共用单次工具 8 秒总超时，不把候选数量放大成上游等待时间。
+        try:
+            async with asyncio.timeout(8):
+                for candidate in candidates:
+                    for product in await self._search_candidate(payload, candidate):
+                        key = product.id or f"{product.title}\x1f{product.sku or ''}"
+                        if key not in seen:
+                            seen.add(key)
+                            merged.append(product)
+        except TimeoutError:
+            if not merged:
+                raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_TIMEOUT")
+        return rank_product_matches(merged, payload.query)[:20]
     async def product(self, product_id: str):
         raw = await self._get(f"/api/products/{product_id}"); return self._product(raw.get("data", raw) if isinstance(raw, dict) else {})
