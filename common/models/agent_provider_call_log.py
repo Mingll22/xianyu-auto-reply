@@ -24,6 +24,8 @@ class AgentProviderCallLog(Base):
     agent_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="后续 Agent Run 关联")
     provider_config_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     credential_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    credential_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    credential_name_snapshot: Mapped[str | None] = mapped_column(String(120), nullable=True)
     provider_preset: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     request_type: Mapped[str] = mapped_column(String(32), nullable=False, default="agent_completion")

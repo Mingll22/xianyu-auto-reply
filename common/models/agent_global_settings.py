@@ -20,6 +20,7 @@ class AgentGlobalSettings(Base):
     base_url: Mapped[str] = mapped_column(String(512), nullable=False, default="https://api.deepseek.com")
     api_key: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="仅管理员可读")
     credential_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active_credential_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     default_model: Mapped[str] = mapped_column(String(120), nullable=False, default="deepseek-v4-flash")
     thinking_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     reasoning_effort: Mapped[str | None] = mapped_column(String(32), nullable=True)

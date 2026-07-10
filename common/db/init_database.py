@@ -1314,6 +1314,7 @@ class DatabaseInitializer:
                 base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com' COMMENT 'DeepSeek API基础地址',
                 api_key TEXT NOT NULL COMMENT '仅管理员可读取的DeepSeek Key',
                 credential_version INT NOT NULL DEFAULT 0 COMMENT '凭据版本号',
+                active_credential_id BIGINT DEFAULT NULL COMMENT '当前生效凭据ID',
                 default_model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '默认模型',
                 thinking_enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否开启思考模式',
                 reasoning_effort VARCHAR(32) DEFAULT NULL COMMENT '推理强度',
@@ -1328,6 +1329,17 @@ class DatabaseInitializer:
                 PRIMARY KEY (id),
                 INDEX idx_ags_updated_at (updated_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='全局DeepSeek Agent配置';
+        """,
+        "xy_agent_provider_credentials": """
+            CREATE TABLE IF NOT EXISTS xy_agent_provider_credentials (
+                id BIGINT NOT NULL AUTO_INCREMENT, name VARCHAR(120) NOT NULL, api_key TEXT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 1, credential_version INT NOT NULL DEFAULT 1,
+                last_test_status VARCHAR(32) DEFAULT NULL, last_test_at DATETIME DEFAULT NULL,
+                last_success_at DATETIME DEFAULT NULL, last_error_summary VARCHAR(500) DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                created_by BIGINT DEFAULT NULL, updated_by BIGINT DEFAULT NULL,
+                PRIMARY KEY (id), UNIQUE KEY uk_apc_name (name), INDEX idx_apc_enabled (enabled), INDEX idx_apc_last_test_status (last_test_status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider凭据';
         """,
 
         "xy_agent_conversations": """
@@ -1355,6 +1367,8 @@ class DatabaseInitializer:
                 agent_run_id BIGINT DEFAULT NULL COMMENT '后续Agent Run关联',
                 provider_config_id INT NOT NULL DEFAULT 1,
                 credential_version INT NOT NULL,
+                credential_id BIGINT DEFAULT NULL,
+                credential_name_snapshot VARCHAR(120) DEFAULT NULL,
                 provider_preset VARCHAR(64) NOT NULL,
                 model VARCHAR(120) NOT NULL,
                 request_type VARCHAR(32) NOT NULL DEFAULT 'agent_completion',
@@ -1377,6 +1391,7 @@ class DatabaseInitializer:
                 INDEX idx_apcl_started_request (started_at, request_type),
                 INDEX idx_apcl_success_started (success, started_at),
                 INDEX idx_apcl_credential_started (credential_version, started_at),
+                INDEX idx_apcl_credential_id_started (credential_id, started_at),
                 INDEX idx_apcl_run (agent_run_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider调用审计日志';
         """,
@@ -1728,6 +1743,13 @@ class DatabaseInitializer:
     
     # 字段迁移定义：表名 -> [(字段名, 字段定义, 在哪个字段后面)]
     COLUMN_MIGRATIONS = {
+        "xy_agent_global_settings": [
+            ("active_credential_id", "BIGINT DEFAULT NULL COMMENT '当前生效凭据ID'", "credential_version"),
+        ],
+        "xy_agent_provider_call_logs": [
+            ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
+            ("credential_name_snapshot", "VARCHAR(120) DEFAULT NULL COMMENT 'Provider凭据名称快照'", "credential_id"),
+        ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),
             ("category_id", "BIGINT DEFAULT NULL COMMENT '所属分类ID（NULL=未分类）'", "owner_id"),
@@ -1990,6 +2012,16 @@ class DatabaseInitializer:
                      JSON_ARRAY('search_products', 'get_product_detail',
                                 'list_product_categories', 'search_products_by_category'))
                 """))
+                # 旧单 Key 仅在凭据表为空时迁移一次；绝不记录或打印 Key。
+                legacy = (await session.execute(text("SELECT api_key, credential_version FROM xy_agent_global_settings WHERE id=1"))).first()
+                has_credential = (await session.execute(text("SELECT COUNT(*) FROM xy_agent_provider_credentials"))).scalar() or 0
+                if legacy and (legacy[0] or "").strip() and has_credential == 0:
+                    await session.execute(text("""
+                        INSERT INTO xy_agent_provider_credentials (name, api_key, enabled, credential_version)
+                        VALUES ('默认 Key', :api_key, 1, :credential_version)
+                    """), {"api_key": legacy[0], "credential_version": max(int(legacy[1] or 0), 1)})
+                    credential_id = (await session.execute(text("SELECT id FROM xy_agent_provider_credentials WHERE name='默认 Key'"))).scalar_one()
+                    await session.execute(text("UPDATE xy_agent_global_settings SET active_credential_id=:id, api_key='' WHERE id=1"), {"id": credential_id})
                 await session.commit()
         except Exception as e:
             logger.warning(f"✗ 初始化全局 Agent 配置失败: {e}")

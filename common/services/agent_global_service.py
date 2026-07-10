@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.core.config import get_settings
 from common.db.session import async_session_maker
-from common.models import AgentGlobalSettings, AgentProviderCallLog, ServiceHealthCheck
+from common.models import AgentGlobalSettings, AgentProviderCallLog, AgentProviderCredential, ServiceHealthCheck
 from common.schemas.agent import (
     DEFAULT_ALLOWED_TOOLS,
     AgentHealthOverviewResponse,
@@ -70,16 +70,19 @@ def _safe_error_summary(error: Exception | str | None, http_status: int | None =
 class GlobalAgentRuntimeConfig:
     code: Literal[
         "AGENT_DISABLED",
-        "AGENT_PROVIDER_NOT_CONFIGURED",
+        "AGENT_NO_ACTIVE_CREDENTIAL",
+        "AGENT_ACTIVE_CREDENTIAL_DISABLED",
+        "AGENT_ACTIVE_CREDENTIAL_MISSING_KEY",
         "AGENT_PROVIDER_UNHEALTHY",
         "AGENT_AVAILABLE",
     ]
     settings: AgentGlobalSettings
+    credential: AgentProviderCredential | None
     health_status: str
 
     @property
     def configured(self) -> bool:
-        return bool(self.settings.api_key.strip())
+        return bool(self.credential and self.credential.enabled and self.credential.api_key.strip())
 
     @property
     def available(self) -> bool:
@@ -95,6 +98,7 @@ class AgentGlobalSettingsService:
     async def get_or_create(self) -> AgentGlobalSettings:
         setting = await self.session.get(AgentGlobalSettings, 1)
         if setting:
+            await self._migrate_legacy_key(setting)
             return setting
         setting = AgentGlobalSettings(
             id=1,
@@ -102,7 +106,7 @@ class AgentGlobalSettingsService:
             provider_preset="deepseek_official",
             base_url="https://api.deepseek.com",
             api_key="",
-            credential_version=0,
+            credential_version=0, active_credential_id=None,
             default_model="deepseek-v4-flash",
             thinking_enabled=False,
             reply_mode="draft",
@@ -115,14 +119,26 @@ class AgentGlobalSettingsService:
         await self.session.refresh(setting)
         return setting
 
+    async def _migrate_legacy_key(self, setting: AgentGlobalSettings) -> None:
+        """一次性迁移旧列；查询不到凭据时才复制，避免重复或覆盖管理员记录。"""
+        if not (setting.api_key or "").strip():
+            return
+        exists = (await self.session.execute(select(AgentProviderCredential.id).limit(1))).scalar_one_or_none()
+        if exists is not None:
+            return
+        credential = AgentProviderCredential(name="默认 Key", api_key=setting.api_key, enabled=True, credential_version=max(setting.credential_version, 1))
+        self.session.add(credential); await self.session.flush()
+        setting.active_credential_id = credential.id
+        setting.api_key = ""
+        await self.session.flush()
+
     async def update(self, payload: dict, updated_by: int) -> tuple[AgentGlobalSettings, bool]:
         setting = await self.get_or_create()
-        key_changed = "api_key" in payload and payload["api_key"] != setting.api_key
+        key_changed = False
         mapping = {
             "enabled": "enabled",
             "provider_preset": "provider_preset",
             "base_url": "base_url",
-            "api_key": "api_key",
             "default_model": "default_model",
             "thinking_enabled": "thinking_enabled",
             "reasoning_effort": "reasoning_effort",
@@ -136,8 +152,6 @@ class AgentGlobalSettingsService:
                 setattr(setting, field_name, payload[input_name])
         if "allowed_tools" in payload:
             setting.allowed_tools_json = payload["allowed_tools"]
-        if key_changed:
-            setting.credential_version += 1
         setting.updated_by = updated_by
         await self.session.flush()
         return setting, key_changed
@@ -149,8 +163,7 @@ class AgentGlobalSettingsService:
             enabled=setting.enabled,
             provider_preset=setting.provider_preset,
             base_url=setting.base_url,
-            api_key=setting.api_key,
-            credential_version=setting.credential_version,
+            active_credential_id=setting.active_credential_id,
             default_model=setting.default_model,
             thinking_enabled=setting.thinking_enabled,
             reasoning_effort=setting.reasoning_effort,
@@ -165,6 +178,28 @@ class AgentGlobalSettingsService:
         )
 
 
+@dataclass(frozen=True)
+class ResolvedAgentCredential:
+    credential_id: int
+    credential_name: str
+    credential_version: int
+    api_key: str
+
+
+async def resolve_active_agent_credential(session: AsyncSession, setting: AgentGlobalSettings | None = None) -> tuple[ResolvedAgentCredential | None, str | None]:
+    setting = setting or await AgentGlobalSettingsService(session).get_or_create()
+    if not setting.active_credential_id:
+        return None, "AGENT_NO_ACTIVE_CREDENTIAL"
+    credential = await session.get(AgentProviderCredential, setting.active_credential_id)
+    if credential is None:
+        return None, "AGENT_NO_ACTIVE_CREDENTIAL"
+    if not credential.enabled:
+        return None, "AGENT_ACTIVE_CREDENTIAL_DISABLED"
+    if not credential.api_key.strip():
+        return None, "AGENT_ACTIVE_CREDENTIAL_MISSING_KEY"
+    return ResolvedAgentCredential(credential.id, credential.name, credential.credential_version, credential.api_key), None
+
+
 class AgentProviderCallRecorder:
     """供后续 Agent runtime 包装真实 Provider 请求的无正文记录器。"""
 
@@ -174,6 +209,7 @@ class AgentProviderCallRecorder:
     async def record(
         self,
         settings: AgentGlobalSettings,
+        credential: ResolvedAgentCredential,
         *,
         success: bool,
         started_at: datetime,
@@ -195,7 +231,9 @@ class AgentProviderCallRecorder:
         log = AgentProviderCallLog(
             agent_run_id=agent_run_id,
             provider_config_id=1,
-            credential_version=settings.credential_version,
+            credential_version=credential.credential_version,
+            credential_id=credential.credential_id,
+            credential_name_snapshot=credential.credential_name,
             provider_preset=settings.provider_preset,
             model=settings.default_model,
             request_type=request_type,
@@ -220,7 +258,7 @@ class AgentProviderCallRecorder:
             self.session.add(ServiceHealthCheck(
                 service_type=SERVICE_DEEPSEEK,
                 check_type="passive_call",
-                credential_version=settings.credential_version,
+                credential_version=credential.credential_version,
                 success=success,
                 status=STATUS_HEALTHY if success else STATUS_UNAVAILABLE,
                 latency_ms=latency_ms,
@@ -273,11 +311,12 @@ class AgentHealthService:
         *,
         check_type: Literal["manual_test", "active_probe"] = "manual_test",
     ) -> ServiceHealthCheck:
-        if not settings.api_key.strip():
+        credential, resolve_error = await resolve_active_agent_credential(self.session, settings)
+        if credential is None:
             return await self.record(
                 service_type=SERVICE_DEEPSEEK,
                 check_type=check_type,
-                credential_version=settings.credential_version,
+                credential_version=None,
                 success=False,
                 status=STATUS_UNCONFIGURED,
             )
@@ -294,7 +333,7 @@ class AgentHealthService:
             async with aiohttp.ClientSession(timeout=timeout) as client:
                 async with client.get(
                     url,
-                    headers={"Authorization": f"Bearer {settings.api_key}", "Accept": "application/json"},
+                    headers={"Authorization": f"Bearer {credential.api_key}", "Accept": "application/json"},
                     allow_redirects=False,
                 ) as response:
                     http_status = response.status
@@ -318,7 +357,7 @@ class AgentHealthService:
         check = await self.record(
             service_type=SERVICE_DEEPSEEK,
             check_type=check_type,
-            credential_version=settings.credential_version,
+            credential_version=credential.credential_version,
             success=success,
             status=status,
             latency_ms=latency_ms,
@@ -328,7 +367,7 @@ class AgentHealthService:
             checked_at=finished_at,
         )
         await AgentProviderCallRecorder(self.session).record(
-            settings,
+            settings, credential,
             request_type="connection_test",
             success=success,
             started_at=started_at,
@@ -416,12 +455,13 @@ class AgentHealthService:
         )
 
     async def deepseek_summary(self, settings: AgentGlobalSettings) -> HealthCheckSummary:
-        if not settings.api_key.strip():
-            return HealthCheckSummary(service_type=SERVICE_DEEPSEEK, status=STATUS_UNCONFIGURED, credential_version=settings.credential_version)
+        credential, _ = await resolve_active_agent_credential(self.session, settings)
+        if credential is None:
+            return HealthCheckSummary(service_type=SERVICE_DEEPSEEK, status=STATUS_UNCONFIGURED, credential_version=None)
         if not settings.enabled:
-            return HealthCheckSummary(service_type=SERVICE_DEEPSEEK, status=STATUS_DISABLED, credential_version=settings.credential_version)
+            return HealthCheckSummary(service_type=SERVICE_DEEPSEEK, status=STATUS_DISABLED, credential_version=credential.credential_version)
 
-        summary = await self.summary(SERVICE_DEEPSEEK, settings.credential_version)
+        summary = await self.summary(SERVICE_DEEPSEEK, credential.credential_version)
         if summary.status == STATUS_UNKNOWN:
             return summary
         start = utc_now() - timedelta(hours=1)
@@ -451,16 +491,17 @@ class AgentHealthService:
 async def get_global_agent_runtime_config(session: AsyncSession) -> GlobalAgentRuntimeConfig:
     """后续 WebSocket Agent 的统一预检入口；未配 Key 时不会产生 HTTP 请求。"""
     settings = await AgentGlobalSettingsService(session).get_or_create()
+    credential, credential_error = await resolve_active_agent_credential(session, settings)
     health = await AgentHealthService(session).deepseek_summary(settings)
     if not settings.enabled:
         code = "AGENT_DISABLED"
-    elif not settings.api_key.strip():
-        code = "AGENT_PROVIDER_NOT_CONFIGURED"
+    elif credential is None:
+        code = credential_error or "AGENT_NO_ACTIVE_CREDENTIAL"
     elif health.status == STATUS_UNAVAILABLE:
         code = "AGENT_PROVIDER_UNHEALTHY"
     else:
         code = "AGENT_AVAILABLE"
-    return GlobalAgentRuntimeConfig(code=code, settings=settings, health_status=health.status)
+    return GlobalAgentRuntimeConfig(code=code, settings=settings, credential=await session.get(AgentProviderCredential, credential.credential_id) if credential else None, health_status=health.status)
 
 
 async def get_agent_public_status(session: AsyncSession) -> AgentRuntimeStatusResponse:
@@ -507,16 +548,17 @@ class AgentObservabilityService:
             average_latency_ms=sum(latencies) / len(latencies) if latencies else None,
         )
 
-    async def metrics(self, range_name: str) -> AgentObservabilityMetricsResponse:
+    async def metrics(self, range_name: str, credential_id: int | None = None) -> AgentObservabilityMetricsResponse:
         bucket_count, bucket_width = self._range_definition(range_name)
         now = utc_now()
         start = now - bucket_width * bucket_count
-        logs = list((await self.session.execute(
-            select(AgentProviderCallLog).where(
+        stmt = select(AgentProviderCallLog).where(
                 AgentProviderCallLog.request_type == BUSINESS_PROVIDER_REQUEST_TYPE,
                 AgentProviderCallLog.started_at >= start,
-            ).order_by(AgentProviderCallLog.started_at.asc())
-        )).scalars())
+            )
+        if credential_id is not None:
+            stmt = stmt.where(AgentProviderCallLog.credential_id == credential_id)
+        logs = list((await self.session.execute(stmt.order_by(AgentProviderCallLog.started_at.asc()))).scalars())
         buckets: list[MetricsBucket] = []
         for index in range(bucket_count):
             bucket_start = start + bucket_width * index

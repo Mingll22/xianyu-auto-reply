@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import AgentProviderCallLog, AgentRun, AgentToolCall, User
+from common.models import AgentGlobalSettings, AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, User
+from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
     AgentProviderFailureResponse,
@@ -28,12 +29,96 @@ from common.services.agent_global_service import (
     AgentGlobalSettingsService,
     AgentHealthService,
     AgentObservabilityService,
+    resolve_active_agent_credential,
     get_agent_public_status,
 )
 
 admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"])
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
+
+def _masked(key: str) -> str:
+    return "****" if len(key) < 5 else f"{key[:3]}****{key[-4:]}"
+async def _credential_item(session: AsyncSession, credential: AgentProviderCredential, detail: bool = False):
+    setting = await AgentGlobalSettingsService(session).get_or_create()
+    data = dict(id=credential.id,name=credential.name,masked_key=_masked(credential.api_key),enabled=credential.enabled,active=setting.active_credential_id == credential.id,credential_version=credential.credential_version,last_test_status=credential.last_test_status,last_test_at=credential.last_test_at,last_success_at=credential.last_success_at)
+    return CredentialDetail(**data, api_key=credential.api_key) if detail else CredentialListItem(**data)
+
+@admin_settings_router.get("/credentials", response_model=list[CredentialListItem])
+async def list_credentials(_: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    rows = list((await session.execute(select(AgentProviderCredential).order_by(AgentProviderCredential.id.asc()))).scalars())
+    return [await _credential_item(session, row) for row in rows]
+
+@admin_settings_router.post("/credentials", response_model=CredentialListItem)
+async def create_credential(payload: CredentialCreate, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = AgentProviderCredential(name=payload.name.strip(), api_key=payload.api_key.strip(), enabled=payload.enabled, created_by=current.id, updated_by=current.id)
+    session.add(credential)
+    try: await session.flush()
+    except Exception: raise HTTPException(409, "凭据名称已存在")
+    await session.commit(); await session.refresh(credential)
+    return await _credential_item(session, credential)
+
+@admin_settings_router.get("/credentials/{credential_id}", response_model=CredentialDetail)
+async def credential_detail(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await session.get(AgentProviderCredential, credential_id)
+    if not credential: raise HTTPException(404, "凭据不存在")
+    return await _credential_item(session, credential, True)
+
+@admin_settings_router.put("/credentials/{credential_id}", response_model=CredentialListItem)
+async def update_credential(credential_id: int, payload: CredentialUpdate, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await session.get(AgentProviderCredential, credential_id)
+    if not credential: raise HTTPException(404, "凭据不存在")
+    if payload.name is not None: credential.name = payload.name.strip()
+    if payload.api_key is not None and payload.api_key.strip() and payload.api_key.strip() != credential.api_key:
+        credential.api_key = payload.api_key.strip(); credential.credential_version += 1
+    if payload.enabled is not None:
+        setting = await AgentGlobalSettingsService(session).get_or_create()
+        if not payload.enabled and setting.active_credential_id == credential.id: raise HTTPException(409, "当前生效 Key 不能停用")
+        credential.enabled = payload.enabled
+    credential.updated_by=current.id
+    try: await session.commit()
+    except Exception: raise HTTPException(409, "凭据名称已存在")
+    await session.refresh(credential); return await _credential_item(session, credential)
+
+@admin_settings_router.delete("/credentials/{credential_id}", status_code=204)
+async def delete_credential(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await session.get(AgentProviderCredential, credential_id); setting = await AgentGlobalSettingsService(session).get_or_create()
+    if not credential: raise HTTPException(404, "凭据不存在")
+    if setting.active_credential_id == credential.id: raise HTTPException(409, "当前生效 Key 不能删除")
+    referenced = (await session.execute(select(AgentProviderCallLog.id).where(AgentProviderCallLog.credential_id == credential.id).limit(1))).scalar_one_or_none()
+    if referenced is not None: raise HTTPException(409, "已有调用记录的 Key 不能删除")
+    await session.delete(credential); await session.commit()
+
+@admin_settings_router.post("/credentials/{credential_id}/activate", response_model=CredentialListItem)
+async def activate_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await session.get(AgentProviderCredential, credential_id)
+    if not credential or not credential.enabled or not credential.api_key.strip(): raise HTTPException(409, "Key 不可设为生效")
+    setting = await AgentGlobalSettingsService(session).get_or_create(); setting.active_credential_id = credential.id; setting.updated_by=current.id
+    await session.commit(); return await _credential_item(session, credential)
+
+@admin_settings_router.post("/credentials/{credential_id}/enable", response_model=CredentialListItem)
+async def enable_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    return await update_credential(credential_id, CredentialUpdate(enabled=True), current, session)
+
+@admin_settings_router.post("/credentials/{credential_id}/disable", response_model=CredentialListItem)
+async def disable_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    return await update_credential(credential_id, CredentialUpdate(enabled=False), current, session)
+
+@admin_settings_router.post("/credentials/{credential_id}/test")
+async def test_credential(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await session.get(AgentProviderCredential, credential_id)
+    if not credential: raise HTTPException(404, "凭据不存在")
+    setting = await AgentGlobalSettingsService(session).get_or_create()
+    previous = setting.active_credential_id
+    # 手动测试非生效 Key：只更新凭据自身，不改变全局 active 指针。
+    setting.active_credential_id = credential.id
+    check = await AgentHealthService(session).test_deepseek(setting, check_type="manual_test")
+    setting.active_credential_id = previous
+    credential.last_test_status = check.status; credential.last_test_at = check.checked_at
+    if check.success: credential.last_success_at = check.checked_at; credential.last_error_summary = None
+    else: credential.last_error_summary = check.error_message_summary
+    await session.commit()
+    return {"success": check.success, "status": check.status, "latency_ms": check.latency_ms}
 
 
 @admin_settings_router.get("", response_model=AgentSettingsAdminResponse)
@@ -89,10 +174,11 @@ async def test_agent_settings(
 @admin_observability_router.get("/metrics", response_model=AgentObservabilityMetricsResponse)
 async def get_agent_observability_metrics(
     range: Literal["24h", "7d", "30d"] = Query("24h"),
+    credential_id: int | None = Query(None, ge=1),
     _: User = Depends(deps.get_current_admin_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentObservabilityMetricsResponse:
-    return await AgentObservabilityService(session).metrics(range)
+    return await AgentObservabilityService(session).metrics(range, credential_id)
 
 
 @admin_observability_router.get("/failures", response_model=list[AgentProviderFailureResponse])
@@ -124,10 +210,11 @@ async def get_agent_runs(
 
 @admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)
 async def get_agent_provider_calls(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), start_time: datetime | None = None, end_time: datetime | None = None,
     _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentProviderCallLogPageResponse:
     conditions = [AgentProviderCallLog.model == model] if model else []
+    if credential_id: conditions.append(AgentProviderCallLog.credential_id == credential_id)
     if start_time: conditions.append(AgentProviderCallLog.started_at >= start_time)
     if end_time: conditions.append(AgentProviderCallLog.started_at <= end_time)
     total = (await session.execute(select(func.count()).select_from(AgentProviderCallLog).where(*conditions))).scalar_one()

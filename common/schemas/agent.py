@@ -20,7 +20,6 @@ class AgentSettingsUpdate(BaseModel):
     enabled: bool | None = None
     provider_preset: Literal["deepseek_official"] | None = None
     base_url: str | None = Field(default=None, max_length=512)
-    api_key: str | None = Field(default=None, repr=False, max_length=4096)
     default_model: str | None = Field(default=None, min_length=1, max_length=120)
     thinking_enabled: bool | None = None
     reasoning_effort: Literal["low", "medium", "high"] | None = None
@@ -39,13 +38,6 @@ class AgentSettingsUpdate(BaseModel):
         if not normalized.startswith(("https://", "http://")):
             raise ValueError("Base URL 必须以 http:// 或 https:// 开头")
         return normalized
-
-    @field_validator("api_key")
-    @classmethod
-    def normalize_api_key(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        return value.replace("\r", "").replace("\n", "").strip()
 
     @field_validator("allowed_tools")
     @classmethod
@@ -66,8 +58,7 @@ class AgentSettingsAdminResponse(BaseModel):
     enabled: bool
     provider_preset: str
     base_url: str
-    api_key: str = Field(repr=False)
-    credential_version: int
+    active_credential_id: int | None
     default_model: str
     thinking_enabled: bool
     reasoning_effort: str | None
@@ -163,6 +154,8 @@ class AgentRunLogResponse(BaseModel):
 class AgentProviderCallLogResponse(BaseModel):
     id: int
     agent_run_id: int | None
+    credential_id: int | None
+    credential_name_snapshot: str | None
     model: str
     request_type: str
     success: bool
