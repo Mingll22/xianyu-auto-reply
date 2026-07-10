@@ -153,6 +153,7 @@ export const adminNavItems: NavEntry[] = [
     children: [
       { key: 'agent-key-model', icon: KeyRound, label: 'Key 与模型', path: '/admin/agent/key', adminOnly: true, accent: 'success' },
       { key: 'agent-prompt-tools', icon: ScrollText, label: '提示词与工具', path: '/admin/agent/prompt', adminOnly: true, accent: 'success' },
+      { key: 'agent-debug', icon: Bot, label: 'Agent 调试台', path: '/admin/agent/debug', adminOnly: true, accent: 'success' },
       { key: 'agent-status', icon: Activity, label: '运行状态', path: '/admin/agent/status', adminOnly: true, accent: 'success' },
       { key: 'agent-logs', icon: ListTree, label: '调用日志', path: '/admin/agent/logs', adminOnly: true, accent: 'success' },
       { key: 'agent-products', icon: PackageSearch, label: '商品查询', path: '/admin/agent/products', adminOnly: true, accent: 'success' },

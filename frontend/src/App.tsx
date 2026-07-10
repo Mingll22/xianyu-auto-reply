@@ -101,6 +101,7 @@ const AgentKeyModelPage = React.lazy(() => import('@/pages/agent/AgentCredential
 const AgentPromptToolsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentPromptToolsPage })))
 const AgentStatusPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentStatusPage })))
 const AgentLogsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentLogsPage })))
+const AgentDebugPage = React.lazy(() => import('@/pages/agent/AgentDebugPage').then(m => ({ default: m.AgentDebugPage })))
 const AgentProductsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentProductsPage })))
 
 // 懒加载页面的加载遮罩
@@ -419,6 +420,7 @@ function App() {
             <Route path="admin/agent" element={<Navigate to="/admin/agent/key" replace />} />
             <Route path="admin/agent/key" element={<AgentKeyModelPage />} />
             <Route path="admin/agent/prompt" element={<AgentPromptToolsPage />} />
+            <Route path="admin/agent/debug" element={<AgentDebugPage />} />
             <Route path="admin/agent/status" element={<AgentStatusPage />} />
             <Route path="admin/agent/logs" element={<AgentLogsPage />} />
             <Route path="admin/agent/products" element={<AgentProductsPage />} />

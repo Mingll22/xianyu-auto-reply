@@ -29,6 +29,7 @@ interface TabsStore {
 const routeTitles: Record<string, string> = {
   '/admin/agent/key': 'Key 与模型',
   '/admin/agent/prompt': '提示词与工具',
+  '/admin/agent/debug': 'Agent 调试台',
   '/admin/agent/status': '运行状态',
   '/admin/agent/logs': '调用日志',
   '/admin/agent/products': '商品查询',

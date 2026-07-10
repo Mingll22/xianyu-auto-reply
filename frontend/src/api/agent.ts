@@ -93,6 +93,7 @@ export interface AgentRunLog {
   conversation_id: number
   source_message_id: string
   status: string
+  run_source: 'message' | 'debug_console'
   model: string
   credential_version: number
   provider_call_count: number
@@ -136,6 +137,45 @@ export interface AgentToolCallLog {
   created_at: string
 }
 
+export interface DebugTraceEvent {
+  sequence: number
+  type: 'preflight' | 'context_built' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_completed' | 'run_failed'
+  status: 'success' | 'failed'
+  title: string
+  summary: string
+  latency_ms: number | null
+  created_at: string
+  provider_call_index?: number
+  model?: string
+  finish_reason?: string
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  tool_name?: string
+  arguments_summary?: string
+  result_count?: number
+  success?: boolean
+  error_code?: string
+  history_message_count?: number
+  item_attached?: boolean
+  allowed_tool_count?: number
+}
+export interface DebugRunResult {
+  session_id: string
+  run_id: number | null
+  status: string
+  reply_text: string | null
+  usage: { provider_calls:number; tool_calls:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number }
+  trace: DebugTraceEvent[]
+}
+export interface DebugSession {
+  session_id: string
+  item_id: string | null
+  messages: Array<{ role:'user'|'assistant'|'tool'; content:string; created_at:string }>
+  runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
+}
+export interface PromptPreview { platform_prompt:string; effective_prompt:string }
+
 export const getAgentSettings = () => get<AgentSettings>(ADMIN_SETTINGS_PREFIX)
 export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<AgentSettings>(ADMIN_SETTINGS_PREFIX, payload)
 export const testAgentSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/test`)
@@ -151,3 +191,7 @@ export const testAgentCredential = (id:number) => post<ApiResponse>(`${ADMIN_SET
 export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?page=1&page_size=50`)
 export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
+export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
+export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
+export const getAgentDebugSession = (sessionId:string) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`)
+export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
