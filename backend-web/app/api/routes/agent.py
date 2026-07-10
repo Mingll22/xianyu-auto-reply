@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -67,6 +67,46 @@ async def _debug_conversation(session: AsyncSession, admin_id: int, session_id: 
     ))).scalar_one_or_none()
 
 
+def _debug_conversation_conditions(admin_id: int) -> list:
+    prefix = f"debug:{admin_id}:"
+    return [AgentConversation.cookie_id == f"debug:{admin_id}", AgentConversation.conversation_key.like(f"{prefix}%")]
+
+
+def _debug_title(value: str | None) -> str:
+    normalized = " ".join((value or "").split())
+    return f"{normalized[:30]}…" if len(normalized) > 30 else normalized or "未命名调试会话"
+
+
+def _historical_trace_event(sequence: int, type: str, status: str, title: str, summary: str, created_at, latency_ms: int | None = None, **extra: object) -> dict:
+    event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": created_at}
+    event.update({key: value for key, value in extra.items() if value is not None})
+    return event
+
+
+@debug_router.get("/sessions")
+async def list_debug_sessions(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=50), query: str | None = Query(None, max_length=100), status: str | None = Query(None, max_length=32),
+    current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+):
+    first_user = select(AgentConversationMessage.content).where(AgentConversationMessage.conversation_id == AgentConversation.id, AgentConversationMessage.role == "user").order_by(AgentConversationMessage.created_at.asc()).limit(1).scalar_subquery()
+    last_message = select(AgentConversationMessage.content).where(AgentConversationMessage.conversation_id == AgentConversation.id).order_by(AgentConversationMessage.created_at.desc()).limit(1).scalar_subquery()
+    message_count = select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == AgentConversation.id).scalar_subquery()
+    run_count = select(func.count()).select_from(AgentRun).where(AgentRun.conversation_id == AgentConversation.id, AgentRun.run_source == "debug_console").scalar_subquery()
+    last_run_status = select(AgentRun.status).where(AgentRun.conversation_id == AgentConversation.id, AgentRun.run_source == "debug_console").order_by(AgentRun.created_at.desc()).limit(1).scalar_subquery()
+    last_active = select(func.max(AgentConversationMessage.created_at)).where(AgentConversationMessage.conversation_id == AgentConversation.id).scalar_subquery()
+    conditions = _debug_conversation_conditions(current.id)
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        matching_message = select(AgentConversationMessage.id).where(AgentConversationMessage.conversation_id == AgentConversation.id, AgentConversationMessage.content.like(pattern)).exists()
+        conditions.append(or_(first_user.like(pattern), matching_message))
+    if status:
+        conditions.append(last_run_status == status)
+    statement = select(AgentConversation, first_user.label("first_user"), last_message.label("last_message"), message_count.label("message_count"), run_count.label("run_count"), last_run_status.label("last_run_status"), last_active.label("last_active_at")).where(*conditions)
+    total = (await session.execute(select(func.count()).select_from(AgentConversation).where(*conditions))).scalar_one()
+    rows = (await session.execute(statement.order_by(last_active.desc(), AgentConversation.created_at.desc()).offset((page - 1) * page_size).limit(page_size))).all()
+    return {"items": [{"session_id": row.AgentConversation.chat_id, "title": _debug_title(row.first_user), "item_id": row.AgentConversation.item_id or None, "message_count": row.message_count, "run_count": row.run_count, "last_run_status": row.last_run_status, "last_message_preview": _debug_title(row.last_message), "last_active_at": row.last_active_at or row.AgentConversation.created_at, "created_at": row.AgentConversation.created_at} for row in rows], "page": page, "page_size": page_size, "total": total}
+
+
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     trace = [_trace_event(1, "preflight", "success" if result.run_id else "failed", "Agent 预检", "已完成本地安全预检；调试模式没有发送权限。", result.elapsed_ms)]
     if not result.run_id:
@@ -103,13 +143,50 @@ async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_c
 
 
 @debug_router.get("/sessions/{session_id}")
-async def get_debug_session(session_id: uuid.UUID, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=50), current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
     session_id = str(session_id)
     conversation = await _debug_conversation(session, current.id, session_id)
     if not conversation: raise HTTPException(404,"调试会话不存在")
-    rows=list((await session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conversation.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars())
+    message_query = select(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id)
+    total_messages = (await session.execute(select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id))).scalar_one()
+    rows=list((await session.execute(message_query.order_by(AgentConversationMessage.created_at.desc()).offset((page - 1) * page_size).limit(page_size))).scalars())
     recent_runs=list((await session.execute(select(AgentRun).where(AgentRun.conversation_id==conversation.id).order_by(AgentRun.created_at.desc()).limit(6))).scalars())
-    return {"session_id":session_id,"item_id":conversation.item_id or None,"messages":[{"role":x.role,"content":x.content,"created_at":x.created_at} for x in reversed(rows)],"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+    return {"session_id":session_id,"item_id":conversation.item_id or None,"messages":[{"id":x.id,"role":x.role,"content":x.content,"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+
+
+@debug_router.get("/sessions/{session_id}/runs")
+async def get_debug_session_runs(session_id: uuid.UUID, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=50), status: str | None = Query(None, max_length=32), current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    conversation = await _debug_conversation(session, current.id, str(session_id))
+    if not conversation: raise HTTPException(404, "调试会话不存在")
+    credential_name = select(AgentProviderCallLog.credential_name_snapshot).where(AgentProviderCallLog.agent_run_id == AgentRun.id).order_by(AgentProviderCallLog.id.asc()).limit(1).scalar_subquery()
+    credential_id = select(AgentProviderCallLog.credential_id).where(AgentProviderCallLog.agent_run_id == AgentRun.id).order_by(AgentProviderCallLog.id.asc()).limit(1).scalar_subquery()
+    conditions = [AgentRun.conversation_id == conversation.id, AgentRun.run_source == "debug_console"]
+    if status: conditions.append(AgentRun.status == status)
+    total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
+    rows = (await session.execute(select(AgentRun, credential_id.label("credential_id"), credential_name.label("credential_name")).where(*conditions).order_by(AgentRun.created_at.desc()).offset((page - 1) * page_size).limit(page_size))).all()
+    return {"items": [{"run_id":row.AgentRun.id,"status":row.AgentRun.status,"source_message_id":row.AgentRun.source_message_id,"model":row.AgentRun.model,"credential_id":row.credential_id,"credential_name":row.credential_name,"credential_version":row.AgentRun.credential_version,"provider_call_count":row.AgentRun.provider_call_count,"tool_call_count":row.AgentRun.tool_call_count,"prompt_tokens":row.AgentRun.prompt_tokens,"completion_tokens":row.AgentRun.completion_tokens,"total_tokens":row.AgentRun.total_tokens,"final_reply":row.AgentRun.final_reply,"error_code":row.AgentRun.error_code,"error_message_summary":row.AgentRun.error_message_summary,"started_at":row.AgentRun.started_at,"finished_at":row.AgentRun.finished_at,"created_at":row.AgentRun.created_at} for row in rows],"page":page,"page_size":page_size,"total":total}
+
+
+@debug_router.get("/runs/{run_id}/trace")
+async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    run = (await session.execute(select(AgentRun).join(AgentConversation, AgentConversation.id == AgentRun.conversation_id).where(AgentRun.id == run_id, AgentRun.run_source == "debug_console", *_debug_conversation_conditions(current.id)))).scalar_one_or_none()
+    if not run: raise HTTPException(404, "调试 Run 不存在")
+    providers = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == run.id).order_by(AgentProviderCallLog.id.asc()))).scalars())
+    tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == run.id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
+    credential = providers[0] if providers else None
+    trace = [_historical_trace_event(1, "preflight", "success", "Agent 预检", "历史记录未保存完整预检字段。", run.started_at or run.created_at)]
+    trace.append(_historical_trace_event(2, "context_built", "success", "上下文构建", "历史记录未保存上下文计数。", run.started_at or run.created_at))
+    sequence = 3
+    for index, call in enumerate(providers, 1):
+        trace.append(_historical_trace_event(sequence, "provider_call", "success" if call.success else "failed", "Provider 调用", "模型调用完成" if call.success else "模型调用失败", call.started_at, call.latency_ms, provider_call_index=index, model=call.model, success=call.success, http_status=call.http_status, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0, error_code=call.error_code, credential_name=call.credential_name_snapshot, credential_version=call.credential_version)); sequence += 1
+    for call in tools:
+        summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
+        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), success=call.success, error_code=call.error_code)); sequence += 1
+    generated = run.status == "generated"
+    trace.append(_historical_trace_event(sequence, "output_validation", "success" if generated else "failed", "输出校验", "回复已通过安全输出校验。" if generated else "回复未生成或未通过安全输出校验。", run.finished_at or run.created_at)); sequence += 1
+    trace.append(_historical_trace_event(sequence, "run_completed" if generated else "run_failed", "success" if generated else "failed", "Run 完成" if generated else "Run 失败", "历史调试结果已生成。" if generated else (run.error_code or "历史调试失败"), run.finished_at or run.created_at, None, error_code=run.error_code))
+    elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
+    return {"run":{"id":run.id,"status":run.status,"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":run.error_code,"error_message_summary":run.error_message_summary},"trace":trace}
 
 
 @debug_router.delete("/sessions/{session_id}",status_code=204)
@@ -292,7 +369,14 @@ async def get_agent_runs(
     if end_time: conditions.append(AgentRun.created_at <= end_time)
     total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
     rows = (await session.execute(select(AgentRun).where(*conditions).order_by(AgentRun.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
-    return AgentRunLogPageResponse(page=page, page_size=page_size, total=total, items=[AgentRunLogResponse.model_validate(row, from_attributes=True) for row in rows])
+    conversation_ids = {row.conversation_id for row in rows if row.run_source == "debug_console"}
+    conversations = {row.id: row for row in (await session.execute(select(AgentConversation).where(AgentConversation.id.in_(conversation_ids)))).scalars()} if conversation_ids else {}
+    items = []
+    for row in rows:
+        item = AgentRunLogResponse.model_validate(row, from_attributes=True)
+        conversation = conversations.get(row.conversation_id)
+        items.append(item.model_copy(update={"debug_session_id": conversation.chat_id if conversation and conversation.cookie_id.startswith("debug:") else None}))
+    return AgentRunLogPageResponse(page=page, page_size=page_size, total=total, items=items)
 
 
 @admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)

@@ -138,6 +138,7 @@ class AgentRunLogResponse(BaseModel):
     source_message_id: str
     status: str
     run_source: str
+    debug_session_id: str | None = None
     model: str
     credential_version: int
     provider_call_count: int
