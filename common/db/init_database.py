@@ -1306,6 +1306,81 @@ class DatabaseInitializer:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='自动回复消息日志表';
         """,
 
+        "xy_agent_global_settings": """
+            CREATE TABLE IF NOT EXISTS xy_agent_global_settings (
+                id INT NOT NULL COMMENT '固定单例ID',
+                enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否启用Agent',
+                provider_preset VARCHAR(64) NOT NULL DEFAULT 'deepseek_official' COMMENT '固定DeepSeek官方预设',
+                base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com' COMMENT 'DeepSeek API基础地址',
+                api_key TEXT NOT NULL COMMENT '仅管理员可读取的DeepSeek Key',
+                credential_version INT NOT NULL DEFAULT 0 COMMENT '凭据版本号',
+                default_model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '默认模型',
+                thinking_enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否开启思考模式',
+                reasoning_effort VARCHAR(32) DEFAULT NULL COMMENT '推理强度',
+                system_prompt TEXT NOT NULL COMMENT '系统提示词',
+                reply_mode VARCHAR(32) NOT NULL DEFAULT 'draft' COMMENT 'draft或auto',
+                max_tool_rounds INT NOT NULL DEFAULT 3 COMMENT '后续工具循环最大轮数',
+                request_timeout_seconds INT NOT NULL DEFAULT 30 COMMENT '请求超时秒数',
+                allowed_tools_json JSON NOT NULL COMMENT '允许的固定工具白名单',
+                updated_by BIGINT DEFAULT NULL COMMENT '最后更新管理员ID',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                INDEX idx_ags_updated_at (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='全局DeepSeek Agent配置';
+        """,
+
+        "xy_agent_provider_call_logs": """
+            CREATE TABLE IF NOT EXISTS xy_agent_provider_call_logs (
+                id BIGINT NOT NULL AUTO_INCREMENT,
+                agent_run_id BIGINT DEFAULT NULL COMMENT '后续Agent Run关联',
+                provider_config_id INT NOT NULL DEFAULT 1,
+                credential_version INT NOT NULL,
+                provider_preset VARCHAR(64) NOT NULL,
+                model VARCHAR(120) NOT NULL,
+                request_type VARCHAR(32) NOT NULL DEFAULT 'agent_completion',
+                success TINYINT(1) NOT NULL,
+                http_status INT DEFAULT NULL,
+                finish_reason VARCHAR(64) DEFAULT NULL,
+                error_type VARCHAR(64) DEFAULT NULL,
+                error_code VARCHAR(120) DEFAULT NULL,
+                latency_ms INT DEFAULT NULL,
+                prompt_tokens INT DEFAULT NULL,
+                completion_tokens INT DEFAULT NULL,
+                total_tokens INT DEFAULT NULL,
+                cached_prompt_tokens INT DEFAULT NULL,
+                cache_miss_prompt_tokens INT DEFAULT NULL,
+                tool_call_count INT NOT NULL DEFAULT 0,
+                started_at DATETIME NOT NULL,
+                finished_at DATETIME NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                INDEX idx_apcl_started_request (started_at, request_type),
+                INDEX idx_apcl_success_started (success, started_at),
+                INDEX idx_apcl_credential_started (credential_version, started_at),
+                INDEX idx_apcl_run (agent_run_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider调用审计日志';
+        """,
+
+        "xy_service_health_checks": """
+            CREATE TABLE IF NOT EXISTS xy_service_health_checks (
+                id INT NOT NULL AUTO_INCREMENT,
+                service_type VARCHAR(64) NOT NULL,
+                check_type VARCHAR(32) NOT NULL,
+                credential_version INT DEFAULT NULL,
+                success TINYINT(1) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                latency_ms INT DEFAULT NULL,
+                http_status INT DEFAULT NULL,
+                error_type VARCHAR(64) DEFAULT NULL,
+                error_message_summary TEXT DEFAULT NULL,
+                checked_at DATETIME NOT NULL,
+                PRIMARY KEY (id),
+                INDEX idx_shc_service_checked (service_type, checked_at),
+                INDEX idx_shc_service_credential_checked (service_type, credential_version, checked_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='外部服务健康检查记录';
+        """,
+
         "xy_publish_addresses": """
             CREATE TABLE IF NOT EXISTS xy_publish_addresses (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键ID',
@@ -1822,6 +1897,9 @@ class DatabaseInitializer:
                 
                 # 3. 初始化系统设置
                 await self.init_system_settings()
+
+                # 3.1 初始化全局 Agent 单例配置（无 Key、默认关闭）
+                await self.init_agent_global_settings()
                 
                 # 4. 初始化定时任务配置
                 await self.init_scheduled_tasks()
@@ -1877,6 +1955,25 @@ class DatabaseInitializer:
         
         # 执行索引迁移
         await self.migrate_indexes()
+
+    async def init_agent_global_settings(self):
+        """幂等写入 id=1 的全局 Agent 默认配置，不触碰已有凭据。"""
+        try:
+            async with async_session_maker() as session:
+                await session.execute(text("""
+                    INSERT IGNORE INTO xy_agent_global_settings
+                    (id, enabled, provider_preset, base_url, api_key, credential_version,
+                     default_model, thinking_enabled, system_prompt, reply_mode,
+                     max_tool_rounds, request_timeout_seconds, allowed_tools_json)
+                    VALUES
+                    (1, 0, 'deepseek_official', 'https://api.deepseek.com', '', 0,
+                     'deepseek-v4-flash', 0, '', 'draft', 3, 30,
+                     JSON_ARRAY('search_products', 'get_product_detail',
+                                'list_product_categories', 'search_products_by_category'))
+                """))
+                await session.commit()
+        except Exception as e:
+            logger.warning(f"✗ 初始化全局 Agent 配置失败: {e}")
     
     async def rename_legacy_tables(self):
         """重命名旧表（统一加 xy_ 前缀）"""

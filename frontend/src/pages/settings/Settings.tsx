@@ -34,6 +34,7 @@ import { MenuVisibilitySettings } from './MenuVisibilitySettings'
 import { ThemeAppearanceSettingsCard } from './ThemeAppearanceSettingsCard'
 import { ThemeFontSettingsCard } from './ThemeFontSettingsCard'
 import { ServiceRestartCard } from './ServiceRestartCard'
+import { AgentSettingsCard } from './AgentSettingsCard'
 import { useMenuVisibilityStore } from '@/store/menuVisibilityStore'
 import type {
   AuthFooterAdSettings,
@@ -993,6 +994,10 @@ export function Settings() {
           onChange={handleDisclaimerChange}
           onSave={handleDisclaimerSave}
         />
+      )}
+
+      {user?.is_admin && (
+        <AgentSettingsCard />
       )}
 
       {user?.is_admin && (

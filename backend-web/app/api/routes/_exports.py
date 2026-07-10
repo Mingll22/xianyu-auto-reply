@@ -12,6 +12,7 @@ from fastapi import APIRouter
 from . import (
     activation,
     admin,
+    agent,
     advertisements,
     ai,
     announcements,
@@ -146,6 +147,8 @@ api_router.include_router(risk_control_logs.router, tags=["风控日志"])
 
 # 管理员功能
 api_router.include_router(admin.router, prefix="/admin", tags=["管理员功能"])
+api_router.include_router(agent.admin_settings_router, prefix="/admin")
+api_router.include_router(agent.admin_observability_router, prefix="/admin")
 api_router.include_router(cookies_refresh_logs.router, prefix="/admin", tags=["COOKIES刷新日志"])
 api_router.include_router(api_cookie_renew_logs.router, prefix="/admin", tags=["接口续期Cookies日志"])
 
@@ -176,6 +179,7 @@ api_router.include_router(blacklist.router, tags=["黑名单管理"])  # 已定�
 
 # 搜索
 api_router.include_router(search.router, tags=["商品搜索"])  # 已定义prefix="/search"
+api_router.include_router(agent.status_router)
 
 # 在线聊天
 api_router.include_router(chat_new.router, tags=["在线聊天(新)"])  # 已定义prefix="/chat-new"

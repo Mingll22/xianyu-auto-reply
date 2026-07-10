@@ -37,6 +37,8 @@ from app.services.scheduler.listing_monitor_task import listing_monitor_task_ser
 from app.services.scheduler.seller_fill_task import seller_fill_task_service
 from app.services.scheduler.dm_send_task import dm_send_task_service
 from app.services.scheduler.auto_order_task import auto_order_task_service
+from app.services.scheduler.agent_health_task import agent_health_task_service
+from app.core.config import get_settings
 from app.services.scheduled_task_service import (
     ScheduledTaskService,
     TASK_CODE_REDELIVERY,
@@ -90,6 +92,8 @@ class SchedulerService:
         self._seller_fill_task_handle: Optional[asyncio.Task] = None
         self._dm_send_task_handle: Optional[asyncio.Task] = None
         self._auto_order_task_handle: Optional[asyncio.Task] = None
+        self._agent_deepseek_health_task_handle: Optional[asyncio.Task] = None
+        self._product_intelligence_health_task_handle: Optional[asyncio.Task] = None
         self._redelivery_task = RedeliveryTask()
         self._rate_task = RateTask()
         self._polish_task = polish_task_service
@@ -110,6 +114,7 @@ class SchedulerService:
         self._seller_fill_task = seller_fill_task_service
         self._dm_send_task = dm_send_task_service
         self._auto_order_task = auto_order_task_service
+        self._agent_health_task = agent_health_task_service
     
     @classmethod
     def get_instance(cls) -> "SchedulerService":
@@ -150,6 +155,12 @@ class SchedulerService:
             return
         
         self._running = True
+        if get_settings().dev_health_only:
+            self._agent_deepseek_health_task_handle = asyncio.create_task(self._run_agent_deepseek_health_loop())
+            self._product_intelligence_health_task_handle = asyncio.create_task(self._run_product_intelligence_health_loop())
+            logger.info("[定时任务调度] 开发安全模式：仅启动 Agent 健康检查任务")
+            return
+
         # 启动任务循环
         self._redelivery_task_handle = asyncio.create_task(self._run_redelivery_loop())
         self._rate_task_handle = asyncio.create_task(self._run_rate_loop())
@@ -171,6 +182,8 @@ class SchedulerService:
         self._seller_fill_task_handle = asyncio.create_task(self._run_seller_fill_loop())
         self._dm_send_task_handle = asyncio.create_task(self._run_dm_send_loop())
         self._auto_order_task_handle = asyncio.create_task(self._run_auto_order_loop())
+        self._agent_deepseek_health_task_handle = asyncio.create_task(self._run_agent_deepseek_health_loop())
+        self._product_intelligence_health_task_handle = asyncio.create_task(self._run_product_intelligence_health_loop())
         logger.info("[定时任务调度] 已启动")
     
     def stop(self) -> None:
@@ -240,6 +253,12 @@ class SchedulerService:
         if self._auto_order_task_handle:
             self._auto_order_task_handle.cancel()
             self._auto_order_task_handle = None
+        if self._agent_deepseek_health_task_handle:
+            self._agent_deepseek_health_task_handle.cancel()
+            self._agent_deepseek_health_task_handle = None
+        if self._product_intelligence_health_task_handle:
+            self._product_intelligence_health_task_handle.cancel()
+            self._product_intelligence_health_task_handle = None
         logger.info("[定时任务调度] 已停止")
     
     def get_task_status(self) -> dict:
@@ -1139,6 +1158,34 @@ class SchedulerService:
                 break
 
         logger.info("[定时任务调度] 采集商品自动下单任务循环结束")
+
+    async def _run_agent_deepseek_health_loop(self) -> None:
+        """每 10 分钟执行一次 DeepSeek 主动健康检查。"""
+        logger.info("[定时任务调度] DeepSeek 健康检查循环开始")
+        while self._running:
+            try:
+                await self._agent_health_task.probe_deepseek()
+            except asyncio.CancelledError:
+                break
+            try:
+                await asyncio.sleep(600)
+            except asyncio.CancelledError:
+                break
+        logger.info("[定时任务调度] DeepSeek 健康检查循环结束")
+
+    async def _run_product_intelligence_health_loop(self) -> None:
+        """每 5 分钟请求商品服务只读 /api/health。"""
+        logger.info("[定时任务调度] 商品服务健康检查循环开始")
+        while self._running:
+            try:
+                await self._agent_health_task.probe_product_intelligence()
+            except asyncio.CancelledError:
+                break
+            try:
+                await asyncio.sleep(300)
+            except asyncio.CancelledError:
+                break
+        logger.info("[定时任务调度] 商品服务健康检查循环结束")
 
 
 # 全局实例获取函数
