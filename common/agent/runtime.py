@@ -26,7 +26,7 @@ TOOL_SCHEMAS = [{"type":"function","function":{"name":name,"description":"查询
 
 @dataclass
 class AgentRunResult:
-    run_id: int|None; status: str; reply_text: str|None=None; provider_call_count:int=0; tool_call_count:int=0; prompt_tokens:int=0; completion_tokens:int=0; total_tokens:int=0; error_code:str|None=None
+    run_id: int|None; status: str; reply_text: str|None=None; provider_call_count:int=0; tool_call_count:int=0; prompt_tokens:int=0; completion_tokens:int=0; total_tokens:int=0; error_code:str|None=None; history_message_count:int=0; allowed_tool_count:int=0; elapsed_ms:int=0
 
 def conversation_key(cookie_id: str, chat_id: str, item_id: str|None) -> str: return f"{cookie_id}:{chat_id}:{item_id or ''}"
 def idempotency_key(cookie_id: str, chat_id: str, item_id: str|None, source_message_id: str) -> str: return f"agent:{conversation_key(cookie_id, chat_id, item_id)}:{source_message_id}"
@@ -64,7 +64,7 @@ class AgentRuntime:
         self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary or {"error":code},success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush(); return payload,success,code
     async def _call_provider(self,settings,credential,messages):
-        timeout=aiohttp.ClientTimeout(total=12); started=utc_now(); timer=time.perf_counter(); status=None
+        timeout=aiohttp.ClientTimeout(total=min(max(settings.request_timeout_seconds, 5), 120)); started=utc_now(); timer=time.perf_counter(); status=None
         try:
             payload={"model":settings.default_model,"messages":messages,"tools":TOOL_SCHEMAS,"tool_choice":"auto","stream":False}
             async with aiohttp.ClientSession(timeout=timeout) as client:
@@ -81,28 +81,29 @@ class AgentRuntime:
         if not text or any(x.lower() in text.lower() for x in forbidden): return None
         return text[:500]
     async def generate(self, *, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False)->AgentRunResult:
+        overall_timer=time.perf_counter()
         settings=await AgentGlobalSettingsService(self.session).get_or_create()
-        if not settings.enabled:return AgentRunResult(None,"disabled",error_code="AGENT_DISABLED")
+        if not settings.enabled:return AgentRunResult(None,"disabled",error_code="AGENT_DISABLED", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         credential, credential_error = await resolve_active_agent_credential(self.session, settings)
-        if credential is None:return AgentRunResult(None,"provider_failed",error_code=credential_error)
+        if credential is None:return AgentRunResult(None,"provider_failed",error_code=credential_error, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         lock=AgentConversationLock(cookie_id,chat_id,item_id)
         try:
-            if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY")
-        except Exception: return AgentRunResult(None,"pending",error_code="AGENT_LOCK_UNAVAILABLE")
+            if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        except Exception: return AgentRunResult(None,"pending",error_code="AGENT_LOCK_UNAVAILABLE", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         try:
             conv=await self._conversation(cookie_id,chat_id,buyer_id,item_id); key=idempotency_key(cookie_id,chat_id,item_id,source_message_id)
             existing=(await self.session.execute(select(AgentRun).where(AgentRun.idempotency_key==key))).scalar_one_or_none()
-            if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code)
+            if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
             run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=settings.default_model,credential_version=credential.credential_version,started_at=utc_now()); self.session.add(run); await self.session.flush()
             self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
-            allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
+            history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
             for round_no in range(min(max(settings.max_tool_rounds,0),3)+1):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
                 message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                 await AgentProviderCallRecorder(self.session).record(settings,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []))
-                if error: run.status="provider_failed";run.error_code=error;break
+                if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 if not calls:
                     text=self._validate_reply(message.get("content"));
@@ -117,7 +118,10 @@ class AgentRuntime:
                     except Exception: args={}; result,ok,code=({"error":"参数不合法"},False,"TOOL_ARGUMENT_VALIDATION_FAILED")
                     else: result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
                     run.tool_call_count+=1; messages.append({"role":"tool","tool_call_id":call.get("id",""),"content":json.dumps(result,ensure_ascii=False)[:8192]})
+                    if debug and not ok:
+                        run.status="tool_failed";run.error_code=code;break
+                if run.status == "tool_failed": break
             else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             if run.status=="running":run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
-            run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code)
+            run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000))
         finally: await lock.release()

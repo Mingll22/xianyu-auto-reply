@@ -1,0 +1,151 @@
+"""Agent 调试台的隔离与无发送保证。"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from common.agent import runtime as runtime_module
+from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key
+from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
+from common.services.agent_global_service import utc_now
+
+
+class _Result:
+    def scalar_one_or_none(self):
+        return None
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return []
+
+
+class _Session:
+    def __init__(self):
+        self.added = []
+
+    async def execute(self, _statement):
+        return _Result()
+
+    def add(self, value):
+        if isinstance(value, AgentRun):
+            value.id = len([row for row in self.added if isinstance(row, AgentRun)]) + 1
+            value.provider_call_count = 0
+            value.tool_call_count = 0
+            value.prompt_tokens = 0
+            value.completion_tokens = 0
+            value.total_tokens = 0
+        self.added.append(value)
+
+    async def flush(self):
+        return None
+
+
+class _Lock:
+    def __init__(self, *_args):
+        pass
+
+    async def acquire(self):
+        return True
+
+    async def release(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="业务提示", allowed_tools_json=["search_products"], max_tool_rounds=2)
+    credential = SimpleNamespace(credential_version=7, credential_id=42, credential_name="active-key", api_key="secret")
+    runtime = AgentRuntime(session)
+    provider_credentials = []
+    calls = [
+        ({"tool_calls": [{"id": "tool-1", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, 200, None, utc_now(), 4),
+        ({"content": "有 Wilson 网球拍，系统参考价格请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
+    ]
+
+    async def get_settings(_self):
+        return settings
+
+    async def resolve(_session, _settings):
+        return credential, None
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=100)
+
+    async def provider(_settings, used_credential, _messages):
+        provider_credentials.append(used_credential)
+        return calls.pop(0)
+
+    async def tool(_run, _sequence, name, args, allowed):
+        assert name == "search_products"
+        assert args == {"query": "Wilson"}
+        assert allowed == {"search_products"}
+        return {"items": [{"title": "Wilson"}]}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(cookie_id="debug:9", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="item-1", source_message_id="debug:one", content="查询 Wilson", force=True, debug=True)
+
+    assert result.status == "generated"
+    assert result.provider_call_count == 2
+    assert result.tool_call_count == 1
+    assert result.total_tokens == 34
+    assert provider_credentials == [credential, credential]
+    assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
+    assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]
+    assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+
+
+@pytest.mark.asyncio
+async def test_disabled_or_missing_active_credential_never_calls_provider(monkeypatch):
+    session = _Session()
+    runtime = AgentRuntime(session)
+    called = False
+
+    async def provider(*_args):
+        nonlocal called
+        called = True
+        raise AssertionError("provider must not be called")
+
+    async def disabled(_self):
+        return SimpleNamespace(enabled=False)
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", disabled)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:disabled", content="hello", debug=True)
+    assert result.status == "disabled"
+    assert called is False
+
+    async def enabled(_self):
+        return SimpleNamespace(enabled=True)
+
+    async def no_credential(_session, _settings):
+        return None, "AGENT_NO_ACTIVE_CREDENTIAL"
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", enabled)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", no_credential)
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:no-key", content="hello", debug=True)
+    assert result.status == "provider_failed"
+    assert called is False
+
+
+def test_debug_conversation_key_is_admin_session_and_item_scoped():
+    key = conversation_key("debug:77", "123e4567-e89b-12d3-a456-426614174000", "item-a")
+    assert key == "debug:77:123e4567-e89b-12d3-a456-426614174000:item-a"
+    assert key != conversation_key("debug:78", "123e4567-e89b-12d3-a456-426614174000", "item-a")
+    assert key != conversation_key("debug:77", "123e4567-e89b-12d3-a456-426614174000", "item-b")
+
+
+def test_debug_result_contains_only_safe_structured_fields():
+    result = AgentRunResult(None, "provider_failed", error_code="AGENT_NO_ACTIVE_CREDENTIAL")
+    assert result.error_code == "AGENT_NO_ACTIVE_CREDENTIAL"
+    assert not hasattr(result, "api_key")
+    assert not hasattr(result, "raw_json")

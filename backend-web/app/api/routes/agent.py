@@ -27,6 +27,7 @@ from common.schemas.agent import (
 from common.schemas.common import ApiResponse
 from common.agent.prompts import PLATFORM_SAFETY_PROMPT, build_effective_system_prompt
 from common.agent.runtime import AgentRuntime
+from common.models import AgentConversation, AgentConversationMessage
 from pydantic import BaseModel, Field
 import uuid
 from common.services.agent_global_service import (
@@ -41,17 +42,81 @@ admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"]
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
 debug_router = APIRouter(prefix="/agent-debug", tags=["Agent调试台"])
+
+
 class DebugRunPayload(BaseModel):
-    session_id: str | None = None
+    # UUID 是调试会话的唯一公开标识，禁止把任意字符串当作会话 key 使用。
+    session_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=1000)
     item_id: str | None = Field(default=None, max_length=80)
+
+
+def _trace_event(sequence: int, type: str, status: str, title: str, summary: str, latency_ms: int | None = None, **extra: object) -> dict:
+    """调试台只返回字段白名单；永不透传异常、请求、响应或工具原始结果。"""
+    event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": datetime.now().astimezone().isoformat()}
+    event.update({key: value for key, value in extra.items() if value is not None})
+    return event
+
+
+async def _debug_conversation(session: AsyncSession, admin_id: int, session_id: str) -> AgentConversation | None:
+    # 同时以 cookie/chat 精确约束，避免 LIKE 前缀边界或猜测 UUID 越权。
+    return (await session.execute(select(AgentConversation).where(
+        AgentConversation.cookie_id == f"debug:{admin_id}",
+        AgentConversation.chat_id == session_id,
+        AgentConversation.conversation_key.like(f"debug:{admin_id}:{session_id}:%"),
+    ))).scalar_one_or_none()
+
+
+async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
+    trace = [_trace_event(1, "preflight", "success" if result.run_id else "failed", "Agent 预检", "已完成本地安全预检；调试模式没有发送权限。", result.elapsed_ms)]
+    if not result.run_id:
+        trace.append(_trace_event(2, "run_failed", "failed", "Run 失败", result.error_code or "调试任务未执行", result.elapsed_ms))
+        return trace
+    trace.append(_trace_event(2, "context_built", "success", "上下文构建", "已加载当前调试会话的有限历史。", None, history_message_count=result.history_message_count, item_attached=False, allowed_tool_count=result.allowed_tool_count))
+    calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
+    sequence = 3
+    for index, call in enumerate(calls, 1):
+        trace.append(_trace_event(sequence, "provider_call", "success" if call.success else "failed", "Provider 调用", "模型调用完成" if call.success else "模型调用失败", call.latency_ms, provider_call_index=index, model=call.model, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0))
+        sequence += 1
+    tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == result.run_id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
+    for call in tools:
+        result_count = call.result_summary_json.get("result_count") if isinstance(call.result_summary_json, dict) else None
+        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=result_count or 0, success=call.success, error_code=call.error_code))
+        sequence += 1
+    valid = result.status == "generated"
+    trace.append(_trace_event(sequence, "output_validation", "success" if valid else "failed", "输出校验", "回复文本已通过安全输出校验。" if valid else "回复未通过安全输出校验。", None)); sequence += 1
+    trace.append(_trace_event(sequence, "run_completed" if valid else "run_failed", "success" if valid else "failed", "Run 完成" if valid else "Run 失败", "调试结果已生成，未创建待发送草稿。" if valid else (result.error_code or "调试执行失败"), result.elapsed_ms))
+    return trace
+
+
 @debug_router.post("/run")
 async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    session_id = payload.session_id or str(uuid.uuid4())
+    session_id = str(payload.session_id or uuid.uuid4())
     item = payload.item_id or ""
+    existing = await _debug_conversation(session, current.id, session_id)
+    if existing and existing.item_id != item:
+        raise HTTPException(409, "同一调试会话不能混用不同商品")
     result = await AgentRuntime(session).generate(cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{uuid.uuid4().hex}", content=payload.message.strip(), force=True, debug=True)
+    trace = await _build_debug_trace(session, result)
     await session.commit()
-    return {"session_id":session_id,"run_id":result.run_id,"status":result.status,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens}}
+    return {"session_id":session_id,"run_id":result.run_id,"status":result.status,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
+
+
+@debug_router.get("/sessions/{session_id}")
+async def get_debug_session(session_id: uuid.UUID, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    session_id = str(session_id)
+    conversation = await _debug_conversation(session, current.id, session_id)
+    if not conversation: raise HTTPException(404,"调试会话不存在")
+    rows=list((await session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conversation.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars())
+    recent_runs=list((await session.execute(select(AgentRun).where(AgentRun.conversation_id==conversation.id).order_by(AgentRun.created_at.desc()).limit(6))).scalars())
+    return {"session_id":session_id,"item_id":conversation.item_id or None,"messages":[{"role":x.role,"content":x.content,"created_at":x.created_at} for x in reversed(rows)],"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+
+
+@debug_router.delete("/sessions/{session_id}",status_code=204)
+async def delete_debug_session(session_id: uuid.UUID, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    conversation = await _debug_conversation(session, current.id, str(session_id))
+    if not conversation: raise HTTPException(404,"调试会话不存在")
+    await session.delete(conversation); await session.commit()
 
 def _masked(key: str) -> str:
     return "****" if len(key) < 5 else f"{key[:3]}****{key[-4:]}"
@@ -217,11 +282,12 @@ def _page_offset(page: int, page_size: int) -> int:
 
 @admin_observability_router.get("/runs", response_model=AgentRunLogPageResponse)
 async def get_agent_runs(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
     _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentRunLogPageResponse:
     conditions = [AgentRun.status == status] if status else []
     if model: conditions.append(AgentRun.model == model)
+    if source: conditions.append(AgentRun.run_source == source)
     if start_time: conditions.append(AgentRun.created_at >= start_time)
     if end_time: conditions.append(AgentRun.created_at <= end_time)
     total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
@@ -231,11 +297,12 @@ async def get_agent_runs(
 
 @admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)
 async def get_agent_provider_calls(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), source: Literal["agent_completion", "debug_agent"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
     _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentProviderCallLogPageResponse:
     conditions = [AgentProviderCallLog.model == model] if model else []
     if credential_id: conditions.append(AgentProviderCallLog.credential_id == credential_id)
+    if source: conditions.append(AgentProviderCallLog.request_type == source)
     if start_time: conditions.append(AgentProviderCallLog.started_at >= start_time)
     if end_time: conditions.append(AgentProviderCallLog.started_at <= end_time)
     total = (await session.execute(select(func.count()).select_from(AgentProviderCallLog).where(*conditions))).scalar_one()
@@ -245,14 +312,16 @@ async def get_agent_provider_calls(
 
 @admin_observability_router.get("/tool-calls", response_model=AgentToolCallLogPageResponse)
 async def get_agent_tool_calls(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
     _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentToolCallLogPageResponse:
     conditions = [AgentToolCall.tool_name == tool_name] if tool_name else []
     if start_time: conditions.append(AgentToolCall.created_at >= start_time)
     if end_time: conditions.append(AgentToolCall.created_at <= end_time)
-    total = (await session.execute(select(func.count()).select_from(AgentToolCall).where(*conditions))).scalar_one()
-    rows = (await session.execute(select(AgentToolCall).where(*conditions).order_by(AgentToolCall.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
+    statement = select(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id)
+    if source: conditions.append(AgentRun.run_source == source)
+    total = (await session.execute(select(func.count()).select_from(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id).where(*conditions))).scalar_one()
+    rows = (await session.execute(statement.where(*conditions).order_by(AgentToolCall.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
     return AgentToolCallLogPageResponse(page=page, page_size=page_size, total=total, items=[AgentToolCallLogResponse.model_validate(row, from_attributes=True) for row in rows])
 
 
