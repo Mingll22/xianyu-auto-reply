@@ -25,6 +25,7 @@ from common.schemas.agent import (
     AgentToolCallLogResponse,
 )
 from common.schemas.common import ApiResponse
+from common.agent.prompts import PLATFORM_SAFETY_PROMPT, build_effective_system_prompt
 from common.services.agent_global_service import (
     AgentGlobalSettingsService,
     AgentHealthService,
@@ -130,6 +131,11 @@ async def get_agent_settings(
     service = AgentGlobalSettingsService(session)
     setting = await service.get_or_create()
     return service.to_admin_response(setting)
+
+@admin_settings_router.get("/prompt-preview")
+async def prompt_preview(_: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    setting = await AgentGlobalSettingsService(session).get_or_create()
+    return {"platform_prompt": PLATFORM_SAFETY_PROMPT, "effective_prompt": build_effective_system_prompt(setting.system_prompt)}
 
 
 @admin_settings_router.put("", response_model=AgentSettingsAdminResponse)
