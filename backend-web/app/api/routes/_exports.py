@@ -13,6 +13,7 @@ from . import (
     activation,
     admin,
     agent,
+    agent_drafts,
     advertisements,
     ai,
     announcements,
@@ -52,6 +53,7 @@ from . import (
     orders,
     password_login,
     product_publish,
+    product_intelligence,
     publish_addresses,
     personal_addresses,
     listing_monitor_category,
@@ -180,6 +182,8 @@ api_router.include_router(blacklist.router, tags=["黑名单管理"])  # 已定�
 # 搜索
 api_router.include_router(search.router, tags=["商品搜索"])  # 已定义prefix="/search"
 api_router.include_router(agent.status_router)
+api_router.include_router(agent_drafts.router)
+api_router.include_router(product_intelligence.router)
 
 # 在线聊天
 api_router.include_router(chat_new.router, tags=["在线聊天(新)"])  # 已定义prefix="/chat-new"

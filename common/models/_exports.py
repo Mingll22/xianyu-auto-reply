@@ -65,6 +65,7 @@ from common.models.chat_quick_phrase import ChatQuickPhrase
 from common.models.agent_global_settings import AgentGlobalSettings
 from common.models.agent_provider_call_log import AgentProviderCallLog
 from common.models.service_health_check import ServiceHealthCheck
+from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction
 
 __all__ = [
     "User",
@@ -135,4 +136,5 @@ __all__ = [
     "AgentGlobalSettings",
     "AgentProviderCallLog",
     "ServiceHealthCheck",
+    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction",
 ]

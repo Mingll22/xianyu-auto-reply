@@ -1330,6 +1330,25 @@ class DatabaseInitializer:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='全局DeepSeek Agent配置';
         """,
 
+        "xy_agent_conversations": """
+            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_conversation_messages": """
+            CREATE TABLE IF NOT EXISTS xy_agent_conversation_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, role VARCHAR(16) NOT NULL, content TEXT NOT NULL, message_type VARCHAR(32) NOT NULL DEFAULT 'text', agent_run_id BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_source_message (conversation_id, source_message_id), KEY idx_acm_conversation_created (conversation_id, created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_runs": """
+            CREATE TABLE IF NOT EXISTS xy_agent_runs (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, idempotency_key VARCHAR(400) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', model VARCHAR(120) NOT NULL, credential_version BIGINT NOT NULL DEFAULT 0, provider_call_count BIGINT NOT NULL DEFAULT 0, tool_call_count BIGINT NOT NULL DEFAULT 0, prompt_tokens BIGINT NOT NULL DEFAULT 0, completion_tokens BIGINT NOT NULL DEFAULT 0, total_tokens BIGINT NOT NULL DEFAULT 0, final_reply TEXT NULL, error_code VARCHAR(120) NULL, error_message_summary VARCHAR(500) NULL, started_at DATETIME NULL, finished_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_run_idempotency (idempotency_key), KEY idx_ar_conversation_created (conversation_id, created_at), KEY idx_ar_status_created (status, created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_tool_calls": """
+            CREATE TABLE IF NOT EXISTS xy_agent_tool_calls (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, sequence_no BIGINT NOT NULL, tool_name VARCHAR(80) NOT NULL, arguments_json JSON NOT NULL, result_summary_json JSON NOT NULL, success TINYINT(1) NOT NULL, error_code VARCHAR(120) NULL, latency_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_tool_sequence (agent_run_id, sequence_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_reply_drafts": """
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_approval_actions": """
+            CREATE TABLE IF NOT EXISTS xy_agent_approval_actions (id BIGINT AUTO_INCREMENT PRIMARY KEY, draft_id BIGINT NOT NULL, actor_user_id BIGINT NOT NULL, action VARCHAR(32) NOT NULL, before_content TEXT NULL, after_content TEXT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_aaa_draft_created (draft_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+
         "xy_agent_provider_call_logs": """
             CREATE TABLE IF NOT EXISTS xy_agent_provider_call_logs (
                 id BIGINT NOT NULL AUTO_INCREMENT,

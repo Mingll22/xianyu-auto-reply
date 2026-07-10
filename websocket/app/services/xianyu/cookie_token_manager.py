@@ -920,7 +920,8 @@ class CookieTokenManager:
                     request_duration = time.time() - request_start_time
                     logger.info(f"【{self.cookie_id}】Token刷新API响应: 状态码={response.status}, 耗时={request_duration:.2f}秒")
                     res_json = await response.json()
-                    logger.info(f"【{self.cookie_id}】Token刷新响应: {json.dumps(res_json, ensure_ascii=False)[:500]}")
+                    # 响应可能包含 accessToken/refreshToken，绝不能写入日志。
+                    logger.info(f"【{self.cookie_id}】Token刷新响应已收到（不记录凭据内容）")
 
                     # 检查并更新Cookie
                     if 'set-cookie' in response.headers:
@@ -945,7 +946,7 @@ class CookieTokenManager:
                                 self.last_token_refresh_time = time.time()
                                 self.parent.last_message_received_time = 0
                                 logger.warning(f"【{self.cookie_id}】Token刷新成功，已重置消息接收时间标识")
-                                logger.info(f"【{self.cookie_id}】Token刷新成功，新Token: {new_token}")
+                                logger.info(f"【{self.cookie_id}】Token刷新成功（Token长度={len(new_token)}）")
                                 self.last_token_refresh_status = "success"
                                 # 缓存token和device_id到数据库
                                 await self._set_cached_token(new_token, self.device_id)

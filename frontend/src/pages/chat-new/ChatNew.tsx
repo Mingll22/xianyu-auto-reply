@@ -37,6 +37,7 @@ import { ConfirmModal } from '@/components/common/ConfirmModal'
 import { CustomerOrdersPanel } from './CustomerOrdersPanel'
 import { QuickPhrasesPanel } from './QuickPhrasesPanel'
 import { OrderDetailModal } from './OrderDetailModal'
+import { AgentDraftPanel } from './AgentDraftPanel'
 
 /** 检查昵称是否为纯数字（如用户ID），纯数字视为无效昵称 */
 const isPureDigits = (name: string) => /^\d+$/.test(name)
@@ -1491,6 +1492,7 @@ export function ChatNew() {
       {/* 图片预览弹窗 */}
       {/* 右侧工作区：客户订单 + 快捷短语 */}
       <div className={`${mobileTab === 'tools' ? 'flex' : 'hidden'} md:flex w-full md:w-80 flex-shrink-0 min-h-0 flex-col gap-3 overflow-y-auto md:overflow-visible`}>
+        <AgentDraftPanel accountId={activeAccountId} chatId={activeCid} buyerId={activeConversation?.otherUserId} />
         <CustomerOrdersPanel
           activeCid={activeCid}
           orders={customerOrders}
