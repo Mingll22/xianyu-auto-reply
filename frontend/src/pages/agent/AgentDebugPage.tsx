@@ -19,7 +19,7 @@ export function AgentDebugPage() {
     const content = message.trim(); if (!content || loading) return
     setLoading(true); setError(null); setMessages(rows => [...rows, { role: 'user', content }]); setInput('')
     try {
-      const result = await runAgentDebug({ session_id: sessionId || undefined, message: content }); setSessionId(result.session_id); setLast(result)
+      const result = await runAgentDebug({ session_id: sessionId || undefined, message: content }); setSessionId(result.run_id ? result.session_id : null); setLast(result)
       if (result.reply_text) setMessages(rows => [...rows, { role: 'assistant', content: result.reply_text! }])
       if (result.status !== 'generated') setError(result.trace.at(-1)?.summary || '调试运行未生成回复')
     } catch (e) { setError(getApiErrorMessage(e, '调试运行失败')); setMessages(rows => rows.slice(0, -1)) } finally { setLoading(false) }
