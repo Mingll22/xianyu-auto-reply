@@ -160,6 +160,11 @@ export interface DebugTraceEvent {
   item_attached?: boolean
   allowed_tool_count?: number
 }
+export interface DebugSessionListItem { session_id:string; title:string; item_id:string|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
+export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
+export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; final_reply:string|null; error_code:string|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
+export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
+export interface DebugHistoricalTrace { run:{ id:number; status:string; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
 export interface DebugRunResult {
   session_id: string
   run_id: number | null
@@ -171,7 +176,10 @@ export interface DebugRunResult {
 export interface DebugSession {
   session_id: string
   item_id: string | null
-  messages: Array<{ role:'user'|'assistant'|'tool'; content:string; created_at:string }>
+  messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string }>
+  page:number
+  page_size:number
+  total_messages:number
   runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
 }
 export interface PromptPreview { platform_prompt:string; effective_prompt:string }
@@ -193,5 +201,8 @@ export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
 export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
-export const getAgentDebugSession = (sessionId:string) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`)
+export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
+export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
+export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
+export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)
