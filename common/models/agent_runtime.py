@@ -43,6 +43,7 @@ class AgentRun(Base):
     source_message_id: Mapped[str] = mapped_column(String(160), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(400), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    run_source: Mapped[str] = mapped_column(String(32), nullable=False, default="message")
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     credential_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     provider_call_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

@@ -26,6 +26,9 @@ from common.schemas.agent import (
 )
 from common.schemas.common import ApiResponse
 from common.agent.prompts import PLATFORM_SAFETY_PROMPT, build_effective_system_prompt
+from common.agent.runtime import AgentRuntime
+from pydantic import BaseModel, Field
+import uuid
 from common.services.agent_global_service import (
     AgentGlobalSettingsService,
     AgentHealthService,
@@ -37,6 +40,18 @@ from common.services.agent_global_service import (
 admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"])
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
+debug_router = APIRouter(prefix="/agent-debug", tags=["Agent调试台"])
+class DebugRunPayload(BaseModel):
+    session_id: str | None = None
+    message: str = Field(min_length=1, max_length=1000)
+    item_id: str | None = Field(default=None, max_length=80)
+@debug_router.post("/run")
+async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    session_id = payload.session_id or str(uuid.uuid4())
+    item = payload.item_id or ""
+    result = await AgentRuntime(session).generate(cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{uuid.uuid4().hex}", content=payload.message.strip(), force=True, debug=True)
+    await session.commit()
+    return {"session_id":session_id,"run_id":result.run_id,"status":result.status,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens}}
 
 def _masked(key: str) -> str:
     return "****" if len(key) < 5 else f"{key[:3]}****{key[-4:]}"

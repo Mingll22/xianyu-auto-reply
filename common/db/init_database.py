@@ -1746,6 +1746,9 @@ class DatabaseInitializer:
         "xy_agent_global_settings": [
             ("active_credential_id", "BIGINT DEFAULT NULL COMMENT '当前生效凭据ID'", "credential_version"),
         ],
+        "xy_agent_runs": [
+            ("run_source", "VARCHAR(32) NOT NULL DEFAULT 'message' COMMENT 'message或debug_console'", "status"),
+        ],
         "xy_agent_provider_call_logs": [
             ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
             ("credential_name_snapshot", "VARCHAR(120) DEFAULT NULL COMMENT 'Provider凭据名称快照'", "credential_id"),
