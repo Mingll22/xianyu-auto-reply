@@ -138,6 +138,38 @@ async def test_disabled_or_missing_active_credential_never_calls_provider(monkey
     assert called is False
 
 
+@pytest.mark.asyncio
+async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    provider_responses = [
+        ({"tool_calls": [{"id": "a", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "系统参考价请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
+    ]
+    tool_calls = 0
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=101)
+    async def provider(*_args): return provider_responses.pop(0)
+    async def tool(*_args):
+        nonlocal tool_calls
+        tool_calls += 1
+        return {"items": []}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:cap", content="查询", force=True, debug=True)
+    assert result.status == "generated"
+    assert result.provider_call_count == 2
+    assert tool_calls == 1
+
 def test_debug_conversation_key_is_admin_session_and_item_scoped():
     key = conversation_key("debug:77", "123e4567-e89b-12d3-a456-426614174000", "item-a")
     assert key == "debug:77:123e4567-e89b-12d3-a456-426614174000:item-a"

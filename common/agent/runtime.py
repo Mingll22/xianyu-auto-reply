@@ -99,7 +99,8 @@ class AgentRuntime:
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
             history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
-            for round_no in range(min(max(settings.max_tool_rounds,0),3)+1):
+            max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
+            for round_no in range(max_tool_rounds + 1):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
                 message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                 await AgentProviderCallRecorder(self.session).record(settings,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []))
@@ -111,6 +112,9 @@ class AgentRuntime:
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
+                # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
+                if round_no >= max_tool_rounds:
+                    run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED";break
                 messages.append({"role":"assistant","content":message.get("content") or "","tool_calls":calls})
                 for call in calls:
                     name=(call.get("function") or {}).get("name",""); raw=(call.get("function") or {}).get("arguments","")
