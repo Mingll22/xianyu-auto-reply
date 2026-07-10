@@ -31,14 +31,15 @@ async def pending(current_user:User=Depends(deps.get_current_active_user),sessio
 async def current_draft(payload:CurrentConversation,current_user:User=Depends(deps.get_current_active_user),session:AsyncSession=Depends(deps.get_db_session)):
     account=(await session.execute(select(XYAccount).where(XYAccount.account_id==payload.cookie_id))).scalar_one_or_none()
     if not account or (not is_admin_user(current_user) and account.owner_id!=current_user.id):raise HTTPException(403,"无权访问该账号")
-    c=(await session.execute(select(AgentConversation).where(AgentConversation.cookie_id==payload.cookie_id,AgentConversation.chat_id==payload.chat_id,AgentConversation.item_id==(payload.item_id or "")))).scalars().first()
+    c=(await session.execute(select(AgentConversation).where(AgentConversation.cookie_id==payload.cookie_id,AgentConversation.chat_id==payload.chat_id).order_by(AgentConversation.updated_at.desc()))).scalars().first()
     if not c:return None
     d=(await session.execute(select(AgentReplyDraft).where(AgentReplyDraft.conversation_id==c.id,AgentReplyDraft.status.in_(["pending","edited"])).order_by(AgentReplyDraft.id.desc()))).scalars().first();return view(d) if d else None
 @router.post("/drafts/generate-current")
 async def generate_current(payload:CurrentConversation,current_user:User=Depends(deps.get_current_active_user),session:AsyncSession=Depends(deps.get_db_session)):
     account=(await session.execute(select(XYAccount).where(XYAccount.account_id==payload.cookie_id))).scalar_one_or_none()
     if not account or (not is_admin_user(current_user) and account.owner_id!=current_user.id):raise HTTPException(403,"无权访问该账号")
-    result=await AgentRuntime(session).generate(cookie_id=payload.cookie_id,chat_id=payload.chat_id,buyer_id=payload.buyer_id,item_id=payload.item_id,source_message_id=f"manual:{datetime.now(timezone.utc).timestamp()}",content="请根据当前会话生成一条安全、简洁的回复草稿。",force=True);await session.commit()
+    existing=(await session.execute(select(AgentConversation).where(AgentConversation.cookie_id==payload.cookie_id,AgentConversation.chat_id==payload.chat_id).order_by(AgentConversation.updated_at.desc()))).scalars().first()
+    result=await AgentRuntime(session).generate(cookie_id=payload.cookie_id,chat_id=payload.chat_id,buyer_id=(existing.buyer_id if existing else payload.buyer_id),item_id=(existing.item_id if existing else payload.item_id),source_message_id=f"manual:{datetime.now(timezone.utc).timestamp()}",content="请根据当前会话生成一条安全、简洁的回复草稿。",force=True);await session.commit()
     if result.status!="draft_pending":raise HTTPException(409,detail={"code":result.error_code or result.status,"message":"草稿生成失败"})
     d=(await session.execute(select(AgentReplyDraft).where(AgentReplyDraft.agent_run_id==result.run_id))).scalar_one();return view(d)
 @router.get("/conversations/{conversation_id}/draft")
