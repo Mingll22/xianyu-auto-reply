@@ -77,6 +77,14 @@ def _compile_sql_with_params(statement, parameters):
             if isinstance(parameters, dict):
                 # 字典参数
                 for key, value in parameters.items():
+                    # SQL echo 仅用于本地排障，也不能把凭据写入日志。这里覆盖新旧
+                    # 配置写入路径中常见的敏感参数名，保留其余参数以维持可调试性。
+                    key_lower = str(key).lower()
+                    if any(marker in key_lower for marker in (
+                        "password", "api_key", "apikey", "secret", "token",
+                        "authorization", "cookie", "private_key",
+                    )):
+                        value = "<redacted>"
                     if isinstance(value, str):
                         value = f"'{value}'"
                     elif value is None:

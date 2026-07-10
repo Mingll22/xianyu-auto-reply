@@ -809,8 +809,8 @@ class CookieTokenManager:
                     self.last_token_refresh_time = time.time()
                     self.last_token_refresh_status = "success_from_cache"
                     logger.info(f"【{self.cookie_id}】使用数据库缓存的Token和Device ID")
-                    logger.info(f"【{self.cookie_id}】缓存Token: {cached_token}")
-                    logger.info(f"【{self.cookie_id}】缓存Device ID: {cached_device_id}")
+                    logger.info(f"【{self.cookie_id}】缓存Token已恢复（长度={len(cached_token)}）")
+                    logger.info(f"【{self.cookie_id}】缓存Device ID已恢复")
                     return cached_token
             self.restarted_in_browser_refresh = False
 
