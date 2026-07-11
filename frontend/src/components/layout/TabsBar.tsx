@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { X, Home } from 'lucide-react'
+import { ChevronLeft, ChevronRight, X, Home } from 'lucide-react'
 import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
 import { getMenuAccessFallbackPath, isPathBlockedForUser } from '@/config/navigation'
@@ -194,6 +194,8 @@ export function TabsBar() {
     targetPath: ''
   })
   const menuRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [tabsOverflow, setTabsOverflow] = useState(false)
   const isAdmin = Boolean(user?.is_admin)
   const visibleTabs = tabs.filter((tab) => !hiddenAliasPaths.has(tab.path) && !isPathBlockedForUser(tab.path, hiddenMenuKeys, isAdmin, isExeMode))
 
@@ -225,6 +227,22 @@ export function TabsBar() {
       navigate(getMenuAccessFallbackPath(hiddenMenuKeys, isAdmin, isExeMode))
     }
   }, [tabs, hiddenMenuKeys, isAdmin, isExeMode, activeTab, navigate, removeTab])
+
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const measure = () => setTabsOverflow(element.scrollWidth > element.clientWidth + 2)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    element.addEventListener('scroll', measure, { passive: true })
+    return () => { observer.disconnect(); element.removeEventListener('scroll', measure) }
+  }, [visibleTabs.length])
+
+  useEffect(() => {
+    const activeTabElement = scrollRef.current?.querySelector<HTMLElement>(`[data-tab-path="${activeTab}"]`)
+    activeTabElement?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeTab])
 
   // 点击其他地方关闭右键菜单
   useEffect(() => {
@@ -267,6 +285,10 @@ export function TabsBar() {
     })
   }
 
+  const scrollTabs = (direction: 'left' | 'right') => {
+    scrollRef.current?.scrollBy({ left: direction === 'left' ? -240 : 240, behavior: 'smooth' })
+  }
+
   const handleCloseCurrentTab = () => {
     const { targetPath } = contextMenu
     if (targetPath !== '/dashboard') {
@@ -300,11 +322,14 @@ export function TabsBar() {
 
   return (
     <>
-      <div className="tabs-bar overflow-x-auto scrollbar-hide">
-        <div className="flex min-w-max">
+      <div className="tabs-bar relative overflow-hidden px-0">
+        {tabsOverflow && <button type="button" className="absolute left-0 top-0 z-10 flex h-full w-8 items-center justify-center border-r border-slate-200 bg-white/95 text-slate-600 shadow-sm backdrop-blur hover:text-emerald-700 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300 dark:hover:text-emerald-300" onClick={() => scrollTabs('left')} aria-label="显示左侧标签"><ChevronLeft size={16}/></button>}
+        <div ref={scrollRef} className={`h-full overflow-x-auto scrollbar-hide ${tabsOverflow ? 'px-8' : ''}`}>
+          <div className="flex min-w-max">
           {visibleTabs.map((tab) => (
             <div
               key={tab.path}
+              data-tab-path={tab.path}
               onClick={() => handleTabClick(tab.path)}
               onContextMenu={(e) => handleContextMenu(e, tab.path)}
               className={cn(
@@ -324,7 +349,9 @@ export function TabsBar() {
               )}
             </div>
           ))}
+          </div>
         </div>
+        {tabsOverflow && <button type="button" className="absolute right-0 top-0 z-10 flex h-full w-8 items-center justify-center border-l border-slate-200 bg-white/95 text-slate-600 shadow-sm backdrop-blur hover:text-emerald-700 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300 dark:hover:text-emerald-300" onClick={() => scrollTabs('right')} aria-label="显示右侧标签"><ChevronRight size={16}/></button>}
       </div>
 
       {/* 右键菜单 */}

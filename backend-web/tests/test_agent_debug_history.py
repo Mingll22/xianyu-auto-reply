@@ -5,7 +5,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.api.routes.agent import _debug_title, _historical_trace_event, _safe_product_grounding
+from sqlalchemy import select
+from sqlalchemy.dialects import sqlite
+
+from app.api.routes.agent import _debug_conversation_conditions, _debug_title, _historical_trace_event, _safe_product_grounding
+from common.models import AgentConversation
 
 
 def test_debug_history_title_normalizes_and_bounds_first_user_message():
@@ -36,3 +40,12 @@ def test_product_grounding_projects_only_safe_fields():
     })
     assert query == "Clash V3"
     assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5}]
+
+
+def test_debug_session_query_is_scoped_to_the_current_admin_prefix():
+    statement = select(AgentConversation.id).where(*_debug_conversation_conditions(42))
+    compiled = str(statement.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
+
+    assert "debug:42" in compiled
+    assert "debug:42:%" in compiled
+    assert "debug:41" not in compiled
