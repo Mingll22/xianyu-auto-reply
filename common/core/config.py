@@ -91,6 +91,12 @@ class BaseConfig(BaseSettings):
         alias="PRODUCT_INTELLIGENCE_API_KEY",
         repr=False,
     )
+    # 默认继承部署环境中的代理配置，与仓库其他 HTTP 客户端保持一致；
+    # 如需绕过环境代理，可通过 PRODUCT_INTELLIGENCE_TRUST_ENV=false 显式关闭。
+    product_intelligence_trust_env: bool = Field(
+        default=True,
+        alias="PRODUCT_INTELLIGENCE_TRUST_ENV",
+    )
 
     # 数据库备份文件目录（Docker 环境通过共享卷挂载，本地回退到 backups）
     # 通过环境变量 BACKUP_DIR 配置，禁止写死 localhost / 绝对路径

@@ -35,9 +35,9 @@ _WEAK_ENTITY_RE = re.compile(r"^(?:v\d+|\d+[a-z]{0,3})$", re.IGNORECASE)
 # 这些是内部实现或原始工具结构，任何一个进入最终客户回复都不能安全修复。
 _FORBIDDEN_MARKERS = (
     "reasoning_content", "raw_json", "tool_calls", "search_products", "get_product_detail",
-    "list_product_categories", "search_products_by_category", "deepseek", "agent", "api", "数据库",
-    "database", "authorization", "cookie", "token", "device id", "device_id", "api_key",
-    "reference_price", "reported_quantity", "host.docker.internal", "/api/products",
+    "list_product_categories", "search_products_by_category", "deepseek", "authorization",
+    "device id", "device_id", "api_key", "reference_price", "reported_quantity",
+    "host.docker.internal", "/api/products",
 )
 _UNSAFE_PROMISES = (
     "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格", "发货时间",
@@ -91,18 +91,26 @@ def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, An
     return matches
 
 
-def final_reply_instruction(tool_summaries: Iterable[dict[str, Any]]) -> str:
+def final_reply_instruction(
+    tool_summaries: Iterable[dict[str, Any]],
+    *,
+    grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
+) -> str:
     """最终无工具 Provider Turn 的明确输出契约，不包含原始上游响应。"""
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
+    grounded = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     matches = _tool_matches(summaries)
+    grounded_matches = _tool_matches(grounded)
     brands = {str(item.get("brand")).strip() for item in matches if item.get("brand")}
     if counts and max(counts) == 0:
-        evidence_rule = "本轮商品工具没有查到结果：只说明暂未查到或信息不足，并请客户补充品牌、系列、完整型号或图片；不得举出任何未出现的品牌或系列。"
+        evidence_rule = "当前这轮商品工具没有查到结果：只说明暂未查到或信息不足，并请客户补充品牌、系列、完整型号或图片；不得举出任何未出现的品牌或系列。"
     elif len(brands) > 1:
-        evidence_rule = "本轮结果涉及多个品牌或系列：请客户补充或确认品牌、系列，不得随机选择其中一个。"
+        evidence_rule = "当前这轮结果涉及多个品牌或系列：请客户补充或确认品牌、系列，不得随机选择其中一个。"
     else:
-        evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或本轮商品工具结果。"
+        evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或当前会话中已验证的商品工具结果。"
+    if grounded_matches and not summaries:
+        evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、内部字段或实现说明。价格只能称参考价格或系统参考价格；数量只能称系统记录数量；实际库存、成交价和发货需人工确认。"
@@ -115,6 +123,7 @@ def validate_final_chat_reply(
     *,
     confirmed_user_messages: Iterable[str],
     tool_summaries: Iterable[dict[str, Any]],
+    grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
     max_length: int = MAX_CHAT_REPLY_LENGTH,
 ) -> str:
     """验证事实来源后返回已规范化的最终聊天文本。"""
@@ -133,8 +142,9 @@ def validate_final_chat_reply(
         raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
+    grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
     evidence = "\n".join(str(item or "") for item in confirmed_user_messages)
-    for match in _tool_matches(summaries):
+    for match in _tool_matches(grounded_summaries):
         evidence += "\n" + " ".join(str(match.get(key) or "") for key in ("title", "brand", "category_path"))
     known_ascii = {token.casefold() for token in _ASCII_ENTITY_RE.findall(evidence)}
     for token in _ASCII_ENTITY_RE.findall(text):

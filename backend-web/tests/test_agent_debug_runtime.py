@@ -8,6 +8,7 @@ import pytest
 from common.agent import runtime as runtime_module
 from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key
 from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
+from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
 
 
@@ -212,3 +213,81 @@ def test_debug_result_contains_only_safe_structured_fields():
     assert result.error_code == "AGENT_NO_ACTIVE_CREDENTIAL"
     assert not hasattr(result, "api_key")
     assert not hasattr(result, "raw_json")
+
+
+@pytest.mark.asyncio
+async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(monkeypatch):
+    class _HistoryResult:
+        def __init__(self, scalar=None, rows=None):
+            self._scalar = scalar
+            self._rows = rows or []
+        def scalar_one_or_none(self):
+            return self._scalar
+        def scalars(self):
+            return self
+        def all(self):
+            return self._rows
+
+    class _HistorySession(_Session):
+        def __init__(self):
+            super().__init__()
+            self._execute_calls = 0
+        async def execute(self, _statement):
+            self._execute_calls += 1
+            if self._execute_calls == 1:
+                return _HistoryResult()
+            if self._execute_calls == 2:
+                return _HistoryResult()
+            if self._execute_calls == 3:
+                return _HistoryResult(rows=[
+                    SimpleNamespace(role="user", content="有哪些？"),
+                    SimpleNamespace(role="assistant", content="以下是当前会话里已经查到的商品。"),
+                ])
+            if self._execute_calls == 4:
+                return _HistoryResult(rows=[
+                    SimpleNamespace(
+                        result_summary_json={
+                            "query": "Clash 网球拍",
+                            "result_count": 1,
+                            "top_matches": [{
+                                "product_id": "clash-v3",
+                                "title": "Wilson Clash V3 100",
+                                "brand": "Wilson",
+                                "category_path": "球拍/网球拍",
+                                "reference_price": 1299,
+                                "reported_quantity": 1,
+                            }],
+                        }
+                    ),
+                ])
+            return _HistoryResult()
+
+    session = _HistorySession()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["get_product_detail"], max_tool_rounds=1)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    provider_responses = [
+        ({"tool_calls": [{"id": "detail-1", "function": {"name": "get_product_detail", "arguments": '{"product_id":"clash-v3"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "Wilson Clash V3 的参考价格请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
+    ]
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=200)
+    async def provider(*_args, **_kwargs):
+        return provider_responses.pop(0)
+    async def detail(_product_id):
+        return ProductOut(id="clash-v3", title="Wilson Clash V3 100", brand="Wilson", category_path="球拍/网球拍", reference_price=1299, reported_quantity=1)
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime.product_service, "product", detail)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="item-1", source_message_id="debug:follow-up", content="V3 呢", force=True, debug=True)
+
+    assert result.status == "generated"
+    assert result.reply_text == "Wilson Clash V3 的参考价格请以人工确认为准。"
+    assert result.tool_call_count == 1

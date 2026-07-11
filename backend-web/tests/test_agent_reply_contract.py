@@ -69,6 +69,22 @@ def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
     assert validate_final_chat_reply("Wilson Clash V3 的参考价格请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
 
 
+def test_historical_tool_evidence_can_ground_follow_up_without_repeating_brand():
+    grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="Clash 网球拍")
+    reply = "Wilson Clash V3 的参考价格请以人工确认为准。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["有哪些？", "V3 呢"],
+        tool_summaries=[],
+        grounded_tool_summaries=[grounded],
+    ) == reply
+
+
+def test_internal_content_filter_does_not_reject_regular_words_by_themselves():
+    reply = "数据库里暂时没这款记录，方便发下图片吗？"
+    assert validate_final_chat_reply(reply, confirmed_user_messages=["数据库版有吗？"], tool_summaries=[_summary()]) == reply
+
+
 class _ToolSession:
     def __init__(self): self.added = []
     def add(self, value): self.added.append(value)
@@ -139,6 +155,15 @@ async def test_bff_does_not_retry_client_error_and_classifies_payload_and_timeou
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     with pytest.raises(ProductIntelligenceError, match="UPSTREAM_BAD_REQUEST"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
+    responses = [_Response(422)]
+    seen_kwargs = []
+    monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: seen_kwargs.append(kwargs) or _Client(responses, **kwargs))
+    with pytest.raises(ProductIntelligenceError, match="UPSTREAM_BAD_REQUEST"):
+        await ProductIntelligenceService(base_url="http://bff", trust_env=False)._get("/api/products")
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["trust_env"] is False
+    assert seen_kwargs[0]["timeout"].sock_connect == 3
+    assert seen_kwargs[0]["timeout"].sock_read == 5
     responses = [_Response(200, b"not-json")]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     with pytest.raises(ProductIntelligenceError, match="INVALID_RESPONSE"):

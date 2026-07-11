@@ -30,12 +30,13 @@ def product_intelligence_error_summary(code: str | None) -> str:
         "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_REQUEST": "invalid_tool_arguments",
         "PRODUCT_INTELLIGENCE_NOT_FOUND": "upstream_not_found",
         "PRODUCT_INTELLIGENCE_UPSTREAM_AUTH_FAILED": "upstream_auth_failed",
+        "PRODUCT_INTELLIGENCE_UPSTREAM_CLIENT_ERROR": "upstream_client_error",
     }
     return mapping.get(code or "", "product_intelligence_error")
 
 
 def _status_error_code(status: int) -> str:
-    if status == 400:
+    if status in {400, 422}:
         return "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_REQUEST"
     if status in {401, 403}:
         return "PRODUCT_INTELLIGENCE_UPSTREAM_AUTH_FAILED"
@@ -114,10 +115,11 @@ def rank_product_matches(products: list[ProductOut], query: str) -> list[Product
     return [product for _, product in sorted(indexed, key=lambda item: (-_match_score(item[1], query), item[1].id or "", item[0]))]
 
 class ProductIntelligenceService:
-    def __init__(self, base_url: str | None = None, api_key: str | None = None):
+    def __init__(self, base_url: str | None = None, api_key: str | None = None, trust_env: bool | None = None):
         settings = get_settings()
         self.base_url = (base_url if base_url is not None else settings.product_intelligence_base_url).rstrip("/")
         self.api_key = api_key if api_key is not None else settings.product_intelligence_api_key
+        self.trust_env = settings.product_intelligence_trust_env if trust_env is None else trust_env
     def _require_url(self):
         if not self.base_url: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_NOT_CONFIGURED")
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -127,7 +129,7 @@ class ProductIntelligenceService:
         headers = {"X-API-Key": self.api_key} if self.api_key else None
         for attempt in range(2):
             try:
-                async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as client:
+                async with aiohttp.ClientSession(timeout=timeout, trust_env=self.trust_env) as client:
                     async with client.get(f"{self.base_url}{path}", params=params, headers=headers, allow_redirects=False) as response:
                         if response.status >= 400:
                             code = _status_error_code(response.status)

@@ -19,13 +19,13 @@ from common.agent.output_policy import ChatReplyValidationError, final_reply_ins
 
 class ToolBase(BaseModel): model_config = ConfigDict(extra="forbid")
 class SearchProducts(ToolBase): query: str = Field(min_length=1,max_length=100,description="商品核心词；不要包含价格、库存等自然语言问句，也不要猜测品牌或系列"); brand: str|None=Field(None,max_length=100,description="仅在用户或已确认上下文明确提供品牌时填写"); category_id: str|None=Field(None,max_length=64); include_children: bool=True; page_size:int=Field(5,ge=1,le=10)
-class ProductDetail(ToolBase): product_id: str = Field(min_length=1,max_length=64,description="必须是本轮 search_products 返回的 product_id，不能填写标题、型号或猜测文本")
+class ProductDetail(ToolBase): product_id: str = Field(min_length=1,max_length=64,description="必须是当前会话中已被商品工具验证过的 product_id，不能填写标题、型号或猜测文本")
 class Categories(ToolBase): query: str|None=Field(None,max_length=100); max_depth:int=Field(3,ge=1,le=4)
 class CategorySearch(ToolBase): category_id:str=Field(min_length=1,max_length=64); query:str|None=Field(None,max_length=100); include_children:bool=True; page_size:int=Field(5,ge=1,le=10)
 TOOL_MODELS = {"search_products": SearchProducts, "get_product_detail": ProductDetail, "list_product_categories": Categories, "search_products_by_category": CategorySearch}
 TOOL_DESCRIPTIONS = {
     "search_products": "固定只读商品检索。弱实体（如 V3）没有品牌/系列上下文时只检索该弱实体，不得推断具体系列。结果为零时必须向客户澄清，不得编造例子。",
-    "get_product_detail": "固定只读商品详情。仅可查询同一轮 search_products 已返回的 product_id；不得以标题、型号、自然语言或猜测内容代替 ID。",
+    "get_product_detail": "固定只读商品详情。仅可查询当前会话内商品工具已验证过的 product_id；不得以标题、型号、自然语言或猜测内容代替 ID。",
     "list_product_categories": "固定只读商品分类查询。",
     "search_products_by_category": "固定只读商品分类内检索。",
 }
@@ -82,6 +82,51 @@ class AgentRuntime:
             "category_path": row.category_path, "reference_price": row.reference_price,
             "reported_quantity": row.reported_quantity,
         } for row in rows[:5]]
+    @classmethod
+    def _safe_grounding_summary(cls, summary: Any) -> dict[str, Any] | None:
+        if not isinstance(summary, dict):
+            return None
+        safe: dict[str, Any] = {}
+        if "result_count" in summary:
+            try:
+                safe["result_count"] = int(summary.get("result_count") or 0)
+            except (TypeError, ValueError):
+                safe["result_count"] = 0
+        query = summary.get("query")
+        if isinstance(query, str) and query.strip():
+            safe["query"] = query[:100]
+        matches = summary.get("top_matches")
+        if isinstance(matches, list):
+            safe["top_matches"] = [{
+                key: row.get(key) for key in (
+                    "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
+                )
+            } for row in matches[:5] if isinstance(row, dict)]
+        return safe or None
+    async def _conversation_grounding(self, conversation_id: int, *, limit: int = 12) -> tuple[list[dict[str, Any]], set[str]]:
+        rows = (await self.session.execute(
+            select(AgentToolCall)
+            .join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id)
+            .where(
+                AgentRun.conversation_id == conversation_id,
+                AgentToolCall.success.is_(True),
+                AgentToolCall.tool_name.in_(("search_products", "search_products_by_category", "get_product_detail")),
+            )
+            .order_by(AgentToolCall.id.desc())
+            .limit(limit)
+        )).scalars().all()
+        summaries: list[dict[str, Any]] = []
+        known_product_ids: set[str] = set()
+        for row in reversed(rows):
+            summary = self._safe_grounding_summary(row.result_summary_json)
+            if not summary:
+                continue
+            for match in summary.get("top_matches", []):
+                product_id = str(match.get("product_id") or "").strip()
+                if product_id:
+                    known_product_ids.add(product_id)
+            summaries.append(summary)
+        return summaries, known_product_ids
 
     async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str]):
         started=time.perf_counter(); success=False; code=None; summary:dict[str,Any]={}
@@ -155,8 +200,9 @@ class AgentRuntime:
             messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
             history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
             confirmed_user_messages=[x.content for x in prior if x.role == "user"]
-            tool_summaries: list[dict[str, Any]] = []
-            known_product_ids: set[str] = set()
+            historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
+            current_tool_summaries: list[dict[str, Any]] = []
+            grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
             self._current_known_product_ids = known_product_ids
             max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
             for round_no in range(max_tool_rounds + 1):
@@ -167,7 +213,12 @@ class AgentRuntime:
                 calls=message.get("tool_calls") or []
                 if not calls:
                     try:
-                        text = validate_final_chat_reply(message.get("content"), confirmed_user_messages=confirmed_user_messages, tool_summaries=tool_summaries)
+                        text = validate_final_chat_reply(
+                            message.get("content"),
+                            confirmed_user_messages=confirmed_user_messages,
+                            tool_summaries=current_tool_summaries,
+                            grounded_tool_summaries=grounded_tool_summaries,
+                        )
                     except ChatReplyValidationError as exc:
                         run.status="validation_failed";run.error_code=exc.code;break
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
@@ -192,11 +243,14 @@ class AgentRuntime:
                         elif isinstance(result, dict) and isinstance(result.get("item"), dict):
                             summary = {"result_count": 1, "top_matches": [result["item"]]}
                             known_product_ids.add(str(result["item"].get("product_id")))
-                        tool_summaries.append(summary)
+                        safe_summary = self._safe_grounding_summary(summary)
+                        if safe_summary:
+                            current_tool_summaries.append(safe_summary)
+                            grounded_tool_summaries.append(safe_summary)
                     if not ok:
                         run.status="tool_failed";run.error_code=code;break
                 if run.status == "tool_failed": break
-                messages.append({"role":"system","content":final_reply_instruction(tool_summaries)})
+                messages.append({"role":"system","content":final_reply_instruction(current_tool_summaries, grounded_tool_summaries=grounded_tool_summaries)})
             else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             if run.status=="running":run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))

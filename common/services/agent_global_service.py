@@ -402,7 +402,10 @@ class AgentHealthService:
             headers = {"Accept": "application/json"}
             if settings.product_intelligence_api_key:
                 headers["X-API-Key"] = settings.product_intelligence_api_key
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=10),
+                trust_env=settings.product_intelligence_trust_env,
+            ) as client:
                 async with client.get(f"{base_url}/api/health", headers=headers, allow_redirects=False) as response:
                     http_status = response.status
             success = 200 <= (http_status or 0) < 300
