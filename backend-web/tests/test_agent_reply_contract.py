@@ -138,8 +138,9 @@ class _Client:
 
 
 @pytest.mark.asyncio
-async def test_bff_retries_once_for_502_then_succeeds(monkeypatch):
-    responses = [_Response(502), _Response(200, json.dumps({"items": []}).encode())]
+@pytest.mark.parametrize("status", [502, 503])
+async def test_bff_retries_once_for_retryable_gateway_errors_then_succeeds(monkeypatch, status):
+    responses = [_Response(status), _Response(200, json.dumps({"items": []}).encode())]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     sleeps = []
     async def sleep(delay): sleeps.append(delay)
@@ -154,6 +155,10 @@ async def test_bff_does_not_retry_client_error_and_classifies_payload_and_timeou
     responses = [_Response(400)]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     with pytest.raises(ProductIntelligenceError, match="UPSTREAM_BAD_REQUEST"):
+        await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
+    responses = [_Response(404)]
+    monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
+    with pytest.raises(ProductIntelligenceError, match="NOT_FOUND"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [_Response(422)]
     seen_kwargs = []
