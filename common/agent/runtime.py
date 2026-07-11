@@ -12,17 +12,24 @@ from common.models import AgentConversation, AgentConversationMessage, AgentRepl
 from common.schemas.agent import ALLOWED_TOOL_NAMES
 from common.schemas.product_intelligence import ProductSearchInput
 from common.services.agent_global_service import AgentGlobalSettingsService, AgentProviderCallRecorder, resolve_active_agent_credential, utc_now
-from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService
+from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_summary
 from common.agent.prompts import build_effective_system_prompt
+from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, validate_final_chat_reply
 
 
 class ToolBase(BaseModel): model_config = ConfigDict(extra="forbid")
-class SearchProducts(ToolBase): query: str = Field(min_length=1,max_length=100); brand: str|None=Field(None,max_length=100); category_id: str|None=Field(None,max_length=64); include_children: bool=True; page_size:int=Field(5,ge=1,le=10)
-class ProductDetail(ToolBase): product_id: str = Field(min_length=1,max_length=64)
+class SearchProducts(ToolBase): query: str = Field(min_length=1,max_length=100,description="商品核心词；不要包含价格、库存等自然语言问句，也不要猜测品牌或系列"); brand: str|None=Field(None,max_length=100,description="仅在用户或已确认上下文明确提供品牌时填写"); category_id: str|None=Field(None,max_length=64); include_children: bool=True; page_size:int=Field(5,ge=1,le=10)
+class ProductDetail(ToolBase): product_id: str = Field(min_length=1,max_length=64,description="必须是本轮 search_products 返回的 product_id，不能填写标题、型号或猜测文本")
 class Categories(ToolBase): query: str|None=Field(None,max_length=100); max_depth:int=Field(3,ge=1,le=4)
 class CategorySearch(ToolBase): category_id:str=Field(min_length=1,max_length=64); query:str|None=Field(None,max_length=100); include_children:bool=True; page_size:int=Field(5,ge=1,le=10)
 TOOL_MODELS = {"search_products": SearchProducts, "get_product_detail": ProductDetail, "list_product_categories": Categories, "search_products_by_category": CategorySearch}
-TOOL_SCHEMAS = [{"type":"function","function":{"name":name,"description":"查询只读商品资料","parameters":model.model_json_schema()}} for name, model in TOOL_MODELS.items()]
+TOOL_DESCRIPTIONS = {
+    "search_products": "固定只读商品检索。弱实体（如 V3）没有品牌/系列上下文时只检索该弱实体，不得推断具体系列。结果为零时必须向客户澄清，不得编造例子。",
+    "get_product_detail": "固定只读商品详情。仅可查询同一轮 search_products 已返回的 product_id；不得以标题、型号、自然语言或猜测内容代替 ID。",
+    "list_product_categories": "固定只读商品分类查询。",
+    "search_products_by_category": "固定只读商品分类内检索。",
+}
+TOOL_SCHEMAS = [{"type":"function","function":{"name":name,"description":TOOL_DESCRIPTIONS[name],"parameters":model.model_json_schema()}} for name, model in TOOL_MODELS.items()]
 
 @dataclass
 class AgentRunResult:
@@ -82,22 +89,28 @@ class AgentRuntime:
             if name not in ALLOWED_TOOL_NAMES or name not in allowed: raise ValueError("TOOL_NOT_ALLOWED")
             data=TOOL_MODELS[name].model_validate(args)
             if name=="get_product_detail":
+                if data.product_id not in getattr(self, "_current_known_product_ids", set()):
+                    raise ValueError("TOOL_ARGUMENT_GROUNDING_FAILED")
                 product = await self.product_service.product(data.product_id)
-                payload = product.model_dump()
+                payload = {"item": self._safe_product_matches([product])[0]}
                 summary = {"result_count": 1, "top_matches": self._safe_product_matches([product])}
             elif name=="list_product_categories":
                 rows=await self.product_service.category_tree(); payload={"categories":[x.model_dump() for x in rows[:20]]}
             else:
-                query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=getattr(data,"page_size",5))); payload={"items":[x.model_dump() for x in rows[:10]]}
+                query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=getattr(data,"page_size",5))); payload={"items":self._safe_product_matches(rows)}
                 summary={"result_count": len(payload["items"]), "query": query[:100], "top_matches": self._safe_product_matches(rows)}
             if not summary:
                 summary={"result_count":len(payload.get("items",payload.get("categories",[]))) if isinstance(payload,dict) else 1}
             success=True
         except ValidationError: payload={"error":"参数不合法"}; code="TOOL_ARGUMENT_VALIDATION_FAILED"
-        except ValueError as exc: payload={"error":"工具不允许"}; code=str(exc)
-        except ProductIntelligenceError as exc: payload={"error":"商品服务暂不可用","code":exc.code}; code=exc.code
+        except ValueError as exc:
+            code=str(exc); payload={"error":"工具参数缺少已确认依据","code":code}
+        except ProductIntelligenceError as exc:
+            code=exc.code; payload={"error":"商品服务暂不可用","code":code}
         except Exception: payload={"error":"工具执行失败"}; code="TOOL_EXECUTION_FAILED"
-        self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary or {"error":code},success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
+        if not success:
+            summary = summary or {"result_count": 0, "error_code": code, "error_category": product_intelligence_error_summary(code)}
+        self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary,success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush(); return payload,success,code
     async def _call_provider(self,settings,credential,messages, *, tools_enabled: bool = True):
         timeout=aiohttp.ClientTimeout(total=min(max(settings.request_timeout_seconds, 5), 120)); started=utc_now(); timer=time.perf_counter(); status=None
@@ -113,12 +126,11 @@ class AgentRuntime:
         except asyncio.TimeoutError: return {},{},status,"PROVIDER_TIMEOUT",started,round((time.perf_counter()-timer)*1000)
         except Exception: return {},{},status,"PROVIDER_REQUEST_FAILED",started,round((time.perf_counter()-timer)*1000)
     @staticmethod
-    def _validate_reply(content:Any)->str|None:
-        text=str(content or "").strip()
-        forbidden=("api_key","raw_json","host.docker.internal","/api/products",'"tool_calls"',"reported_quantity","reference_price")
-        unsafe_promises=("实时库存","保证有货","一定有货","最低价","最终成交价","保证价格")
-        if not text or any(x.lower() in text.lower() for x in forbidden) or any(x in text for x in unsafe_promises): return None
-        return text[:500]
+    def _validate_reply(content:Any, *, confirmed_user_messages: list[str] | None = None, tool_summaries: list[dict[str, Any]] | None = None)->str|None:
+        try:
+            return validate_final_chat_reply(content, confirmed_user_messages=confirmed_user_messages or [], tool_summaries=tool_summaries or [])
+        except ChatReplyValidationError:
+            return None
     async def generate(self, *, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False)->AgentRunResult:
         overall_timer=time.perf_counter()
         settings=await AgentGlobalSettingsService(self.session).get_or_create()
@@ -142,6 +154,10 @@ class AgentRuntime:
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
             history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
+            confirmed_user_messages=[x.content for x in prior if x.role == "user"]
+            tool_summaries: list[dict[str, Any]] = []
+            known_product_ids: set[str] = set()
+            self._current_known_product_ids = known_product_ids
             max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
             for round_no in range(max_tool_rounds + 1):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
@@ -150,8 +166,10 @@ class AgentRuntime:
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 if not calls:
-                    text=self._validate_reply(message.get("content"));
-                    if not text: run.status="validation_failed";run.error_code="INVALID_MODEL_RESPONSE";break
+                    try:
+                        text = validate_final_chat_reply(message.get("content"), confirmed_user_messages=confirmed_user_messages, tool_summaries=tool_summaries)
+                    except ChatReplyValidationError as exc:
+                        run.status="validation_failed";run.error_code=exc.code;break
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
@@ -165,9 +183,20 @@ class AgentRuntime:
                     except Exception: args={}; result,ok,code=({"error":"参数不合法"},False,"TOOL_ARGUMENT_VALIDATION_FAILED")
                     else: result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
                     run.tool_call_count+=1; messages.append({"role":"tool","tool_call_id":call.get("id",""),"content":json.dumps(result,ensure_ascii=False)[:8192]})
+                    if ok:
+                        summary = {"result_count": len(result.get("items", [])) if isinstance(result, dict) else 0}
+                        if isinstance(result, dict) and isinstance(result.get("items"), list):
+                            summary["top_matches"] = result["items"]
+                            summary["query"] = str(args.get("query") or "")[:100]
+                            known_product_ids.update(str(row.get("product_id")) for row in result["items"] if isinstance(row, dict) and row.get("product_id"))
+                        elif isinstance(result, dict) and isinstance(result.get("item"), dict):
+                            summary = {"result_count": 1, "top_matches": [result["item"]]}
+                            known_product_ids.add(str(result["item"].get("product_id")))
+                        tool_summaries.append(summary)
                     if not ok:
                         run.status="tool_failed";run.error_code=code;break
                 if run.status == "tool_failed": break
+                messages.append({"role":"system","content":final_reply_instruction(tool_summaries)})
             else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             if run.status=="running":run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
             run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))

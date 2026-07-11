@@ -10,7 +10,42 @@ from common.core.config import get_settings
 from common.schemas.product_intelligence import CategoryOut, ProductOut, ProductSearchInput
 
 class ProductIntelligenceError(Exception):
-    def __init__(self, code: str): self.code = code
+    """对 Agent/Trace 安全公开的商品服务故障分类。"""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+
+
+def product_intelligence_error_summary(code: str | None) -> str:
+    """Trace 使用的短分类，绝不携带 URL、响应正文或异常文本。"""
+    mapping = {
+        "PRODUCT_INTELLIGENCE_TIMEOUT": "upstream_timeout",
+        "PRODUCT_INTELLIGENCE_UNAVAILABLE": "upstream_unavailable",
+        "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_GATEWAY": "upstream_bad_gateway",
+        "PRODUCT_INTELLIGENCE_INVALID_RESPONSE": "invalid_upstream_payload",
+        "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_REQUEST": "invalid_tool_arguments",
+        "PRODUCT_INTELLIGENCE_NOT_FOUND": "upstream_not_found",
+        "PRODUCT_INTELLIGENCE_UPSTREAM_AUTH_FAILED": "upstream_auth_failed",
+    }
+    return mapping.get(code or "", "product_intelligence_error")
+
+
+def _status_error_code(status: int) -> str:
+    if status == 400:
+        return "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_REQUEST"
+    if status in {401, 403}:
+        return "PRODUCT_INTELLIGENCE_UPSTREAM_AUTH_FAILED"
+    if status == 404:
+        return "PRODUCT_INTELLIGENCE_NOT_FOUND"
+    if status in _RETRYABLE_STATUS_CODES:
+        return "PRODUCT_INTELLIGENCE_UPSTREAM_BAD_GATEWAY"
+    if 400 <= status < 500:
+        return "PRODUCT_INTELLIGENCE_UPSTREAM_CLIENT_ERROR"
+    return "PRODUCT_INTELLIGENCE_UPSTREAM_ERROR"
 
 
 # 仅保留已由当前商品库调查验证过的别名，集中在此处以避免业务代码散落硬编码。
@@ -79,17 +114,27 @@ def rank_product_matches(products: list[ProductOut], query: str) -> list[Product
     return [product for _, product in sorted(indexed, key=lambda item: (-_match_score(item[1], query), item[1].id or "", item[0]))]
 
 class ProductIntelligenceService:
-    def __init__(self, base_url: str | None = None): self.base_url = (base_url if base_url is not None else get_settings().product_intelligence_base_url).rstrip("/")
+    def __init__(self, base_url: str | None = None, api_key: str | None = None):
+        settings = get_settings()
+        self.base_url = (base_url if base_url is not None else settings.product_intelligence_base_url).rstrip("/")
+        self.api_key = api_key if api_key is not None else settings.product_intelligence_api_key
     def _require_url(self):
         if not self.base_url: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_NOT_CONFIGURED")
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        self._require_url(); timeout = aiohttp.ClientTimeout(sock_connect=3, total=8)
+        self._require_url()
+        timeout = aiohttp.ClientTimeout(sock_connect=3, sock_read=5, total=8)
         params = {key: value for key, value in (params or {}).items() if value is not None}
+        headers = {"X-API-Key": self.api_key} if self.api_key else None
         for attempt in range(2):
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as client:
-                    async with client.get(f"{self.base_url}{path}", params=params, allow_redirects=False) as response:
-                        if response.status >= 400: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_UPSTREAM_ERROR")
+                async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as client:
+                    async with client.get(f"{self.base_url}{path}", params=params, headers=headers, allow_redirects=False) as response:
+                        if response.status >= 400:
+                            code = _status_error_code(response.status)
+                            if response.status in _RETRYABLE_STATUS_CODES and attempt == 0:
+                                await asyncio.sleep(0.1)
+                                continue
+                            raise ProductIntelligenceError(code)
                         chunks: list[bytes] = []
                         size = 0
                         async for chunk in response.content.iter_chunked(64 * 1024):
@@ -98,15 +143,22 @@ class ProductIntelligenceService:
                                 raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_RESPONSE_TOO_LARGE")
                             chunks.append(chunk)
                         body = b"".join(chunks)
-                        # 已读取响应体以实施 2 MiB 上限；直接从同一字节串解析，
-                        # 不再二次读取 aiohttp response 流。
-                        try: return json.loads(body)
-                        except Exception: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_INVALID_RESPONSE")
-            except ProductIntelligenceError: raise
+                        try:
+                            return json.loads(body)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_INVALID_RESPONSE")
+            except ProductIntelligenceError:
+                raise
             except asyncio.TimeoutError:
-                if attempt: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_TIMEOUT")
+                if attempt == 0:
+                    await asyncio.sleep(0.1)
+                    continue
+                raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_TIMEOUT")
             except aiohttp.ClientError:
-                if attempt: raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_UNAVAILABLE")
+                if attempt == 0:
+                    await asyncio.sleep(0.1)
+                    continue
+                raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_UNAVAILABLE")
         raise ProductIntelligenceError("PRODUCT_INTELLIGENCE_UNAVAILABLE")
     @staticmethod
     def _text(value: Any) -> str | None:

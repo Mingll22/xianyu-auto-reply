@@ -63,7 +63,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     provider_credentials = []
     calls = [
         ({"tool_calls": [{"id": "tool-1", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, 200, None, utc_now(), 4),
-        ({"content": "有 Wilson 网球拍，系统参考价格请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
+        ({"content": "## **有 Wilson 网球拍**\n\n- 系统参考价格请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
     ]
 
     async def get_settings(_self):
@@ -83,7 +83,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
         assert name == "search_products"
         assert args == {"query": "Wilson"}
         assert allowed == {"search_products"}
-        return {"items": [{"title": "Wilson"}]}, True, None
+        return {"items": [{"product_id": "wilson-1", "title": "Wilson"}]}, True, None
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
@@ -95,6 +95,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     result = await runtime.generate(cookie_id="debug:9", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="item-1", source_message_id="debug:one", content="查询 Wilson", force=True, debug=True)
 
     assert result.status == "generated"
+    assert result.reply_text == "有 Wilson 网球拍\n\n1. 系统参考价格请以人工确认结果为准。"
     assert result.provider_call_count == 2
     assert result.tool_call_count == 1
     assert result.total_tokens == 34
@@ -160,7 +161,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     async def tool(*_args):
         nonlocal tool_calls
         tool_calls += 1
-        return {"items": []}, True, None
+        return {"items": [{"product_id": "wilson-1", "title": "Wilson"}]}, True, None
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
@@ -173,6 +174,31 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     assert result.provider_call_count == 2
     assert tool_calls == 1
     assert provider_tools_enabled == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_draft_runtime_persists_the_same_normalized_plain_text_contract(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=102)
+    async def provider(*_args, **_kwargs):
+        return {"content": "# 回复\n\n**参考价格**需要人工确认。"}, {}, 200, None, utc_now(), 1
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    result = await runtime.generate(cookie_id="account", chat_id="chat", buyer_id=None, item_id="", source_message_id="draft:plain", content="价格多少", force=True, debug=False)
+    drafts = [value for value in session.added if isinstance(value, AgentReplyDraft)]
+    assert result.status == "draft_pending"
+    assert result.reply_text == "回复\n\n参考价格需要人工确认。"
+    assert [draft.content for draft in drafts] == [result.reply_text]
 
 def test_debug_conversation_key_is_admin_session_and_item_scoped():
     key = conversation_key("debug:77", "123e4567-e89b-12d3-a456-426614174000", "item-a")
