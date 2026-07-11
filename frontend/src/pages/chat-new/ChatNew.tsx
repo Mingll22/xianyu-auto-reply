@@ -38,6 +38,8 @@ import { CustomerOrdersPanel } from './CustomerOrdersPanel'
 import { QuickPhrasesPanel } from './QuickPhrasesPanel'
 import { OrderDetailModal } from './OrderDetailModal'
 import { AgentDraftPanel } from './AgentDraftPanel'
+import { FixtureChatNew } from './FixtureChatNew'
+import { isAgentDraftFixtureEnabled } from './devFixtureDraftTransport'
 
 /** 检查昵称是否为纯数字（如用户ID），纯数字视为无效昵称 */
 const isPureDigits = (name: string) => /^\d+$/.test(name)
@@ -53,6 +55,10 @@ const canRecallMessage = (message: ChatMessage) =>
   Date.now() - toTimestampMs(message.time) <= 120_000
 
 export function ChatNew() {
+  return isAgentDraftFixtureEnabled() ? <FixtureChatNew /> : <ChatNewWorkspace />
+}
+
+function ChatNewWorkspace() {
   const { addToast } = useUIStore()
 
   // 账号相关（分页加载）
