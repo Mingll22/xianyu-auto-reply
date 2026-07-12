@@ -63,6 +63,7 @@ from common.models.xy_personal_blacklist import XYPersonalBlacklist
 from common.models.xy_platform_blacklist import XYPlatformBlacklist
 from common.models.chat_quick_phrase import ChatQuickPhrase
 from common.models.agent_global_settings import AgentGlobalSettings
+from common.models.agent_legacy_config_claim import AgentLegacyConfigClaim
 from common.models.agent_user_settings import AgentUserSettings
 from common.models.agent_provider_call_log import AgentProviderCallLog
 from common.models.agent_provider_credential import AgentProviderCredential
@@ -136,6 +137,7 @@ __all__ = [
     "XYPlatformBlacklist",
     "ChatQuickPhrase",
     "AgentGlobalSettings",
+    "AgentLegacyConfigClaim",
     "AgentUserSettings",
     "AgentProviderCallLog",
     "AgentProviderCredential",

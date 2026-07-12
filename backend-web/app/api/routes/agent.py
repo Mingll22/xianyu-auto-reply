@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, AgentUserSettings, User
+from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, AgentUserSettings, User
 from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
@@ -47,6 +47,10 @@ class DebugRunPayload(BaseModel):
     session_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=1000)
     item_id: str | None = Field(default=None, max_length=80)
+
+
+class LegacyConfigClaimPayload(BaseModel):
+    confirm: Literal[True]
 
 
 _TRACE_EXTRA_FIELDS = frozenset({
@@ -293,6 +297,99 @@ async def _test_user_credential(config, credential: AgentProviderCredential) -> 
         success = False
     latency_ms = round((time.perf_counter() - started) * 1000)
     return success, "healthy" if success else "unavailable", latency_ms
+
+
+async def _legacy_claim_state(session: AsyncSession, platform_user_id: int, *, lock: bool = False) -> tuple[AgentGlobalSettings | None, AgentProviderCredential | None, AgentUserSettings | None, AgentLegacyConfigClaim | None]:
+    global_stmt = select(AgentGlobalSettings).where(AgentGlobalSettings.id == 1)
+    if lock:
+        global_stmt = global_stmt.with_for_update()
+    legacy = (await session.execute(global_stmt)).scalar_one_or_none()
+    setting_stmt = select(AgentUserSettings).where(AgentUserSettings.platform_user_id == platform_user_id)
+    if lock:
+        setting_stmt = setting_stmt.with_for_update()
+    existing_settings = (await session.execute(setting_stmt)).scalar_one_or_none()
+    if legacy is None or legacy.active_credential_id is None:
+        return legacy, None, existing_settings, None
+    credential_stmt = select(AgentProviderCredential).where(AgentProviderCredential.id == legacy.active_credential_id)
+    claim_stmt = select(AgentLegacyConfigClaim).where(AgentLegacyConfigClaim.legacy_global_settings_id == legacy.id)
+    if lock:
+        credential_stmt = credential_stmt.with_for_update()
+        claim_stmt = claim_stmt.with_for_update()
+    credential = (await session.execute(credential_stmt)).scalar_one_or_none()
+    claim = (await session.execute(claim_stmt)).scalar_one_or_none()
+    return legacy, credential, existing_settings, claim
+
+
+@admin_settings_router.get("/legacy-config")
+async def get_legacy_config_summary(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    """Safe claimability summary: deliberately contains neither key nor prompt."""
+    legacy, credential, existing_settings, claim = await _legacy_claim_state(session, current.id)
+    credential_is_unowned = bool(credential and credential.platform_user_id is None)
+    return {
+        "legacy_global_settings_exists": legacy is not None,
+        "legacy_credential_exists": credential is not None,
+        "legacy_credential_unowned": credential_is_unowned,
+        "current_user_has_settings": existing_settings is not None,
+        "already_claimed": claim is not None,
+        "claimable": bool(legacy and credential and credential_is_unowned and not existing_settings and not claim),
+        "enabled": bool(legacy and legacy.enabled),
+        "trigger_mode": legacy.trigger_mode if legacy and legacy.trigger_mode in {"manual", "incoming_draft"} else "manual",
+        "credential_version": credential.credential_version if credential else None,
+    }
+
+
+@admin_settings_router.post("/legacy-config/claim", status_code=201)
+async def claim_legacy_config(payload: LegacyConfigClaimPayload, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    """Explicitly claim exactly one unowned legacy config in one locked transaction."""
+    del payload  # Literal[True] is the required explicit confirmation marker.
+    legacy, credential, existing_settings, claim = await _legacy_claim_state(session, current.id, lock=True)
+    if legacy is None or credential is None:
+        raise HTTPException(409, "没有可认领的旧 Agent 配置")
+    if claim is not None:
+        raise HTTPException(409, "旧 Agent 配置已被认领")
+    if existing_settings is not None:
+        raise HTTPException(409, "当前用户已有 Agent 配置，不能覆盖")
+    if credential.platform_user_id is not None:
+        raise HTTPException(409, "旧 Credential 已有归属，不能认领")
+    if not credential.enabled or not credential.api_key.strip():
+        raise HTTPException(409, "旧 Credential 不可用于认领")
+    # The business fields are copied, but activation is deliberately reset to a
+    # safe state. Claiming never turns on incoming automation by itself.
+    setting = AgentUserSettings(
+        platform_user_id=current.id,
+        enabled=False,
+        trigger_mode="manual",
+        provider=legacy.provider_preset,
+        base_url=legacy.base_url,
+        model=legacy.default_model,
+        business_prompt=legacy.system_prompt,
+        allowed_tools_json=list(legacy.allowed_tools_json or []),
+        max_tool_rounds=legacy.max_tool_rounds,
+        request_timeout_seconds=legacy.request_timeout_seconds,
+        active_credential_id=credential.id,
+        settings_version=1,
+        updated_by=current.id,
+    )
+    session.add(setting)
+    credential.platform_user_id = current.id
+    credential.updated_by = current.id
+    await session.flush()
+    session.add(AgentLegacyConfigClaim(
+        legacy_global_settings_id=legacy.id,
+        credential_id=credential.id,
+        platform_user_id=current.id,
+        settings_id=setting.id,
+        settings_version=setting.settings_version,
+    ))
+    response = {
+        "settings_id": setting.id,
+        "settings_version": setting.settings_version,
+        "credential_id": credential.id,
+        "enabled": setting.enabled,
+        "trigger_mode": setting.trigger_mode,
+    }
+    await session.commit()
+    return response
 
 @admin_settings_router.get("/credentials", response_model=list[CredentialListItem])
 async def list_credentials(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):

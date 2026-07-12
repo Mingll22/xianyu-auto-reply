@@ -1357,6 +1357,21 @@ class DatabaseInitializer:
                 PRIMARY KEY (id), UNIQUE KEY uk_aus_platform_user (platform_user_id), KEY idx_aus_platform_user (platform_user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='平台用户Agent配置';
         """,
+        "xy_agent_legacy_config_claims": """
+            CREATE TABLE IF NOT EXISTS xy_agent_legacy_config_claims (
+                id BIGINT NOT NULL AUTO_INCREMENT,
+                legacy_global_settings_id BIGINT NOT NULL,
+                credential_id BIGINT NOT NULL,
+                platform_user_id BIGINT NOT NULL,
+                settings_id BIGINT NOT NULL,
+                settings_version BIGINT NOT NULL,
+                claimed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uk_alcc_global_settings (legacy_global_settings_id),
+                UNIQUE KEY uk_alcc_credential (credential_id),
+                UNIQUE KEY uk_alcc_target_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='旧全局Agent配置显式认领审计';
+        """,
 
         "xy_agent_conversations": """
             CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

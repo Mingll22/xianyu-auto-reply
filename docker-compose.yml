@@ -100,7 +100,8 @@ services:
       - PRODUCT_INTELLIGENCE_API_KEY=${PRODUCT_INTELLIGENCE_API_KEY:-}
       - BROWSER_HEADLESS=true
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - SQL_ECHO=${SQL_ECHO:-true}
+      # Parameterized SQL may contain credentials or prompts; opt in explicitly for local diagnostics.
+      - SQL_ECHO=${SQL_ECHO:-false}
       - TOKEN_CACHE_TTL_MIN_HOURS=${TOKEN_CACHE_TTL_MIN_HOURS:-5}
       - TOKEN_CACHE_TTL_MAX_HOURS=${TOKEN_CACHE_TTL_MAX_HOURS:-10}
       - TZ=Asia/Shanghai
