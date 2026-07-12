@@ -7,6 +7,7 @@ from typing import Any
 
 
 MAX_CHAT_REPLY_LENGTH = 500
+MAX_DISPLAYED_PRODUCTS = 3
 
 
 class ChatReplyValidationError(ValueError):
@@ -91,6 +92,23 @@ def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, An
     return matches
 
 
+def _displayed_grounded_product_count(text: str, summaries: Iterable[dict[str, Any]]) -> int:
+    """Count only complete, grounded product titles visible to the customer.
+
+    This is deliberately a validation boundary rather than a text rewrite: a
+    fourth product must be corrected by the Provider so its surrounding prose
+    remains coherent.  We only use persisted safe tool summaries, never model
+    guesses or title-derived IDs.
+    """
+    visible_titles: set[str] = set()
+    folded = text.casefold()
+    for match in _tool_matches(summaries):
+        title = str(match.get("title") or "").strip()
+        if title and title.casefold() in folded:
+            visible_titles.add(title.casefold())
+    return len(visible_titles)
+
+
 def final_reply_instruction(
     tool_summaries: Iterable[dict[str, Any]],
     *,
@@ -113,7 +131,8 @@ def final_reply_instruction(
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
-        "工具名、内部字段或实现说明。价格只能称参考价格或系统参考价格；数量只能称系统记录数量；实际库存、成交价和发货需人工确认。"
+        "工具名、内部字段或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；价格只能称参考价格或系统参考价格；"
+        "数量只能称系统记录数量；实际库存、成交价和发货需人工确认。"
         + evidence_rule
     )
 
@@ -153,6 +172,9 @@ def validate_final_chat_reply(
             continue
         if normalized not in known_ascii:
             raise ChatReplyValidationError("CHAT_REPLY_UNGROUNDED_ENTITY")
+
+    if _displayed_grounded_product_count(text, grounded_summaries) > MAX_DISPLAYED_PRODUCTS:
+        raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PRODUCTS")
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     if counts and max(counts) == 0:

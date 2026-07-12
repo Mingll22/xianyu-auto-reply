@@ -245,6 +245,40 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
 
 
 @pytest.mark.asyncio
+async def test_second_invalid_candidate_fails_once_without_persisting_candidate_or_recalling_tools(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    provider_requests = []
+    replies = ["我保证有货。", "最低价就是这个。"]
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=105)
+    async def provider(_settings, _credential, messages, **kwargs):
+        provider_requests.append((list(messages), kwargs["tools_enabled"]))
+        return {"content": replies.pop(0)}, {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}, 200, None, utc_now(), 1
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:unsafe-twice", content="有货吗", force=True, debug=True)
+
+    assert result.status == "validation_failed"
+    assert result.error_code == "CHAT_REPLY_UNSAFE_PROMISE"
+    assert result.provider_call_count == 2
+    assert result.total_tokens == 10
+    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False]
+    assert "我保证有货。" not in "\n".join(str(message) for message in provider_requests[1][0])
+    assert not any(getattr(value, "role", None) == "assistant" for value in session.added)
+    assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+
+
+@pytest.mark.asyncio
 async def test_draft_runtime_persists_the_same_normalized_plain_text_contract(monkeypatch):
     session = _Session()
     settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)

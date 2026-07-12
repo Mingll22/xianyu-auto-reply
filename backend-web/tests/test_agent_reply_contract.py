@@ -69,6 +69,16 @@ def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
     assert validate_final_chat_reply("Wilson Clash V3 的参考价格请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
 
 
+def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting_text():
+    products = [
+        {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}
+        for index in range(1, 5)
+    ]
+    reply = "\n".join(f"{row['title']} 的参考价格请人工确认。" for row in products)
+    with pytest.raises(ChatReplyValidationError, match="TOO_MANY_PRODUCTS"):
+        validate_final_chat_reply(reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)])
+
+
 def test_historical_tool_evidence_can_ground_follow_up_without_repeating_brand():
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="Clash 网球拍")
     reply = "Wilson Clash V3 的参考价格请以人工确认为准。"

@@ -262,7 +262,7 @@ class AgentRuntime:
                         messages.append({"role": "system", "content": (
                             "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
                             "不得承诺实时库存、一定有货、保证有货、价格或发货；价格仅称参考价格，"
-                            "数量仅称系统记录数量，均需人工确认。不得调用工具。"
+                            "数量仅称系统记录数量，均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。不得调用工具。"
                         )})
                         continue
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
