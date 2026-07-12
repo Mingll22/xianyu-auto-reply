@@ -178,6 +178,73 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
 
 
 @pytest.mark.asyncio
+async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    prior_summary = {
+        "result_count": 1,
+        "query": "Clash",
+        "top_matches": [{"product_id": "verified-clash-v3", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 1090, "reported_quantity": 2}],
+    }
+    provider_messages = []
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=103)
+    async def grounding(_conversation_id): return [prior_summary], {"verified-clash-v3"}
+    async def provider(_settings, _credential, messages, **_kwargs):
+        provider_messages.extend(messages)
+        return {"content": "Wilson Clash V3 的系统参考价格请以人工确认为准。"}, {}, 200, None, utc_now(), 1
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_conversation_grounding", grounding)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:follow-up", content="V3 呢", force=True, debug=True)
+
+    assert result.status == "generated"
+    grounding_context = [message["content"] for message in provider_messages if message["role"] == "system" and "已验证的商品依据" in message["content"]]
+    assert len(grounding_context) == 1
+    assert "verified-clash-v3" in grounding_context[0]
+    assert "raw_json" not in grounding_context[0]
+
+
+@pytest.mark.asyncio
+async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    provider_tools_enabled = []
+    replies = ["我保证有货。", "系统记录数量请以人工确认为准。"]
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=104)
+    async def provider(_settings, _credential, _messages, **kwargs):
+        provider_tools_enabled.append(kwargs["tools_enabled"])
+        return {"content": replies.pop(0)}, {}, 200, None, utc_now(), 1
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:unsafe", content="有货吗", force=True, debug=True)
+
+    assert result.status == "generated"
+    assert result.reply_text == "系统记录数量请以人工确认为准。"
+    assert result.provider_call_count == 2
+    assert provider_tools_enabled == [False, False]
+
+
+@pytest.mark.asyncio
 async def test_draft_runtime_persists_the_same_normalized_plain_text_contract(monkeypatch):
     session = _Session()
     settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)

@@ -103,6 +103,36 @@ class AgentRuntime:
                 )
             } for row in matches[:5] if isinstance(row, dict)]
         return safe or None
+
+    @staticmethod
+    def _grounding_context_instruction(summaries: list[dict[str, Any]]) -> str | None:
+        """将已持久化的白名单商品依据带入续轮，不透传上游原始响应。"""
+        products: list[dict[str, Any]] = []
+        known_ids: set[str] = set()
+        for summary in summaries:
+            for match in summary.get("top_matches", []):
+                if not isinstance(match, dict):
+                    continue
+                product_id = str(match.get("product_id") or "").strip()
+                if not product_id or product_id in known_ids:
+                    continue
+                known_ids.add(product_id)
+                products.append({
+                    key: match.get(key) for key in (
+                        "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
+                    )
+                })
+                if len(products) >= 20:
+                    break
+            if len(products) >= 20:
+                break
+        if not products:
+            return None
+        return (
+            "以下是当前会话中已验证的商品依据，仅用于本轮事实核验和工具参数选择："
+            + json.dumps(products, ensure_ascii=False, separators=(",", ":"))
+            + "。如需调用 get_product_detail，product_id 必须逐字使用上述 product_id；标题、型号或猜测文本都不是有效 product_id。"
+        )
     async def _conversation_grounding(self, conversation_id: int, *, limit: int = 12) -> tuple[list[dict[str, Any]], set[str]]:
         rows = (await self.session.execute(
             select(AgentToolCall)
@@ -204,10 +234,16 @@ class AgentRuntime:
             current_tool_summaries: list[dict[str, Any]] = []
             grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
             self._current_known_product_ids = known_product_ids
+            grounding_context = self._grounding_context_instruction(historical_tool_summaries)
+            if grounding_context:
+                messages.append({"role": "system", "content": grounding_context})
             max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
-            for round_no in range(max_tool_rounds + 1):
+            final_reply_retry = False
+            # 预留一次禁工具的输出纠正机会；模型候选不合规时不应靠放宽
+            # 校验来“修复”，也不应再次执行商品工具。
+            for round_no in range(max_tool_rounds + 2):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
-                message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages,tools_enabled=round_no < max_tool_rounds); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                 await AgentProviderCallRecorder(self.session).record(settings,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []))
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
@@ -220,7 +256,15 @@ class AgentRuntime:
                             grounded_tool_summaries=grounded_tool_summaries,
                         )
                     except ChatReplyValidationError as exc:
-                        run.status="validation_failed";run.error_code=exc.code;break
+                        if final_reply_retry:
+                            run.status="validation_failed";run.error_code=exc.code;break
+                        final_reply_retry = True
+                        messages.append({"role": "system", "content": (
+                            "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
+                            "不得承诺实时库存、一定有货、保证有货、价格或发货；价格仅称参考价格，"
+                            "数量仅称系统记录数量，均需人工确认。不得调用工具。"
+                        )})
+                        continue
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
