@@ -3413,7 +3413,7 @@ class DatabaseInitializer:
 
 
     async def create_default_admin(self):
-        """创建默认管理员用户 (admin/admin123)"""
+        """创建默认管理员用户；默认凭据绝不写入日志。"""
         logger.info("检查默认管理员用户...")
         
         try:
@@ -3443,7 +3443,7 @@ class DatabaseInitializer:
                 
                 logger.info("✓ 默认管理员用户创建成功")
                 logger.info("  用户名: admin")
-                logger.info("  密码: admin123")
+                logger.warning("  请在首次登录后立即修改初始密码。")
                 
         except IntegrityError:
             logger.info("✓ 管理员用户已存在，跳过创建")

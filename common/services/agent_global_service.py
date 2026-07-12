@@ -381,6 +381,7 @@ class AgentHealthService:
             http_status=http_status,
             error_type=error_type,
             latency_ms=latency_ms,
+            phase="health_check",
         )
         return check
 

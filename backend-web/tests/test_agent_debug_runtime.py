@@ -147,7 +147,60 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert provider_credentials == [credential, credential]
     assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
     assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_manual", "debug_manual"]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+
+
+@pytest.mark.asyncio
+async def test_transient_provider_failure_records_retry_phase(monkeypatch):
+    session = _Session()
+    runtime = AgentRuntime(session)
+    calls = [
+        ({}, {}, None, "PROVIDER_REQUEST_FAILED", utc_now(), 1),
+        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
+    ]
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=108)
+
+    async def provider(*_args, **_kwargs):
+        return calls.pop(0)
+
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    result = await runtime.generate(
+        platform_user_id=9, cookie_id="debug:9", chat_id="retry", buyer_id=None,
+        item_id="", source_message_id="debug:retry", content="帮我查一下", force=True,
+    )
+
+    assert result.status == "draft_pending"
+    assert result.provider_call_count == 2
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["final_generation", "retry"]
+
+
+@pytest.mark.asyncio
+async def test_output_correction_phase_is_persisted(monkeypatch):
+    session = _Session()
+    runtime = AgentRuntime(session)
+    calls = [
+        ({"content": "保证有货，最低价给你。"}, {}, 200, None, utc_now(), 1),
+        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
+    ]
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=109)
+
+    async def provider(*_args, **_kwargs):
+        return calls.pop(0)
+
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    result = await runtime.generate(platform_user_id=9, cookie_id="debug:9", chat_id="correction", buyer_id=None, item_id="", source_message_id="debug:correction", content="帮我查一下", force=True)
+
+    assert result.status == "draft_pending"
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["final_generation", "output_correction"]
 
 
 @pytest.mark.asyncio

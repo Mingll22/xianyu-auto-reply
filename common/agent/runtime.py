@@ -270,9 +270,14 @@ class AgentRuntime:
             # 校验来“修复”，也不应再次执行商品工具。
             for round_no in range(max_tool_rounds + 2):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
-                message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
-                phase="debug_manual" if debug else ("output_correction" if final_reply_retry else ("final_generation" if round_no >= max_tool_rounds else "decision"))
-                await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []),phase=phase)
+                message = {}; usage = {}; http_status = None; error = None; started = utc_now(); latency = 0
+                for provider_attempt in range(2):
+                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                    calls = message.get("tool_calls") or []
+                    phase = "debug_manual" if debug else ("retry" if provider_attempt else ("output_correction" if final_reply_retry else ("decision" if calls else "final_generation")))
+                    await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(calls),phase=phase)
+                    if error not in {"PROVIDER_TIMEOUT", "PROVIDER_REQUEST_FAILED"} or provider_attempt or time.monotonic() > deadline:
+                        break
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 if not calls:
