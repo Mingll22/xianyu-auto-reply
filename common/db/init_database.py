@@ -1342,6 +1342,21 @@ class DatabaseInitializer:
                 PRIMARY KEY (id), UNIQUE KEY uk_apc_name (name), INDEX idx_apc_enabled (enabled), INDEX idx_apc_last_test_status (last_test_status)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider凭据';
         """,
+        "xy_agent_user_settings": """
+            CREATE TABLE IF NOT EXISTS xy_agent_user_settings (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 0, trigger_mode VARCHAR(32) NOT NULL DEFAULT 'manual',
+                provider VARCHAR(64) NOT NULL DEFAULT 'deepseek_official', base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com',
+                model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash', temperature DOUBLE NOT NULL DEFAULT 0.7, max_tokens INT NOT NULL DEFAULT 1024, business_prompt TEXT NOT NULL,
+                prompt_version INT NOT NULL DEFAULT 1, product_intelligence_enabled TINYINT(1) NOT NULL DEFAULT 0,
+                product_intelligence_base_url VARCHAR(512) NOT NULL DEFAULT '', product_timeout_seconds INT NOT NULL DEFAULT 8,
+                product_retry_policy VARCHAR(32) NOT NULL DEFAULT 'transient_once', max_grounded_products INT NOT NULL DEFAULT 3,
+                allowed_tools_json JSON NOT NULL, max_tool_rounds INT NOT NULL DEFAULT 3, request_timeout_seconds INT NOT NULL DEFAULT 30, active_credential_id BIGINT NULL, settings_version INT NOT NULL DEFAULT 1,
+                updated_by BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_aus_platform_user (platform_user_id), KEY idx_aus_platform_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='平台用户Agent配置';
+        """,
 
         "xy_agent_conversations": """
             CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -1750,6 +1765,12 @@ class DatabaseInitializer:
         ],
         "xy_agent_runs": [
             ("run_source", "VARCHAR(32) NOT NULL DEFAULT 'message' COMMENT 'message或debug_console'", "status"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "conversation_id"),
+            ("agent_settings_id", "BIGINT DEFAULT NULL", "platform_user_id"),
+            ("settings_version", "BIGINT DEFAULT NULL", "agent_settings_id"),
+            ("credential_id", "BIGINT DEFAULT NULL", "settings_version"),
+            ("effective_prompt_hash", "VARCHAR(64) DEFAULT NULL", "credential_id"),
+            ("resolved_config_hash", "VARCHAR(64) DEFAULT NULL", "effective_prompt_hash"),
         ],
         "xy_agent_reply_drafts": [
             ("send_idempotency_key", "VARCHAR(128) DEFAULT NULL", "status"),
@@ -1757,6 +1778,17 @@ class DatabaseInitializer:
         "xy_agent_provider_call_logs": [
             ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
             ("credential_name_snapshot", "VARCHAR(120) DEFAULT NULL COMMENT 'Provider凭据名称快照'", "credential_id"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "agent_run_id"),
+            ("phase", "VARCHAR(32) DEFAULT NULL", "platform_user_id"),
+        ],
+        "xy_agent_provider_credentials": [
+            ("platform_user_id", "BIGINT DEFAULT NULL", "id"),
+        ],
+        "xy_agent_user_settings": [
+            ("temperature", "DOUBLE NOT NULL DEFAULT 0.7", "model"),
+            ("max_tokens", "INT NOT NULL DEFAULT 1024", "temperature"),
+            ("max_tool_rounds", "INT NOT NULL DEFAULT 3", "allowed_tools_json"),
+            ("request_timeout_seconds", "INT NOT NULL DEFAULT 30", "max_tool_rounds"),
         ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),

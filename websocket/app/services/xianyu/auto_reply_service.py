@@ -1112,35 +1112,50 @@ class AutoReplyService:
                         return None
                     return keyword_reply
 
-                # 全局 Agent 启用时只生成草稿，绝不进入旧账号级 AI；未配置 Key 也不回退旧 Key。
-                from common.services.agent_global_service import AgentGlobalSettingsService
-                agent_settings = await AgentGlobalSettingsService(session).get_or_create()
-                if agent_settings.enabled:
-                    from common.agent.runtime import AgentRuntime, stable_source_message_id
-                    source_message_id = str((reply_trace or {}).get("source_message_id") or stable_source_message_id(
-                        cookie_id=self.cookie_id, chat_id=chat_id, item_id=item_id, sender_id=send_user_id,
-                        message_time=msg_time, content=send_message,
-                    ))
-                    runtime = AgentRuntime(session)
+                # The account owner is the only authority for Agent runtime
+                # configuration.  No global setting or fallback user is allowed.
+                from common.agent.runtime import AgentRuntime, stable_source_message_id
+                from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
+                account = await self._get_account(session)
+                if not account or account.owner_id is None:
+                    if reply_trace is not None:
+                        reply_trace.update(process_status="skipped", decision_reason="agent_owner_missing", reply_strategy="agent_draft")
+                    return None
+                try:
+                    config = await AgentUserConfigResolver(session).resolve(
+                        account.owner_id, request_source="websocket_incoming", xy_account_id=self.cookie_id,
+                    )
+                except AgentConfigResolutionError as exc:
+                    if reply_trace is not None:
+                        reply_trace.update(process_status="skipped", decision_reason=exc.code, reply_strategy="agent_draft")
+                    return None
+                source_message_id = str((reply_trace or {}).get("source_message_id") or stable_source_message_id(
+                    cookie_id=self.cookie_id, chat_id=chat_id, item_id=item_id, sender_id=send_user_id,
+                    message_time=msg_time, content=send_message,
+                ))
+                runtime = AgentRuntime(session)
+                # A disabled setting is a terminal Agent decision: do not invoke
+                # the legacy AI path, product tool, provider, or sender.
+                if config.enabled:
                     await runtime.record_incoming_message(
                         cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
                         item_id=item_id, source_message_id=source_message_id, content=send_message,
                     )
-                    if agent_settings.trigger_mode == "incoming_draft":
-                        result = await runtime.generate(
-                            cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
-                            item_id=item_id, source_message_id=source_message_id, content=send_message,
-                        )
-                        await session.commit()
-                    else:
-                        result = None
-                        await session.commit()
-                    if reply_trace is not None:
-                        reply_trace["process_status"] = "success" if result is None or result.status == "draft_pending" else "failed"
-                        reply_trace["decision_reason"] = "agent_manual_waiting" if result is None else ("agent_draft_generated" if result.status == "draft_pending" else (result.error_code or "agent_failed"))
-                        reply_trace["reply_strategy"] = "agent_draft"
-                    # draft/auto 均安全降级为人工审批；本轮没有自动发送。
-                    return None
+                if config.enabled and config.trigger_mode == "incoming_draft":
+                    result = await runtime.generate(
+                        platform_user_id=account.owner_id, resolved_config=config,
+                        cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
+                        item_id=item_id, source_message_id=source_message_id, content=send_message,
+                    )
+                else:
+                    result = None
+                await session.commit()
+                if reply_trace is not None:
+                    reply_trace["process_status"] = "success" if result is None or result.status == "draft_pending" else "failed"
+                    reply_trace["decision_reason"] = "agent_manual_waiting" if config.trigger_mode == "manual" else ("agent_draft_generated" if result and result.status == "draft_pending" else (getattr(result, "error_code", None) or "agent_disabled"))
+                    reply_trace["reply_strategy"] = "agent_draft"
+                # incoming_draft only makes a Draft; there is never a send path.
+                return None
                 
                 ai_reply = await self.get_ai_reply(
                     session, send_user_name, send_user_id, send_message, item_id, chat_id

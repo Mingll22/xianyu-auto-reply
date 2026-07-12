@@ -22,6 +22,8 @@ class AgentProviderCallLog(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     agent_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="后续 Agent Run 关联")
+    platform_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    phase: Mapped[str | None] = mapped_column(String(32), nullable=True)
     provider_config_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     credential_version: Mapped[int] = mapped_column(Integer, nullable=False)
     credential_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

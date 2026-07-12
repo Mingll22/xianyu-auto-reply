@@ -115,7 +115,7 @@ async def test_detail_tool_rejects_titles_not_returned_product_ids_before_bff(mo
     runtime._current_known_product_ids = {"real-id"}
     _payload, success, code = await runtime._tool(SimpleNamespace(id=7), 1, "get_product_detail", {"product_id": "Wilson Clash V3"}, {"get_product_detail"})
     assert success is False
-    assert code == "TOOL_ARGUMENT_GROUNDING_FAILED"
+    assert code == "tool_argument_grounding_failed"
     assert called is False
 
 
@@ -164,16 +164,16 @@ async def test_bff_retries_once_for_retryable_gateway_errors_then_succeeds(monke
 async def test_bff_does_not_retry_client_error_and_classifies_payload_and_timeout(monkeypatch):
     responses = [_Response(400)]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="UPSTREAM_BAD_REQUEST"):
+    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [_Response(404)]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="NOT_FOUND"):
+    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [_Response(422)]
     seen_kwargs = []
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: seen_kwargs.append(kwargs) or _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="UPSTREAM_BAD_REQUEST"):
+    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
         await ProductIntelligenceService(base_url="http://bff", trust_env=False)._get("/api/products")
     assert len(seen_kwargs) == 1
     assert seen_kwargs[0]["trust_env"] is False
@@ -181,12 +181,12 @@ async def test_bff_does_not_retry_client_error_and_classifies_payload_and_timeou
     assert seen_kwargs[0]["timeout"].sock_read == 5
     responses = [_Response(200, b"not-json")]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="INVALID_RESPONSE"):
+    with pytest.raises(ProductIntelligenceError, match="product_intelligence_schema_error"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [asyncio.TimeoutError(), asyncio.TimeoutError()]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     async def no_wait(_delay): return None
     monkeypatch.setattr(product_module.asyncio, "sleep", no_wait)
-    with pytest.raises(ProductIntelligenceError, match="TIMEOUT"):
+    with pytest.raises(ProductIntelligenceError, match="product_intelligence_timeout"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
-    assert product_intelligence_error_summary("PRODUCT_INTELLIGENCE_TIMEOUT") == "upstream_timeout"
+    assert product_intelligence_error_summary("product_intelligence_timeout") == "upstream_timeout"

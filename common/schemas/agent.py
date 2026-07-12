@@ -21,6 +21,8 @@ class AgentSettingsUpdate(BaseModel):
     provider_preset: Literal["deepseek_official"] | None = None
     base_url: str | None = Field(default=None, max_length=512)
     default_model: str | None = Field(default=None, min_length=1, max_length=120)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=16384)
     thinking_enabled: bool | None = None
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     system_prompt: str | None = Field(default=None, max_length=20000)
@@ -30,6 +32,11 @@ class AgentSettingsUpdate(BaseModel):
     max_tool_rounds: int | None = Field(default=None, ge=0, le=10)
     request_timeout_seconds: int | None = Field(default=None, ge=5, le=120)
     allowed_tools: list[str] | None = Field(default=None, max_length=len(DEFAULT_ALLOWED_TOOLS))
+    product_intelligence_enabled: bool | None = None
+    product_intelligence_base_url: str | None = Field(default=None, max_length=512)
+    product_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
+    product_retry_policy: str | None = Field(default=None, max_length=32)
+    max_grounded_products: int | None = Field(default=None, ge=1, le=5)
 
     @field_validator("base_url")
     @classmethod
@@ -57,11 +64,14 @@ class AgentSettingsAdminResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    settings_version: int
     enabled: bool
     provider_preset: str
     base_url: str
     active_credential_id: int | None
     default_model: str
+    temperature: float
+    max_tokens: int
     thinking_enabled: bool
     reasoning_effort: str | None
     system_prompt: str
@@ -70,6 +80,11 @@ class AgentSettingsAdminResponse(BaseModel):
     max_tool_rounds: int
     request_timeout_seconds: int
     allowed_tools: list[str]
+    product_intelligence_enabled: bool
+    product_intelligence_base_url: str
+    product_timeout_seconds: int
+    product_retry_policy: str
+    max_grounded_products: int
     updated_by: int | None
     created_at: datetime
     updated_at: datetime

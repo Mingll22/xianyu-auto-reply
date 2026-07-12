@@ -7,9 +7,10 @@ from common.db.base_class import Base
 
 class AgentProviderCredential(Base):
     __tablename__ = "xy_agent_provider_credentials"
-    __table_args__ = (Index("idx_apc_enabled", "enabled"), Index("idx_apc_last_test_status", "last_test_status"))
+    __table_args__ = (Index("idx_apc_enabled", "enabled"), Index("idx_apc_last_test_status", "last_test_status"), Index("idx_apc_platform_user", "platform_user_id"))
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
+    platform_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
     api_key: Mapped[str] = mapped_column(Text, nullable=False, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     credential_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

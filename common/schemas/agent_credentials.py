@@ -16,4 +16,4 @@ class CredentialListItem(BaseModel):
     id:int; name:str; masked_key:str; enabled:bool; active:bool; credential_version:int
     last_test_status:str|None; last_test_at:datetime|None; last_success_at:datetime|None
 class CredentialDetail(CredentialListItem):
-    api_key:str = Field(repr=False)
+    """Credential detail deliberately has no plaintext API key field."""

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import deps
 from app.services.agent_draft_send_service import AgentDraftSendService
 from common.agent.runtime import AgentRuntime
+from common.services.agent_user_config_resolver import AgentUserConfigResolver
 from common.models import AgentApprovalAction, AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, User, XYAccount
 from common.utils.auth_scope import is_admin_user
 
@@ -112,7 +113,9 @@ async def _generate(session: AsyncSession, c: AgentConversation, user: User, reg
     ).order_by(AgentConversationMessage.created_at.desc()).limit(1))).scalars().first()
     if not source:
         raise HTTPException(409, detail={"code": "AGENT_NO_BUYER_MESSAGE", "message": "当前会话没有可用于生成草稿的买家消息"})
+    config = await AgentUserConfigResolver(session).resolve(user.id, request_source="manual_draft", xy_account_id=c.cookie_id)
     result = await AgentRuntime(session).generate(
+        platform_user_id=user.id, resolved_config=config,
         cookie_id=c.cookie_id, chat_id=c.chat_id, buyer_id=c.buyer_id, item_id=c.item_id,
         source_message_id=source.source_message_id, content=source.content, force=regenerate,
     )

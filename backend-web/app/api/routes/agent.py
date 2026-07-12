@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Literal
+import time
 
+import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import AgentGlobalSettings, AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, User
+from common.models import AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, AgentUserSettings, User
 from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
@@ -25,18 +27,14 @@ from common.schemas.agent import (
     AgentToolCallLogResponse,
 )
 from common.schemas.common import ApiResponse
-from common.agent.prompts import PLATFORM_SAFETY_PROMPT, build_effective_system_prompt
+from common.agent.prompts import PLATFORM_SAFETY_PROMPT
 from common.agent.runtime import AgentRuntime
+from common.services.product_intelligence_service import product_intelligence_error_contract
 from common.models import AgentConversation, AgentConversationMessage
 from pydantic import BaseModel, Field
 import uuid
-from common.services.agent_global_service import (
-    AgentGlobalSettingsService,
-    AgentHealthService,
-    AgentObservabilityService,
-    resolve_active_agent_credential,
-    get_agent_public_status,
-)
+from common.services.agent_global_service import AgentObservabilityService
+from common.services.agent_user_config_resolver import AgentUserConfigResolver
 
 admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"])
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
@@ -56,6 +54,7 @@ _TRACE_EXTRA_FIELDS = frozenset({
     "provider_call_index", "model", "finish_reason", "prompt_tokens",
     "completion_tokens", "total_tokens", "success", "http_status",
     "tool_name", "arguments_summary", "result_count", "error_code",
+    "error",
     "sequence_no", "credential_name", "credential_version",
     "query", "top_matches",
 })
@@ -66,6 +65,11 @@ def _trace_event(sequence: int, type: str, status: str, title: str, summary: str
     event = {"sequence": sequence, "type": type, "status": status, "title": title, "summary": summary, "latency_ms": latency_ms, "created_at": datetime.now().astimezone().isoformat()}
     event.update({key: value for key, value in extra.items() if key in _TRACE_EXTRA_FIELDS and value is not None})
     return event
+
+
+def _safe_error(code: str | None) -> dict | None:
+    """规范化新旧持久化错误码；只返回面向管理员的安全字段。"""
+    return product_intelligence_error_contract(code)
 
 
 async def _debug_conversation(session: AsyncSession, admin_id: int, session_id: str) -> AgentConversation | None:
@@ -136,7 +140,8 @@ async def list_debug_sessions(
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     trace = [_trace_event(1, "preflight", "success" if result.run_id else "failed", "Agent 预检", "已完成本地安全预检；调试模式没有发送权限。", result.elapsed_ms)]
     if not result.run_id:
-        trace.append(_trace_event(2, "run_failed", "failed", "Run 失败", result.error_code or "调试任务未执行", result.elapsed_ms))
+        error = _safe_error(result.error_code)
+        trace.append(_trace_event(2, "run_failed", "failed", error["message"] if error else "Run 失败", error["safe_detail"] if error else "调试任务未执行", result.elapsed_ms, error_code=error["code"] if error else result.error_code, error=error))
         return trace
     trace.append(_trace_event(2, "context_built", "success", "上下文构建", "已加载当前调试会话的有限历史。", None, history_message_count=result.history_message_count, item_attached=result.item_attached, allowed_tool_count=result.allowed_tool_count))
     calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
@@ -148,11 +153,13 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     for call in tools:
         summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
         query, top_matches = _safe_product_grounding(summary)
-        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=call.error_code))
+        error = _safe_error(call.error_code)
+        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", error["message"] if error else "商品工具调用", error["safe_detail"] if error else "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=error["code"] if error else call.error_code, error=error))
         sequence += 1
     valid = result.status == "generated"
     trace.append(_trace_event(sequence, "output_validation", "success" if valid else "failed", "输出校验", "回复文本已通过安全输出校验。" if valid else "回复未通过安全输出校验。", None)); sequence += 1
-    trace.append(_trace_event(sequence, "run_completed" if valid else "run_failed", "success" if valid else "failed", "Run 完成" if valid else "Run 失败", "调试结果已生成，未创建待发送草稿。" if valid else (result.error_code or "调试执行失败"), result.elapsed_ms))
+    error = _safe_error(result.error_code)
+    trace.append(_trace_event(sequence, "run_completed" if valid else "run_failed", "success" if valid else "failed", "Run 完成" if valid else (error["message"] if error else "Run 失败"), "调试结果已生成，未创建待发送草稿。" if valid else (error["safe_detail"] if error else "调试执行失败"), result.elapsed_ms, error_code=error["code"] if error else result.error_code, error=error))
     return trace
 
 
@@ -163,7 +170,8 @@ async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_c
     existing = await _debug_conversation(session, current.id, session_id)
     if existing and existing.item_id != item:
         raise HTTPException(409, "同一调试会话不能混用不同商品")
-    result = await AgentRuntime(session).generate(cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{uuid.uuid4().hex}", content=payload.message.strip(), force=True, debug=True)
+    config = await AgentUserConfigResolver(session).resolve(current.id, request_source="debug")
+    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{uuid.uuid4().hex}", content=payload.message.strip(), force=True, debug=True)
     trace = await _build_debug_trace(session, result)
     await session.commit()
     return {"session_id":session_id,"run_id":result.run_id,"status":result.status,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
@@ -191,7 +199,7 @@ async def get_debug_session_runs(session_id: uuid.UUID, page: int = Query(1, ge=
     if status: conditions.append(AgentRun.status == status)
     total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
     rows = (await session.execute(select(AgentRun, credential_id.label("credential_id"), credential_name.label("credential_name")).where(*conditions).order_by(AgentRun.created_at.desc()).offset((page - 1) * page_size).limit(page_size))).all()
-    return {"items": [{"run_id":row.AgentRun.id,"status":row.AgentRun.status,"source_message_id":row.AgentRun.source_message_id,"model":row.AgentRun.model,"credential_id":row.credential_id,"credential_name":row.credential_name,"credential_version":row.AgentRun.credential_version,"provider_call_count":row.AgentRun.provider_call_count,"tool_call_count":row.AgentRun.tool_call_count,"prompt_tokens":row.AgentRun.prompt_tokens,"completion_tokens":row.AgentRun.completion_tokens,"total_tokens":row.AgentRun.total_tokens,"final_reply":row.AgentRun.final_reply,"error_code":row.AgentRun.error_code,"error_message_summary":row.AgentRun.error_message_summary,"started_at":row.AgentRun.started_at,"finished_at":row.AgentRun.finished_at,"created_at":row.AgentRun.created_at} for row in rows],"page":page,"page_size":page_size,"total":total}
+    return {"items": [{"run_id":row.AgentRun.id,"status":row.AgentRun.status,"source_message_id":row.AgentRun.source_message_id,"model":row.AgentRun.model,"credential_id":row.credential_id,"credential_name":row.credential_name,"credential_version":row.AgentRun.credential_version,"provider_call_count":row.AgentRun.provider_call_count,"tool_call_count":row.AgentRun.tool_call_count,"prompt_tokens":row.AgentRun.prompt_tokens,"completion_tokens":row.AgentRun.completion_tokens,"total_tokens":row.AgentRun.total_tokens,"final_reply":row.AgentRun.final_reply,"error_code":(_safe_error(row.AgentRun.error_code) or {}).get("code", row.AgentRun.error_code),"error":_safe_error(row.AgentRun.error_code),"error_message_summary":row.AgentRun.error_message_summary,"started_at":row.AgentRun.started_at,"finished_at":row.AgentRun.finished_at,"created_at":row.AgentRun.created_at} for row in rows],"page":page,"page_size":page_size,"total":total}
 
 
 @debug_router.get("/runs/{run_id}/trace")
@@ -205,16 +213,19 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     trace.append(_historical_trace_event(2, "context_built", "success", "上下文构建", "历史记录未保存上下文计数。", run.started_at or run.created_at))
     sequence = 3
     for index, call in enumerate(providers, 1):
-        trace.append(_historical_trace_event(sequence, "provider_call", "success" if call.success else "failed", "Provider 调用", "模型调用完成" if call.success else "模型调用失败", call.started_at, call.latency_ms, provider_call_index=index, model=call.model, success=call.success, http_status=call.http_status, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0, error_code=call.error_code, credential_name=call.credential_name_snapshot, credential_version=call.credential_version)); sequence += 1
+        error = _safe_error(call.error_code)
+        trace.append(_historical_trace_event(sequence, "provider_call", "success" if call.success else "failed", error["message"] if error else "Provider 调用", "模型调用完成" if call.success else (error["safe_detail"] if error else "模型调用失败"), call.started_at, call.latency_ms, provider_call_index=index, model=call.model, success=call.success, http_status=call.http_status, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0, error_code=error["code"] if error else call.error_code, error=error, credential_name=call.credential_name_snapshot, credential_version=call.credential_version)); sequence += 1
     for call in tools:
         summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
         query, top_matches = _safe_product_grounding(summary)
-        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", "商品工具调用", "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=call.error_code)); sequence += 1
+        error = _safe_error(call.error_code)
+        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", error["message"] if error else "商品工具调用", error["safe_detail"] if error else "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=error["code"] if error else call.error_code, error=error)); sequence += 1
     generated = run.status == "generated"
     trace.append(_historical_trace_event(sequence, "output_validation", "success" if generated else "failed", "输出校验", "回复已通过安全输出校验。" if generated else "回复未生成或未通过安全输出校验。", run.finished_at or run.created_at)); sequence += 1
-    trace.append(_historical_trace_event(sequence, "run_completed" if generated else "run_failed", "success" if generated else "failed", "Run 完成" if generated else "Run 失败", "历史调试结果已生成。" if generated else (run.error_code or "历史调试失败"), run.finished_at or run.created_at, None, error_code=run.error_code))
+    error = _safe_error(run.error_code)
+    trace.append(_historical_trace_event(sequence, "run_completed" if generated else "run_failed", "success" if generated else "failed", "Run 完成" if generated else (error["message"] if error else "Run 失败"), "历史调试结果已生成。" if generated else (error["safe_detail"] if error else "历史调试失败"), run.finished_at or run.created_at, None, error_code=error["code"] if error else run.error_code, error=error))
     elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
-    return {"run":{"id":run.id,"status":run.status,"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":run.error_code,"error_message_summary":run.error_message_summary},"trace":trace}
+    return {"run":{"id":run.id,"status":run.status,"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
 
 
 @debug_router.delete("/sessions/{session_id}",status_code=204)
@@ -226,18 +237,73 @@ async def delete_debug_session(session_id: uuid.UUID, current: User = Depends(de
 def _masked(key: str) -> str:
     return "****" if len(key) < 5 else f"{key[:3]}****{key[-4:]}"
 async def _credential_item(session: AsyncSession, credential: AgentProviderCredential, detail: bool = False):
-    setting = await AgentGlobalSettingsService(session).get_or_create()
-    data = dict(id=credential.id,name=credential.name,masked_key=_masked(credential.api_key),enabled=credential.enabled,active=setting.active_credential_id == credential.id,credential_version=credential.credential_version,last_test_status=credential.last_test_status,last_test_at=credential.last_test_at,last_success_at=credential.last_success_at)
-    return CredentialDetail(**data, api_key=credential.api_key) if detail else CredentialListItem(**data)
+    setting = (await session.execute(select(AgentUserSettings).where(
+        AgentUserSettings.platform_user_id == credential.platform_user_id
+    ))).scalar_one_or_none()
+    data = dict(id=credential.id,name=credential.name,masked_key=_masked(credential.api_key),enabled=credential.enabled,active=bool(setting and setting.active_credential_id == credential.id),credential_version=credential.credential_version,last_test_status=credential.last_test_status,last_test_at=credential.last_test_at,last_success_at=credential.last_success_at)
+    return CredentialDetail(**data) if detail else CredentialListItem(**data)
+
+
+async def _current_settings(session: AsyncSession, user: User) -> AgentUserSettings:
+    return await AgentUserConfigResolver(session).get_or_create_settings(user.id)
+
+
+def _settings_response(setting: AgentUserSettings) -> AgentSettingsAdminResponse:
+    return AgentSettingsAdminResponse(
+        id=setting.id, settings_version=setting.settings_version, enabled=setting.enabled,
+        provider_preset=setting.provider, base_url=setting.base_url,
+        active_credential_id=setting.active_credential_id, default_model=setting.model,
+        temperature=setting.temperature, max_tokens=setting.max_tokens,
+        thinking_enabled=False, reasoning_effort=None, system_prompt=setting.business_prompt,
+        reply_mode="draft", trigger_mode=setting.trigger_mode,
+        max_tool_rounds=setting.max_tool_rounds, request_timeout_seconds=setting.request_timeout_seconds,
+        allowed_tools=list(setting.allowed_tools_json or []),
+        product_intelligence_enabled=setting.product_intelligence_enabled,
+        product_intelligence_base_url=setting.product_intelligence_base_url,
+        product_timeout_seconds=setting.product_timeout_seconds,
+        product_retry_policy=setting.product_retry_policy,
+        max_grounded_products=setting.max_grounded_products,
+        updated_by=setting.updated_by, created_at=setting.created_at, updated_at=setting.updated_at,
+    )
+
+
+async def _owned_credential(session: AsyncSession, credential_id: int, platform_user_id: int) -> AgentProviderCredential:
+    credential = (await session.execute(select(AgentProviderCredential).where(
+        AgentProviderCredential.id == credential_id,
+        AgentProviderCredential.platform_user_id == platform_user_id,
+    ))).scalar_one_or_none()
+    if not credential:
+        raise HTTPException(404, "凭据不存在")
+    return credential
+
+
+async def _test_user_credential(config, credential: AgentProviderCredential) -> tuple[bool, str, int | None]:
+    """Run a bounded /models probe without changing any active credential."""
+    started = time.perf_counter()
+    try:
+        timeout = aiohttp.ClientTimeout(total=config.request_timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.get(
+                config.base_url.rstrip("/") + "/models",
+                headers={"Authorization": f"Bearer {credential.api_key}"},
+            ) as response:
+                await response.read()
+                success = 200 <= response.status < 300
+    except (aiohttp.ClientError, TimeoutError):
+        success = False
+    latency_ms = round((time.perf_counter() - started) * 1000)
+    return success, "healthy" if success else "unavailable", latency_ms
 
 @admin_settings_router.get("/credentials", response_model=list[CredentialListItem])
-async def list_credentials(_: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    rows = list((await session.execute(select(AgentProviderCredential).order_by(AgentProviderCredential.id.asc()))).scalars())
+async def list_credentials(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    rows = list((await session.execute(select(AgentProviderCredential).where(
+        AgentProviderCredential.platform_user_id == current.id
+    ).order_by(AgentProviderCredential.id.asc()))).scalars())
     return [await _credential_item(session, row) for row in rows]
 
 @admin_settings_router.post("/credentials", response_model=CredentialListItem)
-async def create_credential(payload: CredentialCreate, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = AgentProviderCredential(name=payload.name.strip(), api_key=payload.api_key.strip(), enabled=payload.enabled, created_by=current.id, updated_by=current.id)
+async def create_credential(payload: CredentialCreate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = AgentProviderCredential(platform_user_id=current.id, name=payload.name.strip(), api_key=payload.api_key.strip(), enabled=payload.enabled, created_by=current.id, updated_by=current.id)
     session.add(credential)
     try: await session.flush()
     except Exception: raise HTTPException(409, "凭据名称已存在")
@@ -245,20 +311,18 @@ async def create_credential(payload: CredentialCreate, current: User = Depends(d
     return await _credential_item(session, credential)
 
 @admin_settings_router.get("/credentials/{credential_id}", response_model=CredentialDetail)
-async def credential_detail(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = await session.get(AgentProviderCredential, credential_id)
-    if not credential: raise HTTPException(404, "凭据不存在")
+async def credential_detail(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await _owned_credential(session, credential_id, current.id)
     return await _credential_item(session, credential, True)
 
 @admin_settings_router.put("/credentials/{credential_id}", response_model=CredentialListItem)
-async def update_credential(credential_id: int, payload: CredentialUpdate, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = await session.get(AgentProviderCredential, credential_id)
-    if not credential: raise HTTPException(404, "凭据不存在")
+async def update_credential(credential_id: int, payload: CredentialUpdate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await _owned_credential(session, credential_id, current.id)
     if payload.name is not None: credential.name = payload.name.strip()
     if payload.api_key is not None and payload.api_key.strip() and payload.api_key.strip() != credential.api_key:
         credential.api_key = payload.api_key.strip(); credential.credential_version += 1
     if payload.enabled is not None:
-        setting = await AgentGlobalSettingsService(session).get_or_create()
+        setting = await _current_settings(session, current)
         if not payload.enabled and setting.active_credential_id == credential.id: raise HTTPException(409, "当前生效 Key 不能停用")
         credential.enabled = payload.enabled
     credential.updated_by=current.id
@@ -267,98 +331,105 @@ async def update_credential(credential_id: int, payload: CredentialUpdate, curre
     await session.refresh(credential); return await _credential_item(session, credential)
 
 @admin_settings_router.delete("/credentials/{credential_id}", status_code=204)
-async def delete_credential(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = await session.get(AgentProviderCredential, credential_id); setting = await AgentGlobalSettingsService(session).get_or_create()
-    if not credential: raise HTTPException(404, "凭据不存在")
+async def delete_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await _owned_credential(session, credential_id, current.id); setting = await _current_settings(session, current)
     if setting.active_credential_id == credential.id: raise HTTPException(409, "当前生效 Key 不能删除")
     referenced = (await session.execute(select(AgentProviderCallLog.id).where(AgentProviderCallLog.credential_id == credential.id).limit(1))).scalar_one_or_none()
     if referenced is not None: raise HTTPException(409, "已有调用记录的 Key 不能删除")
     await session.delete(credential); await session.commit()
 
 @admin_settings_router.post("/credentials/{credential_id}/activate", response_model=CredentialListItem)
-async def activate_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = await session.get(AgentProviderCredential, credential_id)
-    if not credential or not credential.enabled or not credential.api_key.strip(): raise HTTPException(409, "Key 不可设为生效")
-    setting = await AgentGlobalSettingsService(session).get_or_create(); setting.active_credential_id = credential.id; setting.updated_by=current.id
+async def activate_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await _owned_credential(session, credential_id, current.id)
+    if not credential.enabled or not credential.api_key.strip(): raise HTTPException(409, "Key 不可设为生效")
+    setting = await _current_settings(session, current); setting.active_credential_id = credential.id; setting.settings_version += 1; setting.updated_by=current.id
     await session.commit(); return await _credential_item(session, credential)
 
 @admin_settings_router.post("/credentials/{credential_id}/enable", response_model=CredentialListItem)
-async def enable_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+async def enable_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     return await update_credential(credential_id, CredentialUpdate(enabled=True), current, session)
 
 @admin_settings_router.post("/credentials/{credential_id}/disable", response_model=CredentialListItem)
-async def disable_credential(credential_id: int, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+async def disable_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     return await update_credential(credential_id, CredentialUpdate(enabled=False), current, session)
 
 @admin_settings_router.post("/credentials/{credential_id}/test")
-async def test_credential(credential_id: int, _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    credential = await session.get(AgentProviderCredential, credential_id)
-    if not credential: raise HTTPException(404, "凭据不存在")
-    setting = await AgentGlobalSettingsService(session).get_or_create()
-    previous = setting.active_credential_id
-    # 手动测试非生效 Key：只更新凭据自身，不改变全局 active 指针。
-    setting.active_credential_id = credential.id
-    check = await AgentHealthService(session).test_deepseek(setting, check_type="manual_test")
-    setting.active_credential_id = previous
-    credential.last_test_status = check.status; credential.last_test_at = check.checked_at
-    if check.success: credential.last_success_at = check.checked_at; credential.last_error_summary = None
-    else: credential.last_error_summary = check.error_message_summary
+async def test_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    credential = await _owned_credential(session, credential_id, current.id)
+    config = await AgentUserConfigResolver(session).resolve(current.id, request_source="credential_test")
+    success, status, latency_ms = await _test_user_credential(config, credential)
+    credential.last_test_status = status
+    credential.last_test_at = datetime.now().astimezone()
+    if success:
+        credential.last_success_at = credential.last_test_at
+        credential.last_error_summary = None
+    else:
+        credential.last_error_summary = "connection_test_failed"
     await session.commit()
-    return {"success": check.success, "status": check.status, "latency_ms": check.latency_ms}
+    return {"success": success, "status": status, "latency_ms": latency_ms}
 
 
 @admin_settings_router.get("", response_model=AgentSettingsAdminResponse)
 async def get_agent_settings(
-    _: User = Depends(deps.get_current_admin_user),
+    current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentSettingsAdminResponse:
-    """仅管理员可读取完整 Key；此路由不能复用普通系统设置接口。"""
-    service = AgentGlobalSettingsService(session)
-    setting = await service.get_or_create()
-    return service.to_admin_response(setting)
+    setting = await _current_settings(session, current)
+    await session.commit()
+    await session.refresh(setting)
+    return _settings_response(setting)
 
 @admin_settings_router.get("/prompt-preview")
-async def prompt_preview(_: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
-    setting = await AgentGlobalSettingsService(session).get_or_create()
-    return {"platform_prompt": PLATFORM_SAFETY_PROMPT, "effective_prompt": build_effective_system_prompt(setting.system_prompt)}
+async def prompt_preview(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    config = await AgentUserConfigResolver(session).resolve(current.id, request_source="prompt_preview")
+    return {"platform_prompt": PLATFORM_SAFETY_PROMPT, "effective_prompt": config.effective_prompt}
 
 
 @admin_settings_router.put("", response_model=AgentSettingsAdminResponse)
 async def update_agent_settings(
     payload: AgentSettingsUpdate,
-    current_admin: User = Depends(deps.get_current_admin_user),
+    current_admin: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentSettingsAdminResponse:
     update_data = payload.model_dump(exclude_unset=True)
     if not update_data:
         raise HTTPException(status_code=422, detail="请至少提交一项 Agent 设置")
-    service = AgentGlobalSettingsService(session)
-    setting, key_changed = await service.update(update_data, current_admin.id)
+    setting = await _current_settings(session, current_admin)
+    mapping = {"provider_preset": "provider", "default_model": "model", "system_prompt": "business_prompt"}
+    ignored = {"thinking_enabled", "reasoning_effort", "reply_mode"}
+    changed = False
+    for key, value in update_data.items():
+        if key in ignored:
+            continue
+        field = mapping.get(key, key)
+        if key == "allowed_tools":
+            field, value = "allowed_tools_json", value
+        if getattr(setting, field) != value:
+            setattr(setting, field, value)
+            changed = True
+    if changed:
+        setting.settings_version += 1
+        setting.updated_by = current_admin.id
+    await session.flush()
     await session.commit()
     await session.refresh(setting)
-
-    # 凭据变更后立即进行一次轻量 /models 检查；无 Key 时只记录 unconfigured，绝不发 HTTP。
-    if key_changed:
-        await AgentHealthService(session).test_deepseek(setting, check_type="manual_test")
-        await session.commit()
-        await session.refresh(setting)
-    return service.to_admin_response(setting)
+    return _settings_response(setting)
 
 
 @admin_settings_router.post("/test", response_model=ApiResponse)
 async def test_agent_settings(
-    _: User = Depends(deps.get_current_admin_user),
+    current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> ApiResponse:
-    setting = await AgentGlobalSettingsService(session).get_or_create()
-    check = await AgentHealthService(session).test_deepseek(setting, check_type="manual_test")
-    await session.commit()
-    if check.success:
-        return ApiResponse(success=True, message="DeepSeek 连接测试成功", data={"status": check.status, "latency_ms": check.latency_ms})
+    config = await AgentUserConfigResolver(session).resolve(current.id, request_source="settings_test")
+    if config.credential is None:
+        return ApiResponse(success=False, message="尚未配置当前用户的 DeepSeek Key", data={"status": "unconfigured"})
+    credential = await _owned_credential(session, config.credential_id, current.id)
+    success, status, latency_ms = await _test_user_credential(config, credential)
     return ApiResponse(
-        success=False,
-        message="DeepSeek 尚不可用" if check.status != "unconfigured" else "尚未配置 DeepSeek Key",
-        data={"status": check.status, "http_status": check.http_status},
+        success=success,
+        message="DeepSeek 连接测试成功" if success else "DeepSeek 尚不可用",
+        data={"status": status, "latency_ms": latency_ms},
     )
 
 
@@ -388,9 +459,10 @@ def _page_offset(page: int, page_size: int) -> int:
 @admin_observability_router.get("/runs", response_model=AgentRunLogPageResponse)
 async def get_agent_runs(
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
-    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+    current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentRunLogPageResponse:
-    conditions = [AgentRun.status == status] if status else []
+    conditions = [AgentRun.platform_user_id == current.id]
+    if status: conditions.append(AgentRun.status == status)
     if model: conditions.append(AgentRun.model == model)
     if source: conditions.append(AgentRun.run_source == source)
     if start_time: conditions.append(AgentRun.created_at >= start_time)
@@ -410,9 +482,10 @@ async def get_agent_runs(
 @admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)
 async def get_agent_provider_calls(
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), source: Literal["agent_completion", "debug_agent"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
-    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+    current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentProviderCallLogPageResponse:
-    conditions = [AgentProviderCallLog.model == model] if model else []
+    conditions = [AgentProviderCallLog.platform_user_id == current.id]
+    if model: conditions.append(AgentProviderCallLog.model == model)
     if credential_id: conditions.append(AgentProviderCallLog.credential_id == credential_id)
     if source: conditions.append(AgentProviderCallLog.request_type == source)
     if start_time: conditions.append(AgentProviderCallLog.started_at >= start_time)
@@ -425,9 +498,10 @@ async def get_agent_provider_calls(
 @admin_observability_router.get("/tool-calls", response_model=AgentToolCallLogPageResponse)
 async def get_agent_tool_calls(
     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
-    _: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
+    current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentToolCallLogPageResponse:
-    conditions = [AgentToolCall.tool_name == tool_name] if tool_name else []
+    conditions = [AgentRun.platform_user_id == current.id]
+    if tool_name: conditions.append(AgentToolCall.tool_name == tool_name)
     if start_time: conditions.append(AgentToolCall.created_at >= start_time)
     if end_time: conditions.append(AgentToolCall.created_at <= end_time)
     statement = select(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id)
@@ -439,8 +513,16 @@ async def get_agent_tool_calls(
 
 @status_router.get("/status", response_model=AgentRuntimeStatusResponse)
 async def get_agent_status(
-    _: User = Depends(deps.get_current_active_user),
+    current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentRuntimeStatusResponse:
     """普通用户安全状态：没有 Key、提示词、内部错误或上游响应。"""
-    return await get_agent_public_status(session)
+    config = await AgentUserConfigResolver(session).resolve(current.id, request_source="status")
+    configured = bool(config.credential)
+    return AgentRuntimeStatusResponse(
+        enabled=config.enabled, configured=configured,
+        available=config.enabled and configured,
+        health_status="disabled" if not config.enabled else ("unknown" if configured else "unconfigured"),
+        default_model=config.model,
+        trigger_mode=config.trigger_mode,
+    )

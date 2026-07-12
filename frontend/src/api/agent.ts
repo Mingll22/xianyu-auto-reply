@@ -30,7 +30,7 @@ export interface AgentSettings {
   updated_at: string
 }
 export interface AgentCredential { id:number; name:string; masked_key:string; enabled:boolean; active:boolean; credential_version:number; last_test_status:string|null; last_test_at:string|null; last_success_at:string|null }
-export interface AgentCredentialDetail extends AgentCredential { api_key:string }
+export type AgentCredentialDetail = AgentCredential
 
 export interface HealthCheckSummary {
   service_type: string
@@ -138,6 +138,15 @@ export interface AgentToolCallLog {
   created_at: string
 }
 
+export interface AgentErrorInfo {
+  code: string
+  message: string
+  stage: string
+  retryable: boolean
+  action: string
+  safe_detail: string
+}
+
 export interface DebugTraceEvent {
   sequence: number
   type: 'preflight' | 'context_built' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_completed' | 'run_failed'
@@ -157,6 +166,7 @@ export interface DebugTraceEvent {
   result_count?: number
   success?: boolean
   error_code?: string
+  error?: AgentErrorInfo | null
   query?: string
   top_matches?: Array<{ product_id:string; title:string; brand:string|null; category_path:string|null; reference_price:string|number|null; reported_quantity:string|number|null }>
   history_message_count?: number
@@ -165,9 +175,9 @@ export interface DebugTraceEvent {
 }
 export interface DebugSessionListItem { session_id:string; title:string; item_id:string|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
 export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
-export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; final_reply:string|null; error_code:string|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
+export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
 export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
-export interface DebugHistoricalTrace { run:{ id:number; status:string; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
+export interface DebugHistoricalTrace { run:{ id:number; status:string; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
 export interface DebugRunResult {
   session_id: string
   run_id: number | null

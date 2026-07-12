@@ -11,9 +11,9 @@ from common.db.redis_client import get_redis_client
 from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall
 from common.schemas.agent import ALLOWED_TOOL_NAMES
 from common.schemas.product_intelligence import ProductSearchInput
-from common.services.agent_global_service import AgentGlobalSettingsService, AgentProviderCallRecorder, resolve_active_agent_credential, utc_now
-from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_summary
-from common.agent.prompts import build_effective_system_prompt
+from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
+from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
+from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, validate_final_chat_reply
 
 
@@ -52,7 +52,23 @@ class AgentConversationLock:
         client=await get_redis_client(); await client.eval("if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end",1,self.key,self.token); self.locked=False
 
 class AgentRuntime:
-    def __init__(self, session: AsyncSession, product_service: ProductIntelligenceService|None=None): self.session=session; self.product_service=product_service or ProductIntelligenceService()
+    def __init__(self, session: AsyncSession, product_service: ProductIntelligenceService|None=None):
+        self.session=session
+        self._product_service_explicit = product_service is not None
+        # Retain a local default for direct tool-unit tests. Real runtime calls
+        # replace it below with the resolved user's database configuration.
+        self.product_service=product_service or ProductIntelligenceService()
+
+    def _configure_product_service(self, config: ResolvedAgentConfig) -> None:
+        if not self._product_service_explicit:
+            # Explicitly supplying an empty key prevents a process environment
+            # value from becoming this platform user's product configuration.
+            self.product_service = ProductIntelligenceService(
+                base_url=config.product_intelligence_base_url, api_key="",
+                timeout_seconds=config.product_timeout_seconds,
+                retry_policy=config.product_retry_policy,
+                max_grounded_products=config.max_grounded_products,
+            )
     async def _conversation(self,cookie_id,chat_id,buyer_id,item_id):
         key=conversation_key(cookie_id,chat_id,item_id); result=await self.session.execute(select(AgentConversation).where(AgentConversation.conversation_key==key)); conv=result.scalar_one_or_none()
         if not conv:
@@ -161,40 +177,43 @@ class AgentRuntime:
     async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str]):
         started=time.perf_counter(); success=False; code=None; summary:dict[str,Any]={}
         try:
-            if name not in ALLOWED_TOOL_NAMES or name not in allowed: raise ValueError("TOOL_NOT_ALLOWED")
+            if name not in ALLOWED_TOOL_NAMES or name not in allowed: raise ValueError("tool_not_allowed")
             data=TOOL_MODELS[name].model_validate(args)
             if name=="get_product_detail":
                 if data.product_id not in getattr(self, "_current_known_product_ids", set()):
-                    raise ValueError("TOOL_ARGUMENT_GROUNDING_FAILED")
+                    raise ValueError("tool_argument_grounding_failed")
+                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
                 product = await self.product_service.product(data.product_id)
                 payload = {"item": self._safe_product_matches([product])[0]}
                 summary = {"result_count": 1, "top_matches": self._safe_product_matches([product])}
             elif name=="list_product_categories":
+                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
                 rows=await self.product_service.category_tree(); payload={"categories":[x.model_dump() for x in rows[:20]]}
             else:
-                query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=getattr(data,"page_size",5))); payload={"items":self._safe_product_matches(rows)}
+                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
+                query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=min(getattr(data,"page_size",5),5))); payload={"items":self._safe_product_matches(rows)}
                 summary={"result_count": len(payload["items"]), "query": query[:100], "top_matches": self._safe_product_matches(rows)}
             if not summary:
                 summary={"result_count":len(payload.get("items",payload.get("categories",[]))) if isinstance(payload,dict) else 1}
             success=True
-        except ValidationError: payload={"error":"参数不合法"}; code="TOOL_ARGUMENT_VALIDATION_FAILED"
+        except ValidationError: payload={"error":"工具参数不合法"}; code="tool_argument_validation_failed"
         except ValueError as exc:
-            code=str(exc); payload={"error":"工具参数缺少已确认依据","code":code}
+            code=normalize_product_intelligence_error_code(str(exc)) or "tool_execution_failed"; payload={"error":"工具参数缺少已确认依据","code":code}
         except ProductIntelligenceError as exc:
             code=exc.code; payload={"error":"商品服务暂不可用","code":code}
-        except Exception: payload={"error":"工具执行失败"}; code="TOOL_EXECUTION_FAILED"
+        except Exception: payload={"error":"工具执行失败"}; code="tool_execution_failed"
         if not success:
             summary = summary or {"result_count": 0, "error_code": code, "error_category": product_intelligence_error_summary(code)}
         self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary,success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush(); return payload,success,code
-    async def _call_provider(self,settings,credential,messages, *, tools_enabled: bool = True):
-        timeout=aiohttp.ClientTimeout(total=min(max(settings.request_timeout_seconds, 5), 120)); started=utc_now(); timer=time.perf_counter(); status=None
+    async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True):
+        timeout=aiohttp.ClientTimeout(total=config.request_timeout_seconds); started=utc_now(); timer=time.perf_counter(); status=None
         try:
-            payload={"model":settings.default_model,"messages":messages,"stream":False}
+            payload={"model":config.model,"messages":messages,"stream":False,"temperature":config.temperature,"max_tokens":config.max_tokens}
             if tools_enabled:
                 payload.update({"tools":TOOL_SCHEMAS,"tool_choice":"auto"})
             async with aiohttp.ClientSession(timeout=timeout) as client:
-                async with client.post(settings.base_url.rstrip('/')+"/chat/completions",json=payload,headers={"Authorization":f"Bearer {credential.api_key}","Content-Type":"application/json"}) as response:
+                async with client.post(config.base_url.rstrip('/')+"/chat/completions",json=payload,headers={"Authorization":f"Bearer {credential.api_key}","Content-Type":"application/json"}) as response:
                     status=response.status; body=await response.json(content_type=None)
                     if status<200 or status>=300: raise RuntimeError("PROVIDER_HTTP_ERROR")
             choice=(body.get("choices") or [{}])[0]; usage=body.get("usage") or {}; return choice.get("message") or {}, usage, status, None, started, round((time.perf_counter()-timer)*1000)
@@ -206,12 +225,20 @@ class AgentRuntime:
             return validate_final_chat_reply(content, confirmed_user_messages=confirmed_user_messages or [], tool_summaries=tool_summaries or [])
         except ChatReplyValidationError:
             return None
-    async def generate(self, *, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False)->AgentRunResult:
+    async def generate(self, *, platform_user_id:int|None=None, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False, resolved_config: ResolvedAgentConfig|None=None)->AgentRunResult:
         overall_timer=time.perf_counter()
-        settings=await AgentGlobalSettingsService(self.session).get_or_create()
-        if not settings.enabled:return AgentRunResult(None,"disabled",error_code="AGENT_DISABLED", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
-        credential, credential_error = await resolve_active_agent_credential(self.session, settings)
-        if credential is None:return AgentRunResult(None,"provider_failed",error_code=credential_error, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        try:
+            config = resolved_config or await AgentUserConfigResolver(self.session).resolve(
+                platform_user_id, request_source="debug" if debug else "runtime", xy_account_id=cookie_id,
+            )
+        except AgentConfigResolutionError as exc:
+            return AgentRunResult(None,"provider_failed",error_code=exc.code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        if platform_user_id is not None and config.platform_user_id != platform_user_id:
+            return AgentRunResult(None,"provider_failed",error_code="agent_config_owner_mismatch", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        if not config.enabled:return AgentRunResult(None,"disabled",error_code="agent_disabled", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        credential = config.credential
+        if credential is None:return AgentRunResult(None,"provider_failed",error_code="agent_no_active_credential", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        self._configure_product_service(config)
         lock=AgentConversationLock(cookie_id,chat_id,item_id)
         try:
             if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
@@ -220,15 +247,15 @@ class AgentRuntime:
             conv=await self._conversation(cookie_id,chat_id,buyer_id,item_id); key=idempotency_key(cookie_id,chat_id,item_id,source_message_id)
             existing=(await self.session.execute(select(AgentRun).where(AgentRun.idempotency_key==key))).scalar_one_or_none()
             if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
-            run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=settings.default_model,credential_version=credential.credential_version,started_at=utc_now()); self.session.add(run); await self.session.flush()
+            run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=config.model,platform_user_id=config.platform_user_id,agent_settings_id=config.settings_id,settings_version=config.settings_version,credential_id=config.credential_id,credential_version=credential.credential_version,effective_prompt_hash=config.effective_prompt_hash,resolved_config_hash=config.resolved_config_hash,started_at=utc_now()); self.session.add(run); await self.session.flush()
             message_row=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id,AgentConversationMessage.source_message_id==source_message_id))).scalar_one_or_none()
             if message_row is None:
                 self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
             elif message_row.agent_run_id is None:
                 message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
-            messages=[{"role":"system","content":build_effective_system_prompt(settings.system_prompt)}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
-            history_message_count=len(prior); allowed=set(settings.allowed_tools_json or []); deadline=time.monotonic()+30
+            messages=[{"role":"system","content":config.effective_prompt}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
+            history_message_count=len(prior); allowed=set(config.allowed_tools if config.product_intelligence_enabled else ()); deadline=time.monotonic()+config.request_timeout_seconds
             confirmed_user_messages=[x.content for x in prior if x.role == "user"]
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
             current_tool_summaries: list[dict[str, Any]] = []
@@ -237,14 +264,15 @@ class AgentRuntime:
             grounding_context = self._grounding_context_instruction(historical_tool_summaries)
             if grounding_context:
                 messages.append({"role": "system", "content": grounding_context})
-            max_tool_rounds = min(max(settings.max_tool_rounds, 0), 3)
+            max_tool_rounds = config.max_tool_rounds
             final_reply_retry = False
             # 预留一次禁工具的输出纠正机会；模型候选不合规时不应靠放宽
             # 校验来“修复”，也不应再次执行商品工具。
             for round_no in range(max_tool_rounds + 2):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
-                message,usage,http_status,error,started,latency=await self._call_provider(settings,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
-                await AgentProviderCallRecorder(self.session).record(settings,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []))
+                message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                phase="debug_manual" if debug else ("output_correction" if final_reply_retry else ("final_generation" if round_no >= max_tool_rounds else "decision"))
+                await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(message.get("tool_calls") or []),phase=phase)
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 if not calls:
@@ -257,7 +285,7 @@ class AgentRuntime:
                         )
                     except ChatReplyValidationError as exc:
                         if final_reply_retry:
-                            run.status="validation_failed";run.error_code=exc.code;break
+                            run.status="validation_failed";run.error_code="output_validation_failed";break
                         final_reply_retry = True
                         messages.append({"role": "system", "content": (
                             "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
@@ -270,12 +298,12 @@ class AgentRuntime:
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
                 # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
                 if round_no >= max_tool_rounds:
-                    run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED";break
+                    run.status="validation_failed";run.error_code="max_rounds_exceeded";break
                 messages.append({"role":"assistant","content":message.get("content") or "","tool_calls":calls})
                 for call in calls:
                     name=(call.get("function") or {}).get("name",""); raw=(call.get("function") or {}).get("arguments","")
                     try: args=json.loads(raw) if isinstance(raw,str) else raw
-                    except Exception: args={}; result,ok,code=({"error":"参数不合法"},False,"TOOL_ARGUMENT_VALIDATION_FAILED")
+                    except Exception: args={}; result,ok,code=({"error":"工具参数不合法"},False,"tool_argument_validation_failed")
                     else: result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
                     run.tool_call_count+=1; messages.append({"role":"tool","tool_call_id":call.get("id",""),"content":json.dumps(result,ensure_ascii=False)[:8192]})
                     if ok:
@@ -295,7 +323,7 @@ class AgentRuntime:
                         run.status="tool_failed";run.error_code=code;break
                 if run.status == "tool_failed": break
                 messages.append({"role":"system","content":final_reply_instruction(current_tool_summaries, grounded_tool_summaries=grounded_tool_summaries)})
-            else: run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
-            if run.status=="running":run.status="validation_failed";run.error_code="MAX_ROUNDS_EXCEEDED"
+            else: run.status="validation_failed";run.error_code="max_rounds_exceeded"
+            if run.status=="running":run.status="validation_failed";run.error_code="max_rounds_exceeded"
             run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))
         finally: await lock.release()

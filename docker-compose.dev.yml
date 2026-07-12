@@ -10,6 +10,7 @@ services:
       ENVIRONMENT: development
       PYTHONDONTWRITEBYTECODE: "1"
       AUTO_START_CRAWL_JOBS: "false"
+      # 开发环境的受控默认值仅在 Compose 注入，业务代码不写死地址。
       PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
       PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
     extra_hosts:
@@ -47,6 +48,11 @@ services:
     environment:
       ENVIRONMENT: development
       PYTHONDONTWRITEBYTECODE: "1"
+      AUTO_START_WEBSOCKET: "false"
+      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
+      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - uvicorn
       - main:app

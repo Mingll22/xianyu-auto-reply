@@ -12,6 +12,49 @@ from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
 
 
+@pytest.fixture(autouse=True)
+def _legacy_test_config_adapter(monkeypatch):
+    """Keep the existing runtime safety cases while exercising the new resolver.
+
+    These tests predate user-scoped settings and patch the former global helper.
+    The adapter is deliberately test-only: production Runtime never imports or
+    reads the global singleton.
+    """
+    class LegacySettingsService:
+        def __init__(self, _session):
+            pass
+
+        async def get_or_create(self):
+            return SimpleNamespace(
+                enabled=True, provider_preset="deepseek_official", base_url="https://api.deepseek.com",
+                default_model="test-model", request_timeout_seconds=12, system_prompt="",
+                allowed_tools_json=["search_products"], max_tool_rounds=1,
+            )
+
+    async def default_credential(_session, _settings):
+        return SimpleNamespace(credential_id=1, credential_name="test", credential_version=1, api_key="secret"), None
+
+    monkeypatch.setattr(runtime_module, "AgentGlobalSettingsService", LegacySettingsService, raising=False)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", default_credential, raising=False)
+
+    async def resolve(_resolver, platform_user_id, **_kwargs):
+        settings = await runtime_module.AgentGlobalSettingsService(None).get_or_create()
+        credential, _ = await runtime_module.resolve_active_agent_credential(None, settings)
+        return SimpleNamespace(
+            platform_user_id=platform_user_id or 1, settings_id=11, settings_version=3,
+            enabled=settings.enabled, trigger_mode="incoming_draft", provider=getattr(settings, "provider_preset", "deepseek_official"),
+            base_url=getattr(settings, "base_url", "https://api.deepseek.com"), model=getattr(settings, "default_model", "test-model"), temperature=0.7, max_tokens=1024,
+            credential_id=getattr(credential, "credential_id", None), credential_version=getattr(credential, "credential_version", None),
+            credential=credential, effective_prompt="platform prompt", effective_prompt_hash="a" * 64,
+            product_intelligence_enabled=True, product_intelligence_base_url="https://products.example.test",
+            product_timeout_seconds=8, product_retry_policy="transient_once", max_grounded_products=3,
+            allowed_tools=tuple(getattr(settings, "allowed_tools_json", [])), max_tool_rounds=getattr(settings, "max_tool_rounds", 1),
+            request_timeout_seconds=getattr(settings, "request_timeout_seconds", 12), resolved_config_hash="b" * 64,
+        )
+
+    monkeypatch.setattr(runtime_module.AgentUserConfigResolver, "resolve", resolve)
+
+
 class _Result:
     def scalar_one_or_none(self):
         return None
@@ -139,6 +182,39 @@ async def test_disabled_or_missing_active_credential_never_calls_provider(monkey
     assert result.status == "provider_failed"
     assert called is False
 
+
+@pytest.mark.asyncio
+async def test_debug_product_failure_never_creates_a_draft_or_calls_a_send_adapter(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    send_called = False
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=107)
+    async def provider(*_args, **_kwargs):
+        return {"tool_calls": [{"id": "tool", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1
+    async def failed_tool(*_args):
+        return {"error": "商品查询服务未配置", "code": "product_intelligence_not_configured"}, False, "product_intelligence_not_configured"
+    async def send_adapter(*_args, **_kwargs):
+        nonlocal send_called
+        send_called = True
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", failed_tool)
+    monkeypatch.setattr(runtime_module, "send_adapter", send_adapter, raising=False)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:product-error", content="查 Wilson", force=True, debug=True)
+    assert result.status == "tool_failed"
+    assert result.error_code == "product_intelligence_not_configured"
+    assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+    assert send_called is False
 
 @pytest.mark.asyncio
 async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkeypatch):
@@ -269,7 +345,7 @@ async def test_second_invalid_candidate_fails_once_without_persisting_candidate_
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:unsafe-twice", content="有货吗", force=True, debug=True)
 
     assert result.status == "validation_failed"
-    assert result.error_code == "CHAT_REPLY_UNSAFE_PROMISE"
+    assert result.error_code == "output_validation_failed"
     assert result.provider_call_count == 2
     assert result.total_tokens == 10
     assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False]
@@ -386,6 +462,7 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
     monkeypatch.setattr(runtime, "_conversation", conversation)
     monkeypatch.setattr(runtime, "_call_provider", provider)
     monkeypatch.setattr(runtime.product_service, "product", detail)
+    runtime._product_service_explicit = True
 
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="item-1", source_message_id="debug:follow-up", content="V3 呢", force=True, debug=True)
 

@@ -211,7 +211,7 @@ class AgentProviderCallRecorder:
 
     async def record(
         self,
-        settings: AgentGlobalSettings,
+        settings: AgentGlobalSettings | object,
         credential: ResolvedAgentCredential,
         *,
         success: bool,
@@ -230,15 +230,18 @@ class AgentProviderCallRecorder:
         cached_prompt_tokens: int | None = None,
         cache_miss_prompt_tokens: int | None = None,
         tool_call_count: int = 0,
+        phase: str | None = None,
     ) -> AgentProviderCallLog:
         log = AgentProviderCallLog(
             agent_run_id=agent_run_id,
-            provider_config_id=1,
+            provider_config_id=getattr(settings, "settings_id", 1),
+            platform_user_id=getattr(settings, "platform_user_id", None),
+            phase=phase,
             credential_version=credential.credential_version,
             credential_id=credential.credential_id,
             credential_name_snapshot=credential.credential_name,
-            provider_preset=settings.provider_preset,
-            model=settings.default_model,
+            provider_preset=getattr(settings, "provider", getattr(settings, "provider_preset", "deepseek_official")),
+            model=getattr(settings, "model", getattr(settings, "default_model", "")),
             request_type=request_type,
             success=success,
             http_status=http_status,

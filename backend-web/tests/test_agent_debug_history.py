@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select
 from sqlalchemy.dialects import sqlite
 
-from app.api.routes.agent import _debug_conversation_conditions, _debug_title, _historical_trace_event, _safe_product_grounding
+from app.api.routes.agent import _debug_conversation_conditions, _debug_title, _historical_trace_event, _safe_error, _safe_product_grounding
 from common.models import AgentConversation
 
 
@@ -40,6 +40,18 @@ def test_product_grounding_projects_only_safe_fields():
     })
     assert query == "Clash V3"
     assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5}]
+
+
+def test_historical_uppercase_product_error_gets_safe_lowercase_contract():
+    error = _safe_error("PRODUCT_INTELLIGENCE_NOT_CONFIGURED")
+    assert error == {
+        "code": "product_intelligence_not_configured",
+        "message": "商品查询服务未配置",
+        "stage": "tool_execution",
+        "retryable": False,
+        "action": "请检查 backend-web 与 websocket 的商品服务配置是否一致。",
+        "safe_detail": "当前运行环境未加载有效的商品服务配置。",
+    }
 
 
 def test_debug_session_query_is_scoped_to_the_current_admin_prefix():
