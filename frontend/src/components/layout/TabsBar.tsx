@@ -27,12 +27,15 @@ interface TabsStore {
 
 // 路由标题映射
 const routeTitles: Record<string, string> = {
-  '/admin/agent/key': 'Key 与模型',
-  '/admin/agent/prompt': '提示词与工具',
-  '/admin/agent/debug': 'Agent 调试台',
-  '/admin/agent/status': '运行状态',
-  '/admin/agent/logs': '调用日志',
-  '/admin/agent/products': '商品查询',
+  '/admin/agent/overview': 'Agent 概览',
+  '/admin/agent/config': 'Agent 配置',
+  '/admin/agent/debug': 'Agent 调试',
+  '/admin/agent/runs': '运行记录',
+  '/admin/agent/key': 'Agent 配置',
+  '/admin/agent/prompt': 'Agent 配置',
+  '/admin/agent/status': 'Agent 概览',
+  '/admin/agent/logs': '运行记录',
+  '/admin/agent/products': 'Agent 配置',
   '/dashboard': '仪表盘',
   '/accounts': '账号管理',
   '/items': '商品管理',
@@ -96,6 +99,14 @@ const routeTitles: Record<string, string> = {
   '/product-monitor/order-fallback-accounts': '下单账号',
   '/product-monitor/collect-fallback-accounts': '采集账号',
   '/blacklist': '黑名单管理',
+}
+
+const legacyAgentTabTargets: Record<string, string> = {
+  '/admin/agent/key': '/admin/agent/config',
+  '/admin/agent/prompt': '/admin/agent/config',
+  '/admin/agent/products': '/admin/agent/config',
+  '/admin/agent/status': '/admin/agent/overview',
+  '/admin/agent/logs': '/admin/agent/runs',
 }
 
 const hiddenAliasPaths = new Set(['/shared-scan'])
@@ -198,6 +209,20 @@ export function TabsBar() {
   const [tabsOverflow, setTabsOverflow] = useState(false)
   const isAdmin = Boolean(user?.is_admin)
   const visibleTabs = tabs.filter((tab) => !hiddenAliasPaths.has(tab.path) && !isPathBlockedForUser(tab.path, hiddenMenuKeys, isAdmin, isExeMode))
+
+  // Migrate persisted tabs so a historic six-page Agent workspace cannot remain
+  // visible as duplicated or dead navigation after the IA consolidation.
+  useEffect(() => {
+    const legacyTabs = tabs.filter(tab => legacyAgentTabTargets[tab.path])
+    if (legacyTabs.length === 0) return
+    for (const tab of legacyTabs) {
+      const target = legacyAgentTabTargets[tab.path]
+      removeTab(tab.path)
+      addTab({ path: target, title: routeTitles[target], closable: true })
+    }
+    const activeTarget = legacyAgentTabTargets[activeTab]
+    if (activeTarget) navigate(activeTarget, { replace: true })
+  }, [activeTab, addTab, navigate, removeTab, tabs])
 
   // 监听路由变化，自动添加标签
   useEffect(() => {

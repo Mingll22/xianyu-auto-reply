@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react'
+import { AlertCircle, CheckCircle2, CircleDashed, ShieldAlert } from 'lucide-react'
+import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
 
 export const agentCardClass = 'rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm shadow-slate-950/[0.025] dark:border-slate-700/90 dark:bg-slate-800/80 dark:shadow-black/10'
 export const agentFieldClass = 'mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-600 dark:bg-slate-950/50 dark:text-slate-100 dark:disabled:bg-slate-800 dark:disabled:text-slate-400'
 export const agentPrimaryButtonClass = 'inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-emerald-950/15 transition hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:cursor-not-allowed disabled:opacity-60'
 export const agentSecondaryButtonClass = 'inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-700'
 
-export function AgentPageShell({ children }: { children: ReactNode }) {
-  return <div className="mx-auto w-full max-w-[1600px] space-y-4">{children}</div>
+export function AgentPageShell({ children, workspace = false }: { children: ReactNode; workspace?: boolean }) {
+  return <div className={`${workspace ? 'h-[calc(100vh-150px)] min-h-[620px] max-w-none' : 'mx-auto max-w-[1440px]'} w-full space-y-4`}>{children}</div>
 }
 
 export function AgentPageHeader({ title, description, eyebrow, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
@@ -25,8 +27,10 @@ export function AgentSectionCard({ children, className = '' }: { children: React
 }
 
 export function AgentNotice({ error }: { error: string | null }) {
-  return error ? <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/30 dark:text-rose-200">加载失败：{error}</p> : null
+  return error ? <SafeErrorPanel title="暂时无法加载 Agent 信息" detail={error} /> : null
 }
+
+const statusText: Record<string, string> = { healthy: '健康', unavailable: '暂时不可用', degraded: '需要关注', unconfigured: '未配置', unknown: '未检测', disabled: '已停用', enabled: '已启用', generated: '成功', failed: '失败', running: '运行中' }
 
 export function AgentStatusTag({ value }: { value?: string | null }) {
   const normalized = value || 'unknown'
@@ -35,5 +39,18 @@ export function AgentStatusTag({ value }: { value?: string | null }) {
     : normalized === 'disabled' || normalized === 'unconfigured' || normalized === 'unknown'
       ? 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-700/70 dark:text-slate-200'
       : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200'
-  return <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold ${tone}`}>{normalized}</span>
+  return <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold ${tone}`}>{statusText[normalized] || normalized}</span>
 }
+
+export function SafeErrorPanel({ title = '操作未完成', detail, code = 'agent_request_failed', retryable = true, action }: { title?: string; detail?: string | null; code?: string; retryable?: boolean; action?: string }) {
+  return <section role="alert" className="flex gap-3 rounded-xl border border-rose-200/80 bg-rose-50/80 p-3.5 text-sm text-rose-950 dark:border-rose-900/70 dark:bg-rose-950/25 dark:text-rose-100"><AlertCircle className="mt-0.5 shrink-0 text-rose-600 dark:text-rose-300" size={18}/><div className="min-w-0"><p className="font-semibold">{title}</p><p className="mt-1 leading-5 text-rose-900/80 dark:text-rose-100/80">{detail || '系统暂时无法完成此操作，请稍后重试。'}</p><p className="mt-1.5 text-xs opacity-80">{action || (retryable ? '建议：稍后重试；如持续发生，请检查相关配置。' : '建议：检查当前用户配置后重试。')} · 错误代码：{code.toLowerCase()}</p></div></section>
+}
+
+export function AgentScopeHeader({ settings, credentials, metrics, username }: { settings: AgentSettings | null; credentials: AgentCredential[]; metrics: AgentMetrics | null; username?: string }) {
+  const active = credentials.find(item => item.active)
+  return <section className="rounded-2xl border border-emerald-200/70 bg-[linear-gradient(110deg,rgba(236,253,245,.92),rgba(255,255,255,.9))] px-4 py-3 shadow-sm dark:border-emerald-900/60 dark:bg-[linear-gradient(110deg,rgba(6,78,59,.28),rgba(30,41,59,.9))]"><div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm"><div><span className="text-slate-500 dark:text-slate-400">当前配置：</span><strong className="text-slate-950 dark:text-white">{username || '当前管理员'} 的 Agent</strong></div><span className="text-slate-500 dark:text-slate-400">作用域：<strong className="font-semibold text-slate-800 dark:text-slate-100">当前平台用户</strong></span><span className="text-slate-500 dark:text-slate-400">状态：<AgentStatusTag value={settings?.enabled ? 'enabled' : 'disabled'}/></span><span className="text-slate-500 dark:text-slate-400">触发方式：<strong className="font-semibold text-slate-800 dark:text-slate-100">{settings?.trigger_mode === 'incoming_draft' ? '收到消息生成草稿' : '手动生成'}</strong></span><span className="text-slate-500 dark:text-slate-400">Credential：<strong className="font-semibold text-slate-800 dark:text-slate-100">{active ? `${active.name} · 已激活` : '未激活'}</strong></span><span className="text-slate-500 dark:text-slate-400">商品服务：<AgentStatusTag value={metrics?.health.product_intelligence.status}/></span></div></section>
+}
+
+export function CompactEmpty({ title, description, action }: { title: string; description: string; action?: ReactNode }) { return <div className="flex min-h-[132px] items-center justify-between gap-4 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-5 py-4 text-sm dark:border-slate-600 dark:bg-slate-950/25"><div><p className="font-semibold text-slate-900 dark:text-white">{title}</p><p className="mt-1 text-slate-600 dark:text-slate-300">{description}</p></div>{action}</div> }
+
+export function ReadinessIcon({ state }: { state: 'ready' | 'missing' | 'error' }) { return state === 'ready' ? <CheckCircle2 className="text-emerald-600 dark:text-emerald-300" size={18}/> : state === 'error' ? <ShieldAlert className="text-rose-600 dark:text-rose-300" size={18}/> : <CircleDashed className="text-amber-600 dark:text-amber-300" size={18}/> }

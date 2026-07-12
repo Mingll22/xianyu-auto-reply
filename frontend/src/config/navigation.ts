@@ -151,12 +151,10 @@ export const adminNavItems: NavEntry[] = [
   {
     key: 'agent-management', icon: Bot, label: 'Agent 管理', adminOnly: true, accent: 'success',
     children: [
-      { key: 'agent-key-model', icon: KeyRound, label: 'Key 与模型', path: '/admin/agent/key', adminOnly: true, accent: 'success' },
-      { key: 'agent-prompt-tools', icon: ScrollText, label: '提示词与工具', path: '/admin/agent/prompt', adminOnly: true, accent: 'success' },
-      { key: 'agent-debug', icon: Bot, label: 'Agent 调试台', path: '/admin/agent/debug', adminOnly: true, accent: 'success' },
-      { key: 'agent-status', icon: Activity, label: '运行状态', path: '/admin/agent/status', adminOnly: true, accent: 'success' },
-      { key: 'agent-logs', icon: ListTree, label: '调用日志', path: '/admin/agent/logs', adminOnly: true, accent: 'success' },
-      { key: 'agent-products', icon: PackageSearch, label: '商品查询', path: '/admin/agent/products', adminOnly: true, accent: 'success' },
+      { key: 'agent-overview', icon: Activity, label: 'Agent 概览', path: '/admin/agent/overview', adminOnly: true, accent: 'success' },
+      { key: 'agent-config', icon: KeyRound, label: 'Agent 配置', path: '/admin/agent/config', adminOnly: true, accent: 'success' },
+      { key: 'agent-debug', icon: Bot, label: 'Agent 调试', path: '/admin/agent/debug', adminOnly: true, accent: 'success' },
+      { key: 'agent-runs', icon: ListTree, label: '运行记录', path: '/admin/agent/runs', adminOnly: true, accent: 'success' },
     ],
   },
   {

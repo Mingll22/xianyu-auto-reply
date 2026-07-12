@@ -97,12 +97,10 @@ const CloseNoticeBatches = React.lazy(() => import('@/pages/closeNoticeLogs/Clos
 const CloseNoticeBatchDetailPage = React.lazy(() => import('@/pages/closeNoticeLogs/CloseNoticeBatchDetail').then(m => ({ default: m.CloseNoticeBatchDetailPage })))
 const RedFlowerBatches = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatches').then(m => ({ default: m.RedFlowerBatches })))
 const RedFlowerBatchDetailPage = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatchDetail').then(m => ({ default: m.RedFlowerBatchDetailPage })))
-const AgentKeyModelPage = React.lazy(() => import('@/pages/agent/AgentCredentialPage').then(m => ({ default: m.AgentCredentialPage })))
-const AgentPromptToolsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentPromptToolsPage })))
-const AgentStatusPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentStatusPage })))
-const AgentLogsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentLogsPage })))
+const AgentOverviewPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentOverviewPage })))
+const AgentConfigPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentConfigPage })))
+const AgentRunsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentRunsPage })))
 const AgentDebugPage = React.lazy(() => import('@/pages/agent/AgentDebugPage').then(m => ({ default: m.AgentDebugPage })))
-const AgentProductsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentProductsPage })))
 
 // 懒加载页面的加载遮罩
 function PageLoading() {
@@ -417,14 +415,17 @@ function App() {
             <Route path="admin/announcements" element={<Announcements />} />
             <Route path="admin/ad-manage" element={<AdManage />} />
             <Route path="admin/popup-announcements" element={<PopupAnnouncements />} />
-            <Route path="admin/agent" element={<Navigate to="/admin/agent/key" replace />} />
-            <Route path="admin/agent/key" element={<AgentKeyModelPage />} />
-            <Route path="admin/agent/prompt" element={<AgentPromptToolsPage />} />
+            <Route path="admin/agent" element={<Navigate to="/admin/agent/overview" replace />} />
+            <Route path="admin/agent/overview" element={<AgentOverviewPage />} />
+            <Route path="admin/agent/config" element={<AgentConfigPage />} />
             <Route path="admin/agent/debug" element={<AgentDebugPage />} />
-            <Route path="admin/agent/status" element={<AgentStatusPage />} />
-            <Route path="admin/agent/logs" element={<AgentLogsPage />} />
-            <Route path="admin/agent/products" element={<AgentProductsPage />} />
-            <Route path="admin/agent/*" element={<Navigate to="/admin/agent/key" replace />} />
+            <Route path="admin/agent/runs" element={<AgentRunsPage />} />
+            <Route path="admin/agent/key" element={<Navigate to="/admin/agent/config?section=credentials" replace />} />
+            <Route path="admin/agent/prompt" element={<Navigate to="/admin/agent/config?section=prompt" replace />} />
+            <Route path="admin/agent/products" element={<Navigate to="/admin/agent/config?section=product" replace />} />
+            <Route path="admin/agent/status" element={<Navigate to="/admin/agent/overview" replace />} />
+            <Route path="admin/agent/logs" element={<Navigate to="/admin/agent/runs" replace />} />
+            <Route path="admin/agent/*" element={<Navigate to="/admin/agent/overview" replace />} />
           </Route>
 
           {/* Catch all */}

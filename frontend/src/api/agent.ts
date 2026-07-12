@@ -9,6 +9,7 @@ export type MetricsRange = '24h' | '7d' | '30d'
 
 export interface AgentSettings {
   id: number
+  settings_version: number
   enabled: boolean
   provider_preset: 'deepseek_official'
   base_url: string
@@ -17,6 +18,8 @@ export interface AgentSettings {
   api_key?: string
   credential_version?: number
   default_model: string
+  temperature: number
+  max_tokens: number
   thinking_enabled: boolean
   reasoning_effort: 'low' | 'medium' | 'high' | null
   system_prompt: string
@@ -25,6 +28,11 @@ export interface AgentSettings {
   max_tool_rounds: number
   request_timeout_seconds: number
   allowed_tools: string[]
+  product_intelligence_enabled: boolean
+  product_intelligence_base_url: string
+  product_timeout_seconds: number
+  product_retry_policy: string
+  max_grounded_products: number
   updated_by: number | null
   created_at: string
   updated_at: string
@@ -95,6 +103,7 @@ export interface AgentRunLog {
   source_message_id: string
   status: string
   run_source: 'message' | 'debug_console'
+  debug_session_id?: string | null
   model: string
   credential_version: number
   provider_call_count: number
@@ -216,6 +225,17 @@ export interface DebugSession {
   runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
 }
 export interface PromptPreview { platform_prompt:string; effective_prompt:string }
+export interface LegacyConfigSummary {
+  legacy_global_settings_exists: boolean
+  legacy_credential_exists: boolean
+  legacy_credential_unowned: boolean
+  current_user_has_settings: boolean
+  already_claimed: boolean
+  claimable: boolean
+  enabled: boolean
+  trigger_mode: 'manual' | 'incoming_draft'
+  credential_version: number | null
+}
 
 export const getAgentSettings = () => get<AgentSettings>(ADMIN_SETTINGS_PREFIX)
 export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<AgentSettings>(ADMIN_SETTINGS_PREFIX, payload)
@@ -233,6 +253,8 @@ export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILIT
 export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
+export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
+export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })
 export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
