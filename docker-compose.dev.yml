@@ -1,141 +1,222 @@
-# 本地二次开发 override：与 docker-compose.yml 合并使用，绝不改变生产启动方式。
-# 用法：docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# Development runtime. Always combine with docker-compose.yml.
 services:
   backend-web:
-    # 复用现有生产镜像中的已安装依赖和浏览器，避免开发启动再次下载 Chromium。
-    build: !reset null
-    image: xianyu-auto-reply-backend-web:latest
+    image: xianyu-auto-reply-backend-web:dev
+    build:
+      context: .
+      dockerfile: backend-web/Dockerfile
+    container_name: xianyu-backend-web
     restart: "no"
+    labels:
+      app.service: backend-web
+      app.runtime_mode: development
+      app.git_sha: ${APP_GIT_SHA:-unknown}
     environment:
       ENVIRONMENT: development
-      PYTHONDONTWRITEBYTECODE: "1"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-xianyu}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-xianyu@2026}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-xianyu_data}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-xianyu@2026}
+      REDIS_DB: ${REDIS_DB:-0}
+      BACKEND_WEB_PORT: 8089
+      HOST: 0.0.0.0
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
+      WEBSOCKET_SERVICE_URL: http://websocket:8090
+      SCHEDULER_SERVICE_URL: http://scheduler:8091
+      STATIC_DIR: /app/static
+      BACKUP_DIR: /app/backups
+      SQL_ECHO: "false"
       AUTO_START_CRAWL_JOBS: "false"
-      # 开发环境的受控默认值仅在 Compose 注入，业务代码不写死地址。
-      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
-      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command:
-      - uvicorn
-      - main:app
-      - --app-dir
-      - /app/backend-web
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8089"
-      - --reload
-      - --reload-dir
-      - /app/backend-web
-      - --reload-dir
-      - /app/common
-      - --log-level
-      - info
-    volumes: !override
+      ENABLE_REMOTE_ADS: "false"
+      ENABLE_REMOTE_ANNOUNCEMENTS: "false"
+      ENABLE_REMOTE_POPUP_ANNOUNCEMENTS: "false"
+      PRODUCT_INTELLIGENCE_BASE_URL: ""
+      PRODUCT_INTELLIGENCE_API_KEY: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+      BROWSER_HEADLESS: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: Asia/Shanghai
+    command: [uvicorn, main:app, --app-dir, /app/backend-web, --host, 0.0.0.0, --port, "8089", --reload, --reload-dir, /app/backend-web, --reload-dir, /app/common, --log-level, info]
+    volumes:
       - backend_web_logs:/app/backend-web/logs
       - static-files:/app/static
       - backup-files:/app/backups
-      # 日志卷位于源码目录下方，父挂载必须可写才能让 Docker 安装该子挂载。
-      # PYTHONDONTWRITEBYTECODE 避免解释器把 pyc 写回宿主机源码。
       - ./backend-web:/app/backend-web
       - ./common:/app/common:ro
+    ports:
+      - "${BACKEND_WEB_PORT:-8089}:8089"
+    networks:
+      - xianyu-network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:8089/health]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
   websocket:
-    # --reload 只保留一个子进程运行 lifespan；父进程仅监视文件，不建立闲鱼连接。
-    build: !reset null
-    image: xianyu-auto-reply-websocket:latest
+    image: xianyu-auto-reply-websocket:dev
+    build:
+      context: .
+      dockerfile: websocket/Dockerfile
+    container_name: xianyu-websocket
     restart: "no"
+    labels:
+      app.service: websocket
+      app.runtime_mode: development
+      app.git_sha: ${APP_GIT_SHA:-unknown}
     environment:
       ENVIRONMENT: development
-      PYTHONDONTWRITEBYTECODE: "1"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-xianyu}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-xianyu@2026}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-xianyu_data}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-xianyu@2026}
+      REDIS_DB: ${REDIS_DB:-0}
+      WEBSOCKET_PORT: 8090
+      HOST: 0.0.0.0
+      BACKEND_WEB_SERVICE_URL: http://backend-web:8089
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
+      STATIC_DIR: /app/static
+      SQL_ECHO: "false"
       AUTO_START_WEBSOCKET: "false"
-      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
-      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command:
-      - uvicorn
-      - main:app
-      - --app-dir
-      - /app/websocket
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8090"
-      - --reload
-      - --reload-dir
-      - /app/websocket
-      - --reload-dir
-      - /app/common
-      - --log-level
-      - info
-    volumes: !override
+      PRODUCT_INTELLIGENCE_BASE_URL: ""
+      PRODUCT_INTELLIGENCE_API_KEY: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+      BROWSER_HEADLESS: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: Asia/Shanghai
+    command: [uvicorn, main:app, --app-dir, /app/websocket, --host, 0.0.0.0, --port, "8090", --reload, --reload-dir, /app/websocket, --reload-dir, /app/common, --log-level, info]
+    volumes:
       - websocket_logs:/app/websocket/logs
       - static-files:/app/static
       - browser_data:/app/browser_data
       - ./websocket:/app/websocket
       - ./common:/app/common:ro
+    ports:
+      - "${WEBSOCKET_PORT:-8090}:8090"
+    networks:
+      - xianyu-network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend-web:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:8090/health]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
   scheduler:
-    # Uvicorn reloader 父进程不执行 lifespan；每次只会有一个 scheduler 工作进程。
-    build: !reset null
-    image: xianyu-auto-reply-scheduler:latest
+    image: xianyu-auto-reply-scheduler:dev
+    build:
+      context: .
+      dockerfile: scheduler/Dockerfile
+    container_name: xianyu-scheduler
     restart: "no"
+    labels:
+      app.service: scheduler
+      app.runtime_mode: development
+      app.git_sha: ${APP_GIT_SHA:-unknown}
     environment:
       ENVIRONMENT: development
-      PYTHONDONTWRITEBYTECODE: "1"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-xianyu}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-xianyu@2026}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-xianyu_data}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-xianyu@2026}
+      REDIS_DB: ${REDIS_DB:-0}
+      SCHEDULER_PORT: 8091
+      HOST: 0.0.0.0
+      WEBSOCKET_SERVICE_URL: http://websocket:8090
+      BACKEND_WEB_SERVICE_URL: http://backend-web:8089
+      STATIC_DIR: /app/static
+      BACKUP_DIR: /app/backups
+      SQL_ECHO: "false"
       SCHEDULER_DEV_HEALTH_ONLY: "true"
-      PRODUCT_INTELLIGENCE_BASE_URL: ${PRODUCT_INTELLIGENCE_BASE_URL:-http://host.docker.internal:18080}
-      PRODUCT_INTELLIGENCE_API_KEY: ${PRODUCT_INTELLIGENCE_API_KEY:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command:
-      - uvicorn
-      - main:app
-      - --app-dir
-      - /app/scheduler
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8091"
-      - --reload
-      - --reload-dir
-      - /app/scheduler
-      - --reload-dir
-      - /app/common
-      - --log-level
-      - info
-    volumes: !override
+      PRODUCT_INTELLIGENCE_BASE_URL: ""
+      PRODUCT_INTELLIGENCE_API_KEY: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: Asia/Shanghai
+    command: [uvicorn, main:app, --app-dir, /app/scheduler, --host, 0.0.0.0, --port, "8091", --reload, --reload-dir, /app/scheduler, --reload-dir, /app/common, --log-level, info]
+    volumes:
       - scheduler_logs:/app/scheduler/logs
       - static-files:/app/static:ro
       - backup-files:/app/backups
       - ./scheduler:/app/scheduler
       - ./common:/app/common:ro
+    ports:
+      - "${SCHEDULER_PORT:-8091}:8091"
+    networks:
+      - xianyu-network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      websocket:
+        condition: service_healthy
+      backend-web:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:8091/health]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
   frontend:
+    image: xianyu-auto-reply-frontend:dev
     build:
       context: .
       dockerfile: docker/frontend/Dockerfile.dev
+    container_name: xianyu-frontend
     restart: "no"
+    labels:
+      app.service: frontend
+      app.runtime_mode: development
+      app.git_sha: ${APP_GIT_SHA:-unknown}
     environment:
+      ENVIRONMENT: development
       CHOKIDAR_USEPOLLING: "true"
       CHOKIDAR_INTERVAL: "500"
       VITE_API_PROXY_TARGET: http://backend-web:8089
       TZ: Asia/Shanghai
-    command:
-      - sh
-      - -c
-      - |
-        if [ ! -x node_modules/.bin/vite ]; then
-          npm ci --no-audit --no-fund
-        fi
-        exec npm run dev
-    ports: !override
-      - "${FRONTEND_PORT:-9000}:9000"
-    volumes: !override
+    command: [sh, -c, 'if [ ! -x node_modules/.bin/vite ]; then npm ci --no-audit --no-fund; fi; exec npm run dev']
+    volumes:
       - ./frontend:/app
       - frontend_node_modules:/app/node_modules
+    ports:
+      - "${FRONTEND_PORT:-9000}:9000"
+    networks:
+      - xianyu-network
+    depends_on:
+      backend-web:
+        condition: service_healthy
 
 volumes:
   frontend_node_modules:
-    driver: local
+    name: xianyu-auto-reply_frontend_node_modules

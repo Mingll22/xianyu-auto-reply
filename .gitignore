@@ -181,6 +181,7 @@ docker/volumes/
 docker/mysql/
 docker/redis/
 xianyu_auto_reply/
+.runtime/
 
 # ------------------------------------------
 # 证书和密钥
