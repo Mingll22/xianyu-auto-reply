@@ -147,14 +147,34 @@ export interface AgentErrorInfo {
   safe_detail: string
 }
 
+export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
+export interface DebugStepDetail {
+  phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null
+  latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; settings_version?: number | null; credential_version?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
+  tool_name?: string | null; status?: string | null; retry_count?: number | null; arguments?: Record<string, string | number | boolean>; result_count?: number | null
+  products?: Array<{ product_id:string; title:string; brand:string|null; category_path:string|null; reference_price:string|number|null; reported_quantity:string|number|null }>; grounded_product_ids?: string[]
+  history_message_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; allowed_tool_count?: number | null; item_attached?: boolean | null
+  plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number
+  error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null
+}
 export interface DebugTraceEvent {
+  id?: string
   sequence: number
-  type: 'preflight' | 'context_built' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_completed' | 'run_failed'
+  kind?: DebugStepKind
+  type?: DebugStepKind | 'context_built' | 'run_completed'
+  phase?: string | null
+  phase_inferred?: boolean
   status: 'success' | 'failed'
   title: string
   summary: string
-  latency_ms: number | null
-  created_at: string
+  duration_ms?: number | null
+  latency_ms?: number | null
+  started_at?: string | null
+  finished_at?: string | null
+  created_at?: string
+  retryable?: boolean
+  detail_available?: boolean
+  detail?: DebugStepDetail
   provider_call_index?: number
   model?: string
   finish_reason?: string

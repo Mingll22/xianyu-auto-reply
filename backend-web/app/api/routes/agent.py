@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 import time
+from types import SimpleNamespace
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -33,8 +34,10 @@ from common.services.product_intelligence_service import product_intelligence_er
 from common.models import AgentConversation, AgentConversationMessage
 from pydantic import BaseModel, Field
 import uuid
-from common.services.agent_global_service import AgentObservabilityService
+from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
+from common.services.product_intelligence_service import normalize_product_intelligence_error_code
+from app.services.agent_execution_steps import build_execution_steps
 
 admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"])
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
@@ -73,7 +76,30 @@ def _trace_event(sequence: int, type: str, status: str, title: str, summary: str
 
 def _safe_error(code: str | None) -> dict | None:
     """规范化新旧持久化错误码；只返回面向管理员的安全字段。"""
-    return product_intelligence_error_contract(code)
+    normalized = normalize_product_intelligence_error_code(code)
+    if not normalized:
+        return None
+    product_error = product_intelligence_error_contract(normalized)
+    if normalized.startswith(("product_", "tool_")):
+        return product_error
+    if normalized == "output_validation_failed":
+        return {
+            "code": normalized,
+            "message": "回复未通过安全输出校验",
+            "stage": "output_validation",
+            "retryable": False,
+            "action": "请调整回复内容后重新运行。",
+            "safe_detail": "候选回复不符合安全输出约束。",
+        }
+    provider_errors = {
+        "provider_timeout": ("Provider 响应超时", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 在限定时间内未完成响应。"),
+        "provider_request_failed": ("Provider 请求失败", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 请求未能完成。"),
+        "provider_http_error": ("Provider 服务返回异常", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了非成功状态。"),
+        "agent_timeout": ("Agent 运行超时", True, "请稍后重试；如持续发生，请检查运行超时设置。", "运行在限定时间内未完成。"),
+        "agent_no_active_credential": ("未配置可用凭据", False, "请在 Agent 设置中配置并启用当前用户的凭据。", "当前用户没有可用于调用 Provider 的凭据。"),
+    }
+    message, retryable, action, safe_detail = provider_errors.get(normalized, ("Agent 运行失败", False, "请查看本次运行的安全诊断信息。", "系统未能识别具体失败类型。"))
+    return {"code": normalized, "message": message, "stage": "provider_call", "retryable": retryable, "action": action, "safe_detail": safe_detail}
 
 
 async def _debug_conversation(session: AsyncSession, admin_id: int, session_id: str) -> AgentConversation | None:
@@ -142,29 +168,20 @@ async def list_debug_sessions(
 
 
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
-    trace = [_trace_event(1, "preflight", "success" if result.run_id else "failed", "Agent 预检", "已完成本地安全预检；调试模式没有发送权限。", result.elapsed_ms)]
     if not result.run_id:
         error = _safe_error(result.error_code)
-        trace.append(_trace_event(2, "run_failed", "failed", error["message"] if error else "Run 失败", error["safe_detail"] if error else "调试任务未执行", result.elapsed_ms, error_code=error["code"] if error else result.error_code, error=error))
-        return trace
-    trace.append(_trace_event(2, "context_built", "success", "上下文构建", "已加载当前调试会话的有限历史。", None, history_message_count=result.history_message_count, item_attached=result.item_attached, allowed_tool_count=result.allowed_tool_count))
+        return [_trace_event(1, "run_failed", "failed", error["message"] if error else "Run 失败", error["safe_detail"] if error else "调试任务未执行", result.elapsed_ms, error_code=error["code"] if error else result.error_code, error=error)]
+    run = await session.get(AgentRun, result.run_id)
+    if run is None:
+        return []
     calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
-    sequence = 3
-    for index, call in enumerate(calls, 1):
-        trace.append(_trace_event(sequence, "provider_call", "success" if call.success else "failed", "Provider 调用", "模型调用完成" if call.success else "模型调用失败", call.latency_ms, provider_call_index=index, model=call.model, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0))
-        sequence += 1
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == result.run_id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
-    for call in tools:
-        summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
-        query, top_matches = _safe_product_grounding(summary)
-        error = _safe_error(call.error_code)
-        trace.append(_trace_event(sequence, "tool_call", "success" if call.success else "failed", error["message"] if error else "商品工具调用", error["safe_detail"] if error else "已校验的只读商品工具调用。", call.latency_ms, tool_name=call.tool_name, arguments_summary="参数已校验（不展示原始参数）", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=error["code"] if error else call.error_code, error=error))
-        sequence += 1
-    valid = result.status == "generated"
-    trace.append(_trace_event(sequence, "output_validation", "success" if valid else "failed", "输出校验", "回复文本已通过安全输出校验。" if valid else "回复未通过安全输出校验。", None)); sequence += 1
-    error = _safe_error(result.error_code)
-    trace.append(_trace_event(sequence, "run_completed" if valid else "run_failed", "success" if valid else "failed", "Run 完成" if valid else (error["message"] if error else "Run 失败"), "调试结果已生成，未创建待发送草稿。" if valid else (error["safe_detail"] if error else "调试执行失败"), result.elapsed_ms, error_code=error["code"] if error else result.error_code, error=error))
-    return trace
+    return build_execution_steps(
+        run, calls, tools, _safe_error,
+        history_message_count=result.history_message_count,
+        allowed_tool_count=result.allowed_tool_count,
+        item_attached=result.item_attached,
+    )
 
 
 @debug_router.post("/run")
@@ -213,21 +230,8 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     providers = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == run.id).order_by(AgentProviderCallLog.id.asc()))).scalars())
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == run.id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
     credential = providers[0] if providers else None
-    trace = [_historical_trace_event(1, "preflight", "success", "Agent 预检", "历史记录未保存完整预检字段。", run.started_at or run.created_at)]
-    trace.append(_historical_trace_event(2, "context_built", "success", "上下文构建", "历史记录未保存上下文计数。", run.started_at or run.created_at))
-    sequence = 3
-    for index, call in enumerate(providers, 1):
-        error = _safe_error(call.error_code)
-        trace.append(_historical_trace_event(sequence, "provider_call", "success" if call.success else "failed", error["message"] if error else "Provider 调用", "模型调用完成" if call.success else (error["safe_detail"] if error else "模型调用失败"), call.started_at, call.latency_ms, provider_call_index=index, model=call.model, success=call.success, http_status=call.http_status, finish_reason=call.finish_reason, prompt_tokens=call.prompt_tokens or 0, completion_tokens=call.completion_tokens or 0, total_tokens=call.total_tokens or 0, error_code=error["code"] if error else call.error_code, error=error, credential_name=call.credential_name_snapshot, credential_version=call.credential_version)); sequence += 1
-    for call in tools:
-        summary = call.result_summary_json if isinstance(call.result_summary_json, dict) else {}
-        query, top_matches = _safe_product_grounding(summary)
-        error = _safe_error(call.error_code)
-        trace.append(_historical_trace_event(sequence, "tool_call", "success" if call.success else "failed", error["message"] if error else "商品工具调用", error["safe_detail"] if error else "历史工具调用（原始参数和结果未保存到响应）。", call.created_at, call.latency_ms, sequence_no=call.sequence_no, tool_name=call.tool_name, arguments_summary="历史记录未展示原始参数", result_count=summary.get("result_count", 0), query=query, top_matches=top_matches, success=call.success, error_code=error["code"] if error else call.error_code, error=error)); sequence += 1
-    generated = run.status == "generated"
-    trace.append(_historical_trace_event(sequence, "output_validation", "success" if generated else "failed", "输出校验", "回复已通过安全输出校验。" if generated else "回复未生成或未通过安全输出校验。", run.finished_at or run.created_at)); sequence += 1
+    trace = build_execution_steps(run, providers, tools, _safe_error)
     error = _safe_error(run.error_code)
-    trace.append(_historical_trace_event(sequence, "run_completed" if generated else "run_failed", "success" if generated else "failed", "Run 完成" if generated else (error["message"] if error else "Run 失败"), "历史调试结果已生成。" if generated else (error["safe_detail"] if error else "历史调试失败"), run.finished_at or run.created_at, None, error_code=error["code"] if error else run.error_code, error=error))
     elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
     return {"run":{"id":run.id,"status":run.status,"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
 
@@ -281,8 +285,9 @@ async def _owned_credential(session: AsyncSession, credential_id: int, platform_
     return credential
 
 
-async def _test_user_credential(config, credential: AgentProviderCredential) -> tuple[bool, str, int | None]:
+async def _test_user_credential(config, credential: AgentProviderCredential) -> tuple[bool, str, int | None, datetime, datetime]:
     """Run a bounded /models probe without changing any active credential."""
+    started_at = datetime.now().astimezone()
     started = time.perf_counter()
     try:
         timeout = aiohttp.ClientTimeout(total=config.request_timeout_seconds)
@@ -296,7 +301,27 @@ async def _test_user_credential(config, credential: AgentProviderCredential) -> 
     except (aiohttp.ClientError, TimeoutError):
         success = False
     latency_ms = round((time.perf_counter() - started) * 1000)
-    return success, "healthy" if success else "unavailable", latency_ms
+    return success, "healthy" if success else "unavailable", latency_ms, started_at, datetime.now().astimezone()
+
+
+async def _record_credential_health_check(session: AsyncSession, config, credential: AgentProviderCredential, *, success: bool, started_at: datetime, finished_at: datetime, latency_ms: int | None) -> None:
+    """Record a safe, non-business Provider health probe for the credential owner."""
+    await AgentProviderCallRecorder(session).record(
+        config,
+        SimpleNamespace(
+            credential_id=credential.id,
+            credential_name=credential.name,
+            credential_version=credential.credential_version,
+        ),
+        success=success,
+        started_at=started_at,
+        finished_at=finished_at,
+        request_type="connection_test",
+        http_status=200 if success else None,
+        error_code=None if success else "provider_request_failed",
+        latency_ms=latency_ms,
+        phase="health_check",
+    )
 
 
 async def _legacy_claim_state(session: AsyncSession, platform_user_id: int, *, lock: bool = False) -> tuple[AgentGlobalSettings | None, AgentProviderCredential | None, AgentUserSettings | None, AgentLegacyConfigClaim | None]:
@@ -454,7 +479,8 @@ async def disable_credential(credential_id: int, current: User = Depends(deps.ge
 async def test_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     credential = await _owned_credential(session, credential_id, current.id)
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="credential_test")
-    success, status, latency_ms = await _test_user_credential(config, credential)
+    success, status, latency_ms, started_at, finished_at = await _test_user_credential(config, credential)
+    await _record_credential_health_check(session, config, credential, success=success, started_at=started_at, finished_at=finished_at, latency_ms=latency_ms)
     credential.last_test_status = status
     credential.last_test_at = datetime.now().astimezone()
     if success:
@@ -522,7 +548,9 @@ async def test_agent_settings(
     if config.credential is None:
         return ApiResponse(success=False, message="尚未配置当前用户的 DeepSeek Key", data={"status": "unconfigured"})
     credential = await _owned_credential(session, config.credential_id, current.id)
-    success, status, latency_ms = await _test_user_credential(config, credential)
+    success, status, latency_ms, started_at, finished_at = await _test_user_credential(config, credential)
+    await _record_credential_health_check(session, config, credential, success=success, started_at=started_at, finished_at=finished_at, latency_ms=latency_ms)
+    await session.commit()
     return ApiResponse(
         success=success,
         message="DeepSeek 连接测试成功" if success else "DeepSeek 尚不可用",

@@ -274,7 +274,9 @@ class AgentRuntime:
                 for provider_attempt in range(2):
                     message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                     calls = message.get("tool_calls") or []
-                    phase = "debug_manual" if debug else ("retry" if provider_attempt else ("output_correction" if final_reply_retry else ("decision" if calls else "final_generation")))
+                    # phase describes the business step only. request_type and run_source
+                    # retain the debug/manual invocation context separately.
+                    phase = "retry" if provider_attempt else ("output_correction" if final_reply_retry else ("decision" if calls else "final_generation"))
                     await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(calls),phase=phase)
                     if error not in {"PROVIDER_TIMEOUT", "PROVIDER_REQUEST_FAILED"} or provider_attempt or time.monotonic() > deadline:
                         break

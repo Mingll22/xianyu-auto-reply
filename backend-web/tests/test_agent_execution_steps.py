@@ -1,0 +1,131 @@
+"""Execution step projection keeps historical debug diagnostics safe and ordered."""
+
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.api.routes.agent import _safe_error
+from app.services.agent_execution_steps import build_execution_steps
+
+
+NOW = datetime(2026, 7, 12, tzinfo=timezone.utc)
+
+
+def provider(identifier, phase, *, success=True):
+    return SimpleNamespace(
+        id=identifier, phase=phase, success=success, provider_preset="deepseek_official",
+        model="deepseek-chat", request_type="debug_agent", credential_version=3,
+        started_at=NOW + timedelta(seconds=identifier), finished_at=NOW + timedelta(seconds=identifier, milliseconds=12),
+        latency_ms=12, prompt_tokens=10, completion_tokens=2, total_tokens=12,
+        finish_reason="stop", tool_call_count=1 if phase == "decision" else 0, error_code=None,
+    )
+
+
+def tool(identifier=1):
+    return SimpleNamespace(
+        id=identifier, sequence_no=identifier, tool_name="search_products", success=True,
+        created_at=NOW + timedelta(seconds=2), latency_ms=4, error_code=None,
+        arguments_json={"query": "Wilson", "barcode": "must-not-leak", "page_size": 5},
+        result_summary_json={"result_count": 1, "top_matches": [{
+            "product_id": "p-1", "title": "Wilson", "brand": "Wilson", "category_path": "球拍",
+            "reference_price": 1999, "reported_quantity": 2, "raw_json": {"token": "must-not-leak"},
+            "costprice": 1, "barcode": "must-not-leak",
+        }]},
+    )
+
+
+def run(status="generated", error_code=None):
+    return SimpleNamespace(
+        status=status, error_code=error_code, run_source="debug_console", settings_version=4,
+        credential_version=3, effective_prompt_hash="prompt-hash", resolved_config_hash="config-hash",
+        started_at=NOW, finished_at=NOW + timedelta(seconds=5),
+    )
+
+
+def test_tool_run_orders_decision_tool_final_validation_and_result():
+    steps = build_execution_steps(run(), [provider(1, "decision"), provider(2, "final_generation")], [tool()], _safe_error, history_message_count=2)
+
+    assert [(step["kind"], step["phase"]) for step in steps] == [
+        ("context_build", None), ("provider_call", "decision"), ("tool_call", None),
+        ("provider_call", "final_generation"), ("output_validation", None), ("run_result", None),
+    ]
+    assert [step["sequence"] for step in steps] == list(range(1, len(steps) + 1))
+
+
+def test_historical_phase_inference_is_explicit_and_ambiguous_calls_stay_legacy():
+    inferred_steps = build_execution_steps(run(), [provider(1, None)], [], _safe_error)
+    ambiguous_steps = build_execution_steps(run(), [provider(1, "debug_manual"), provider(2, None)], [], _safe_error)
+    inferred = inferred_steps[1]
+    ambiguous = ambiguous_steps[1]
+
+    assert inferred["phase"] == "final_generation"
+    assert inferred["phase_inferred"] is True
+    assert ambiguous["phase"] == "legacy_call"
+    assert ambiguous["phase_inferred"] is True
+    assert all(step["phase_inferred"] is False for step in inferred_steps if step["kind"] != "provider_call")
+
+
+def test_correction_places_the_first_failed_validation_before_correction():
+    steps = build_execution_steps(run(), [provider(1, "final_generation"), provider(2, "output_correction")], [], _safe_error)
+
+    assert [(step["kind"], step["phase"], step["status"]) for step in steps] == [
+        ("context_build", None, "success"), ("provider_call", "final_generation", "success"),
+        ("output_validation", None, "failed"), ("provider_call", "output_correction", "success"),
+        ("output_validation", None, "success"), ("run_result", None, "success"),
+    ]
+
+
+def test_step_details_are_allowlisted_and_do_not_leak_raw_provider_or_product_fields():
+    steps = build_execution_steps(run(), [provider(1, "decision"), provider(2, "final_generation")], [tool()], _safe_error)
+    tool_detail = next(step["detail"] for step in steps if step["kind"] == "tool_call")
+    rendered = repr(steps)
+
+    assert tool_detail["arguments"] == {"query": "Wilson", "page_size": 5}
+    assert "reasoning_content" not in rendered
+    assert "raw_json" not in rendered
+    assert "barcode" not in rendered
+    assert "costprice" not in rendered
+    assert "must-not-leak" not in rendered
+
+
+def test_errors_are_lowercase_and_unknown_errors_use_safe_fallback():
+    assert _safe_error("PRODUCT_INTELLIGENCE_TIMEOUT")["code"] == "product_intelligence_timeout"
+    assert _safe_error("OUTPUT_VALIDATION_FAILED")["message"] == "回复未通过安全输出校验"
+    assert _safe_error("UNEXPECTED-THING") == {
+        "code": "unexpected_thing", "message": "Agent 运行失败", "stage": "provider_call",
+        "retryable": False, "action": "请查看本次运行的安全诊断信息。", "safe_detail": "系统未能识别具体失败类型。",
+    }
+
+
+def test_tool_failure_is_not_repeated_as_validation_root_error():
+    failed_tool = tool()
+    failed_tool.success = False
+    failed_tool.error_code = "PRODUCT_INTELLIGENCE_NOT_CONFIGURED"
+    steps = build_execution_steps(
+        run(status="tool_failed", error_code="PRODUCT_INTELLIGENCE_NOT_CONFIGURED"),
+        [provider(1, "decision")],
+        [failed_tool],
+        _safe_error,
+    )
+
+    tool_step = next(step for step in steps if step["kind"] == "tool_call")
+    validation_step = next(step for step in steps if step["kind"] == "output_validation")
+    assert tool_step["error"]["code"] == "product_intelligence_not_configured"
+    assert validation_step["error"] is None
+    assert validation_step["detail"]["error"] is None
+
+
+def test_validation_failure_keeps_unknown_safe_error_on_validation_step():
+    steps = build_execution_steps(
+        run(status="validation_failed", error_code="CHAT_REPLY_UNSAFE_PROMISE"),
+        [provider(1, "final_generation")],
+        [],
+        _safe_error,
+    )
+
+    validation_step = next(step for step in steps if step["kind"] == "output_validation")
+    assert validation_step["error"]["code"] == "chat_reply_unsafe_promise"
+    assert validation_step["detail"]["error"]["message"] == "Agent 运行失败"

@@ -147,7 +147,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert provider_credentials == [credential, credential]
     assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
     assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_manual", "debug_manual"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "final_generation"]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
 
 
