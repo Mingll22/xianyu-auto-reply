@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +31,14 @@ from common.utils.network_utils import resolve_listen_host
 faulthandler.enable()
 
 settings = get_settings()
+
+
+def _cors_origins() -> list[str]:
+    """Allow only explicit browser origins when credentials are enabled."""
+    raw = os.getenv("CORS_ORIGINS", "http://localhost:9000,http://127.0.0.1:9000").strip()
+    if not raw or raw == "*":
+        return []
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 # 配置日志（控制台 + 文件 + 第三方库拦截）
 setup_logging(
@@ -125,7 +134,7 @@ app = FastAPI(
 # 配置CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

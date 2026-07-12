@@ -82,7 +82,9 @@ services:
       - JWT_ALGORITHM=HS256
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
       - REFRESH_TOKEN_EXPIRE_MINUTES=${REFRESH_TOKEN_EXPIRE_MINUTES:-10080}
-      - CORS_ORIGINS=*
+      # Browser credentials require explicit origins. Set public deployment
+      # origins through CORS_ORIGINS rather than falling back to a wildcard.
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
       - WEBSOCKET_SERVICE_URL=http://websocket:8090
       - SCHEDULER_SERVICE_URL=http://scheduler:8091
       - STATIC_DIR=/app/static
@@ -152,6 +154,7 @@ services:
       - CAPTCHA_DRISSIONPAGE_TIMEOUT=${CAPTCHA_DRISSIONPAGE_TIMEOUT:-25}
       - CAPTCHA_DRISSIONPAGE_HEADLESS=${CAPTCHA_DRISSIONPAGE_HEADLESS:-true}
       - BACKEND_WEB_SERVICE_URL=http://backend-web:8089
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
       # 三个运行进程均显式接收同名配置；生产环境留空会得到明确的“未配置”诊断，绝不回退到开发地址。
       - PRODUCT_INTELLIGENCE_BASE_URL=${PRODUCT_INTELLIGENCE_BASE_URL:-}
       - PRODUCT_INTELLIGENCE_API_KEY=${PRODUCT_INTELLIGENCE_API_KEY:-}
