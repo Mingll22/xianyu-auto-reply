@@ -33,6 +33,10 @@ export interface AgentSettings {
   product_timeout_seconds: number
   product_retry_policy: string
   max_grounded_products: number
+  product_last_test_status: AgentHealthStatus | null
+  product_last_test_at: string | null
+  product_last_test_latency_ms: number | null
+  product_last_test_error_code: string | null
   updated_by: number | null
   created_at: string
   updated_at: string
@@ -240,6 +244,7 @@ export interface LegacyConfigSummary {
 export const getAgentSettings = () => get<AgentSettings>(ADMIN_SETTINGS_PREFIX)
 export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<AgentSettings>(ADMIN_SETTINGS_PREFIX, payload)
 export const testAgentSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/test`)
+export const testProductIntelligenceSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/product-intelligence/test`)
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
 export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)

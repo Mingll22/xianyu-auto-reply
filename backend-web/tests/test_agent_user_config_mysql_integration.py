@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ from common.models import (
     UserStatus,
 )
 from common.schemas.agent import AgentSettingsUpdate
+from common.schemas.agent_credentials import CredentialCreate
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
 
 
@@ -103,6 +105,66 @@ async def test_two_user_resolver_isolation_and_restart_recovery(db):
 
 
 @pytest.mark.asyncio
+async def test_credential_onboarding_is_owned_and_product_test_needs_no_provider_key(db, monkeypatch):
+    async with db() as session:
+        owner = SimpleNamespace(id=91001)
+        created = await agent_routes.create_credential(
+            CredentialCreate(name="first-synthetic-key", api_key="synthetic-not-a-real-key", enabled=True),
+            owner,
+            session,
+        )
+        assert created.id
+        stored = await session.get(AgentProviderCredential, created.id)
+        assert stored.platform_user_id == owner.id
+
+        # The returned server ID is immediately usable by the same owner, but
+        # never visible or actionable by another platform user.
+        assert (await agent_routes.credential_detail(created.id, owner, session)).id == created.id
+        assert [item.id for item in await agent_routes.list_credentials(owner, session)] == [created.id]
+        with pytest.raises(HTTPException) as untested:
+            await agent_routes.activate_credential(created.id, owner, session)
+        assert untested.value.status_code == 409
+
+        async def failed_probe(*_args, **_kwargs):
+            now = datetime.now().astimezone()
+            return False, "unavailable", 1, now, now
+
+        async def no_record(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(agent_routes, "_test_user_credential", failed_probe)
+        monkeypatch.setattr(agent_routes, "_record_credential_health_check", no_record)
+        failed = await agent_routes.test_credential(created.id, owner, session)
+        assert failed["success"] is False
+        with pytest.raises(HTTPException) as failed_activation:
+            await agent_routes.activate_credential(created.id, owner, session)
+        assert failed_activation.value.status_code == 409
+        for handler in (agent_routes.credential_detail, agent_routes.activate_credential, agent_routes.test_credential):
+            with pytest.raises(HTTPException) as denied:
+                await handler(created.id, SimpleNamespace(id=91002), session)
+            assert denied.value.status_code == 404
+        with pytest.raises(HTTPException) as missing:
+            await agent_routes.credential_detail(999999, owner, session)
+        assert missing.value.status_code == 404 and missing.value.detail == "凭据不存在"
+
+        # Legacy records remain unowned and are not auto-listed or claimed.
+        legacy = AgentProviderCredential(name="legacy-unowned", api_key="legacy-synthetic-key", enabled=True)
+        session.add(legacy)
+        await session.commit()
+        assert legacy.platform_user_id is None
+        assert [item.id for item in await agent_routes.list_credentials(owner, session)] == [created.id]
+
+        # A Product Intelligence test with no URL follows its own safe status
+        # path and does not require, test, or activate a Provider credential.
+        result = await agent_routes.test_product_intelligence_settings(owner, session)
+        assert result.success is False
+        assert result.data["status"] == "unconfigured"
+        setting = (await session.execute(select(AgentUserSettings).where(AgentUserSettings.platform_user_id == owner.id))).scalar_one()
+        assert setting.active_credential_id is None
+        assert setting.product_last_test_error_code == "product_intelligence_not_configured"
+
+
+@pytest.mark.asyncio
 async def test_legacy_claim_is_safe_atomic_and_single_winner(db):
     async with db() as session:
         credential = AgentProviderCredential(name="legacy-key", api_key="legacy-synthetic-key", enabled=True, credential_version=2)
@@ -144,3 +206,4 @@ def test_claim_routes_are_registered_in_openapi_without_bootstrapping_runtime():
     schema = app.openapi()
     assert set(schema["paths"]["/api/v1/admin/agent-settings/legacy-config"]) == {"get"}
     assert set(schema["paths"]["/api/v1/admin/agent-settings/legacy-config/claim"]) == {"post"}
+    assert set(schema["paths"]["/api/v1/admin/agent-settings/product-intelligence/test"]) == {"post"}

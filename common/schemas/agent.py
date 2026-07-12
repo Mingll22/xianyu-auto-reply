@@ -85,6 +85,10 @@ class AgentSettingsAdminResponse(BaseModel):
     product_timeout_seconds: int
     product_retry_policy: str
     max_grounded_products: int
+    product_last_test_status: str | None
+    product_last_test_at: datetime | None
+    product_last_test_latency_ms: int | None
+    product_last_test_error_code: str | None
     updated_by: int | None
     created_at: datetime
     updated_at: datetime

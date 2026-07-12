@@ -36,6 +36,7 @@ const routeTitles: Record<string, string> = {
   '/admin/agent/status': 'Agent 概览',
   '/admin/agent/logs': '运行记录',
   '/admin/agent/products': 'Agent 配置',
+  '/admin/agent/config?section=product': 'Agent 配置',
   '/dashboard': '仪表盘',
   '/accounts': '账号管理',
   '/items': '商品管理',
@@ -104,7 +105,7 @@ const routeTitles: Record<string, string> = {
 const legacyAgentTabTargets: Record<string, string> = {
   '/admin/agent/key': '/admin/agent/config',
   '/admin/agent/prompt': '/admin/agent/config',
-  '/admin/agent/products': '/admin/agent/config',
+  '/admin/agent/products': '/admin/agent/config?section=product',
   '/admin/agent/status': '/admin/agent/overview',
   '/admin/agent/logs': '/admin/agent/runs',
 }

@@ -422,7 +422,7 @@ function App() {
             <Route path="admin/agent/runs" element={<AgentRunsPage />} />
             <Route path="admin/agent/key" element={<Navigate to="/admin/agent/config?section=credentials" replace />} />
             <Route path="admin/agent/prompt" element={<Navigate to="/admin/agent/config?section=prompt" replace />} />
-            <Route path="admin/agent/products" element={<Navigate to="/admin/agent/config?section=product" replace />} />
+            <Route path="admin/agent/products" element={<Navigate to={{ pathname: '/admin/agent/config', search: '?section=product' }} replace />} />
             <Route path="admin/agent/status" element={<Navigate to="/admin/agent/overview" replace />} />
             <Route path="admin/agent/logs" element={<Navigate to="/admin/agent/runs" replace />} />
             <Route path="admin/agent/*" element={<Navigate to="/admin/agent/overview" replace />} />

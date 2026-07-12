@@ -30,12 +30,12 @@ from common.schemas.agent import (
 from common.schemas.common import ApiResponse
 from common.agent.prompts import PLATFORM_SAFETY_PROMPT
 from common.agent.runtime import AgentRuntime
-from common.services.product_intelligence_service import product_intelligence_error_contract
+from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
 from common.models import AgentConversation, AgentConversationMessage
 from pydantic import BaseModel, Field
 import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
-from common.services.agent_user_config_resolver import AgentUserConfigResolver
+from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
 from app.services.agent_execution_steps import build_execution_steps
 
@@ -271,6 +271,10 @@ def _settings_response(setting: AgentUserSettings) -> AgentSettingsAdminResponse
         product_timeout_seconds=setting.product_timeout_seconds,
         product_retry_policy=setting.product_retry_policy,
         max_grounded_products=setting.max_grounded_products,
+        product_last_test_status=setting.product_last_test_status,
+        product_last_test_at=setting.product_last_test_at,
+        product_last_test_latency_ms=setting.product_last_test_latency_ms,
+        product_last_test_error_code=setting.product_last_test_error_code,
         updated_by=setting.updated_by, created_at=setting.created_at, updated_at=setting.updated_at,
     )
 
@@ -464,6 +468,7 @@ async def delete_credential(credential_id: int, current: User = Depends(deps.get
 async def activate_credential(credential_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     credential = await _owned_credential(session, credential_id, current.id)
     if not credential.enabled or not credential.api_key.strip(): raise HTTPException(409, "Key 不可设为生效")
+    if credential.last_test_status != "healthy": raise HTTPException(409, "请先完成成功的连接测试")
     setting = await _current_settings(session, current); setting.active_credential_id = credential.id; setting.settings_version += 1; setting.updated_by=current.id
     await session.commit(); return await _credential_item(session, credential)
 
@@ -555,6 +560,63 @@ async def test_agent_settings(
         success=success,
         message="DeepSeek 连接测试成功" if success else "DeepSeek 尚不可用",
         data={"status": status, "latency_ms": latency_ms},
+    )
+
+
+@admin_settings_router.post("/product-intelligence/test", response_model=ApiResponse)
+async def test_product_intelligence_settings(
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> ApiResponse:
+    """Probe only the authenticated user's configured product service.
+
+    This deliberately never resolves or calls a Provider Credential.  The
+    upstream body is consumed by ``ProductIntelligenceService`` but never
+    persisted or returned to the operator.
+    """
+    setting = await _current_settings(session, current)
+    started_at = datetime.now().astimezone()
+    started = time.perf_counter()
+    success = False
+    error_code: str | None = None
+    try:
+        config = await AgentUserConfigResolver(session).resolve(
+            current.id, request_source="product_intelligence_test",
+        )
+        if not config.product_intelligence_enabled:
+            raise ProductIntelligenceError("product_intelligence_not_configured")
+        await ProductIntelligenceService(
+            base_url=config.product_intelligence_base_url,
+            # An explicit empty key prevents a process-level legacy key from
+            # leaking into this user's test.
+            api_key="",
+            timeout_seconds=config.product_timeout_seconds,
+            retry_policy=config.product_retry_policy,
+            max_grounded_products=config.max_grounded_products,
+        ).health()
+        success = True
+    except AgentConfigResolutionError as exc:
+        error_code = normalize_product_intelligence_error_code(str(exc)) or "product_intelligence_invalid_configuration"
+    except ProductIntelligenceError as exc:
+        error_code = exc.code
+
+    latency_ms = round((time.perf_counter() - started) * 1000)
+    setting.product_last_test_status = "healthy" if success else (
+        "unconfigured" if error_code == "product_intelligence_not_configured" else "unavailable"
+    )
+    setting.product_last_test_at = started_at
+    setting.product_last_test_latency_ms = latency_ms
+    setting.product_last_test_error_code = error_code
+    await session.commit()
+    error = product_intelligence_error_contract(error_code)
+    return ApiResponse(
+        success=success,
+        message="商品服务连接测试成功" if success else (error["message"] if error else "商品服务连接测试失败"),
+        data={
+            "status": setting.product_last_test_status,
+            "latency_ms": latency_ms,
+            "error": error,
+        },
     )
 
 
