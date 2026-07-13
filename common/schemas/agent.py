@@ -8,10 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 DEFAULT_ALLOWED_TOOLS = [
-    "search_products",
-    "get_product_detail",
-    "list_product_categories",
-    "search_products_by_category",
+    "product.list_categories",
+    "product.search_products",
+    "product.get_product_detail",
 ]
 ALLOWED_TOOL_NAMES = set(DEFAULT_ALLOWED_TOOLS)
 

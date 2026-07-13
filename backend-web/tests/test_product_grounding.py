@@ -46,10 +46,10 @@ def test_rank_full_phrase_and_all_tokens_before_partial_match():
     assert [row.id for row in rank_product_matches(rows, "Clash V3")][:2] == ["exact", "version"]
 
 
-def test_rank_is_deterministic_and_ignores_price_and_quantity():
+def test_rank_is_deterministic_without_price_or_quantity_facts():
     rows = [
-        product("b", "Clash V3", reference_price=1, reported_quantity=99),
-        product("a", "Clash V3", reference_price=9999, reported_quantity=0),
+        product("b", "Clash V3"),
+        product("a", "Clash V3"),
     ]
     assert [row.id for row in rank_product_matches(rows, "Clash V3")] == ["a", "b"]
 
@@ -60,22 +60,22 @@ async def test_search_merges_deduplicates_and_caps_public_response(monkeypatch):
     calls = []
     rows = [product("same", "Wilson Clash V3"), product("other", "Wilson Clash V2")]
 
-    async def candidate(_payload, query):
-        calls.append(query)
-        return rows if query != "Wilson Clash" else [rows[0]]
+    async def page(payload):
+        calls.append(payload.query)
+        return rows, 'unknown'
 
-    monkeypatch.setattr(service, "_search_candidate", candidate)
-    result = await service.search(SimpleNamespace(query="威尔胜 Clash", page_size=20, brand=None, category_id=None, include_children=True))
+    monkeypatch.setattr(service, "search_page", page)
+    result = await service.search(SimpleNamespace(query="威尔胜 Clash", brand=None, category_id=None, include_children=True))
     assert len(result) == 2
-    assert len(calls) <= 4
+    assert calls == ["威尔胜 Clash"]
     assert {row.id for row in result} == {"same", "other"}
 
 
 def test_safe_product_grounding_whitelists_only_allowed_fields():
-    row = product("safe-id", "Wilson Clash V3", brand="Wilson", category_path="球拍/网球拍", reference_price=2390, reported_quantity=5, sku="private-sku", specification="private-spec")
+    row = product("safe-id", "Wilson Clash V3", brand="Wilson", category_path="球拍/网球拍", sku="private-sku", specification="private-spec", image_available=True)
     summary = AgentRuntime._safe_product_matches([row])[0]
-    assert summary == {"product_id": "safe-id", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍/网球拍", "reference_price": 2390, "reported_quantity": 5}
-    assert "sku" not in summary and "specification" not in summary
+    assert summary == {"product_id": "safe-id", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "private-sku", "category_path": "球拍/网球拍", "availability_state": "unknown", "image_available": True, "updated_at": None}
+    assert "reference_price" not in summary and "reported_quantity" not in summary and "specification" not in summary
 
 
 def test_reply_validation_rejects_internal_fields_and_unsafe_promises():

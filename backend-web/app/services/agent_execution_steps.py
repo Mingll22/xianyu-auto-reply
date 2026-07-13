@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from common.agent.product_tools import normalize_historical_product_tool_name, safe_historical_product_projection
 
 
 _PHASE_TITLES = {
@@ -13,7 +14,7 @@ _PHASE_TITLES = {
     "health_check": "Provider 健康检查",
     "legacy_call": "历史 Provider 调用",
 }
-_TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "page_size", "product_id", "max_depth"})
+_TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth"})
 
 
 def _value(row: object, name: str, default: Any = None) -> Any:
@@ -42,12 +43,11 @@ def _safe_product_summary(summary: object) -> tuple[int, list[dict[str, Any]]]:
     except (TypeError, ValueError):
         result_count = 0
     products: list[dict[str, Any]] = []
-    for row in data.get("top_matches", [])[:5] if isinstance(data.get("top_matches"), list) else []:
+    rows = data.get("products", data.get("top_matches", []))
+    for row in rows[:10] if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
-        products.append({key: row.get(key) for key in (
-            "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
-        )})
+        products.append(safe_historical_product_projection(row))
     return result_count, products
 
 
@@ -133,7 +133,7 @@ def _tool_step(call: object, index: int, safe_error: Callable[[str | None], dict
         "detail_available": True,
         "error": error,
         "detail": {
-            "tool_name": _value(call, "tool_name"),
+            "tool_name": normalize_historical_product_tool_name(_value(call, "tool_name")),
             "status": "success" if success else "failed",
             "duration_ms": _value(call, "latency_ms"),
             "retry_count": 0,

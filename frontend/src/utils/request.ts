@@ -10,20 +10,28 @@ const request: AxiosInstance = axios.create({
   },
 })
 
-// 是否正在刷新Token
-let isRefreshing = false
-// 等待刷新完成的请求队列
-let refreshSubscribers: Array<(token: string) => void> = []
+let refreshPromise: Promise<string> | null = null
 
-// 添加请求到队列
-const subscribeTokenRefresh = (cb: (token: string) => void) => {
-  refreshSubscribers.push(cb)
-}
-
-// 通知所有等待的请求
-const onRefreshed = (token: string) => {
-  refreshSubscribers.forEach((cb) => cb(token))
-  refreshSubscribers = []
+const refreshAccessToken = (): Promise<string> => {
+  if (!refreshPromise) {
+    const refreshToken = localStorage.getItem('refresh_token')
+    if (!refreshToken) {
+      useAuthStore.getState().clearAuth()
+      return Promise.reject(new Error('Missing refresh token'))
+    }
+    refreshPromise = axios.post('/api/v1/auth/refresh', {}, { headers: { Authorization: `Bearer ${refreshToken}` } })
+      .then(response => {
+        const data = response.data
+        if (!data.success || !data.token || !data.refresh_token) throw new Error('Refresh token response is invalid')
+        const authStore = useAuthStore.getState()
+        authStore.updateTokens(data.token, data.refresh_token)
+        if (data.user_id && data.username !== undefined && data.is_admin !== undefined) authStore.updateUser({ user_id: data.user_id, username: data.username, is_admin: data.is_admin, account_limit: data.account_limit })
+        return data.token as string
+      })
+      .catch(error => { useAuthStore.getState().clearAuth(); throw error })
+      .finally(() => { refreshPromise = null })
+  }
+  return refreshPromise
 }
 
 // 请求拦截器
@@ -63,67 +71,12 @@ request.interceptors.response.use(
       // 标记该请求已重试过
       originalRequest._retry = true
 
-      if (!isRefreshing) {
-        isRefreshing = true
-        const refreshToken = localStorage.getItem('refresh_token')
-
-        if (!refreshToken) {
-          // 没有refresh token，直接退出登录
-          useAuthStore.getState().clearAuth()
-          return Promise.reject(error)
-        }
-
-        try {
-          // 调用刷新Token接口
-          const response = await axios.post('/api/v1/auth/refresh', {}, {
-            headers: {
-              Authorization: `Bearer ${refreshToken}`
-            }
-          })
-
-          const data = response.data
-          if (data.success && data.token && data.refresh_token) {
-            // 更新Token和用户信息
-            const authStore = useAuthStore.getState()
-            authStore.updateTokens(data.token, data.refresh_token)
-            // 更新用户信息（如果返回了）
-            if (data.user_id && data.username !== undefined && data.is_admin !== undefined) {
-              authStore.updateUser({
-                user_id: data.user_id,
-                username: data.username,
-                is_admin: data.is_admin,
-                account_limit: data.account_limit,
-              })
-            }
-            // 通知所有等待的请求
-            onRefreshed(data.token)
-            // 重试原请求
-            if (originalRequest.headers) {
-              originalRequest.headers.Authorization = `Bearer ${data.token}`
-            }
-            return request(originalRequest)
-          } else {
-            // 刷新失败，退出登录
-            useAuthStore.getState().clearAuth()
-            return Promise.reject(error)
-          }
-        } catch (refreshError) {
-          // 刷新Token失败，退出登录
-          useAuthStore.getState().clearAuth()
-          return Promise.reject(refreshError)
-        } finally {
-          isRefreshing = false
-        }
-      } else {
-        // 正在刷新Token，将请求加入队列
-        return new Promise((resolve) => {
-          subscribeTokenRefresh((token: string) => {
-            if (originalRequest.headers) {
-              originalRequest.headers.Authorization = `Bearer ${token}`
-            }
-            resolve(request(originalRequest))
-          })
-        })
+      try {
+        const token = await refreshAccessToken()
+        if (originalRequest.headers) originalRequest.headers.Authorization = `Bearer ${token}`
+        return request(originalRequest)
+      } catch (refreshError) {
+        return Promise.reject(refreshError)
       }
     }
 

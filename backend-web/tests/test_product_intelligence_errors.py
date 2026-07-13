@@ -18,6 +18,7 @@ from common.services.product_intelligence_service import (
 class _Content:
     def __init__(self, body: bytes): self.body = body
     async def iter_chunked(self, _size): yield self.body
+    async def read(self, _size=None): return self.body if _size is None else self.body[:_size]
 
 
 class _Response:
@@ -41,9 +42,9 @@ class _Client:
 
 
 @pytest.mark.parametrize(("base_url", "code"), [
-    ("", "product_intelligence_not_configured"),
-    ("ftp://inventory.example", "product_intelligence_invalid_configuration"),
-    ("http://user:password@inventory.example", "product_intelligence_invalid_configuration"),
+    ("", "product_not_configured"),
+    ("ftp://inventory.example", "product_not_configured"),
+    ("http://user:password@inventory.example", "product_not_configured"),
 ])
 @pytest.mark.asyncio
 async def test_configuration_failures_are_lowercase_and_safe(base_url, code):
@@ -56,14 +57,14 @@ async def test_configuration_failures_are_lowercase_and_safe(base_url, code):
 
 
 @pytest.mark.parametrize(("status", "expected", "retryable"), [
-    (400, "product_intelligence_upstream_client_error", False),
-    (401, "product_intelligence_upstream_client_error", False),
-    (403, "product_intelligence_upstream_client_error", False),
-    (404, "product_intelligence_upstream_client_error", False),
-    (422, "product_intelligence_upstream_client_error", False),
-    (502, "product_intelligence_upstream_server_error", True),
-    (503, "product_intelligence_upstream_server_error", True),
-    (504, "product_intelligence_upstream_server_error", True),
+    (400, "product_unavailable", True),
+    (401, "product_unavailable", True),
+    (403, "product_unavailable", True),
+    (404, "product_not_found", False),
+    (422, "product_unavailable", True),
+    (502, "product_unavailable", True),
+    (503, "product_unavailable", True),
+    (504, "product_unavailable", True),
 ])
 @pytest.mark.asyncio
 async def test_http_errors_are_classified_without_response_body(monkeypatch, status, expected, retryable):
@@ -82,27 +83,27 @@ async def test_dns_or_connection_failure_and_timeout_are_retryable(monkeypatch):
     async def no_wait(_delay): return None
     monkeypatch.setattr(module.asyncio, 'sleep', no_wait)
     monkeypatch.setattr(module.aiohttp, 'ClientSession', lambda **kwargs: _Client([module.aiohttp.ClientConnectorError(None, OSError()), module.aiohttp.ClientConnectorError(None, OSError())], **kwargs))
-    with pytest.raises(ProductIntelligenceError, match='product_intelligence_unreachable'):
+    with pytest.raises(ProductIntelligenceError, match='product_unavailable'):
         await ProductIntelligenceService(base_url='http://inventory.example')._get('/api/products')
     monkeypatch.setattr(module.aiohttp, 'ClientSession', lambda **kwargs: _Client([asyncio.TimeoutError(), asyncio.TimeoutError()], **kwargs))
-    with pytest.raises(ProductIntelligenceError, match='product_intelligence_timeout'):
+    with pytest.raises(ProductIntelligenceError, match='product_timeout'):
         await ProductIntelligenceService(base_url='http://inventory.example')._get('/api/products')
 
 
 @pytest.mark.asyncio
 async def test_schema_error_and_empty_results_are_distinct(monkeypatch):
     monkeypatch.setattr(module.aiohttp, 'ClientSession', lambda **kwargs: _Client([_Response(200, b'{"items": {}}')], **kwargs))
-    with pytest.raises(ProductIntelligenceError, match='product_intelligence_schema_error'):
-        await ProductIntelligenceService(base_url='http://inventory.example')._search_candidate(type('Input', (), {'brand': None, 'category_id': None, 'include_children': True, 'page_size': 5})(), 'Wilson')
+    with pytest.raises(ProductIntelligenceError, match='product_schema_invalid'):
+        await ProductIntelligenceService(base_url='http://inventory.example')._search_candidate(type('Input', (), {'brand': None, 'category_id': None, 'include_children': True, 'limit': 5, 'offset': 0})(), 'Wilson')
     monkeypatch.setattr(module.aiohttp, 'ClientSession', lambda **kwargs: _Client([_Response(200, b'{"items": []}')], **kwargs))
-    rows = await ProductIntelligenceService(base_url='http://inventory.example')._search_candidate(type('Input', (), {'brand': None, 'category_id': None, 'include_children': True, 'page_size': 5})(), 'Wilson')
+    rows = await ProductIntelligenceService(base_url='http://inventory.example')._search_candidate(type('Input', (), {'brand': None, 'category_id': None, 'include_children': True, 'limit': 5, 'offset': 0})(), 'Wilson')
     assert rows == []
-    assert product_intelligence_error_contract('product_intelligence_empty_result')['message'] == '未找到匹配的商品'
+    assert product_intelligence_error_contract('product_not_found')['message'] == '未找到商品'
 
 
 def test_legacy_codes_normalize_without_mutating_historical_rows():
-    assert normalize_product_intelligence_error_code('PRODUCT_INTELLIGENCE_NOT_CONFIGURED') == 'product_intelligence_not_configured'
+    assert normalize_product_intelligence_error_code('PRODUCT_INTELLIGENCE_NOT_CONFIGURED') == 'product_not_configured'
     assert normalize_product_intelligence_error_code('TOOL_ARGUMENT_GROUNDING_FAILED') == 'tool_argument_grounding_failed'
     contract = product_intelligence_error_contract('PRODUCT_INTELLIGENCE_NOT_CONFIGURED')
-    assert contract == product_intelligence_error_contract('product_intelligence_not_configured')
+    assert contract == product_intelligence_error_contract('product_not_configured')
     assert set(contract) == {'code', 'message', 'stage', 'retryable', 'action', 'safe_detail'}

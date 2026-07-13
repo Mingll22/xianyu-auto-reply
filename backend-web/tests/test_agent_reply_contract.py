@@ -15,7 +15,7 @@ from common.services.product_intelligence_service import ProductIntelligenceErro
 
 
 def _summary(*rows: dict, query: str = "V3") -> dict:
-    return {"query": query, "result_count": len(rows), "top_matches": list(rows)}
+    return {"query": query, "result_count": len(rows), "products": list(rows)}
 
 
 def test_plain_text_normalization_is_idempotent_and_preserves_models_prices_and_decimals():
@@ -66,7 +66,7 @@ def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
     with pytest.raises(ChatReplyValidationError, match="UNGROUNDED"):
         validate_final_chat_reply("Wilson Clash V3 需要人工确认。", confirmed_user_messages=["V3"], tool_summaries=[])
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="V3")
-    assert validate_final_chat_reply("Wilson Clash V3 的参考价格请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
+    assert validate_final_chat_reply("Wilson Clash V3 的具体情况请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
 
 
 def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting_text():
@@ -74,14 +74,14 @@ def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting
         {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}
         for index in range(1, 5)
     ]
-    reply = "\n".join(f"{row['title']} 的参考价格请人工确认。" for row in products)
+    reply = "\n".join(f"{row['title']} 的具体情况请人工确认。" for row in products)
     with pytest.raises(ChatReplyValidationError, match="TOO_MANY_PRODUCTS"):
         validate_final_chat_reply(reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)])
 
 
 def test_historical_tool_evidence_can_ground_follow_up_without_repeating_brand():
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="Clash 网球拍")
-    reply = "Wilson Clash V3 的参考价格请以人工确认为准。"
+    reply = "Wilson Clash V3 的具体情况请以人工确认为准。"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["有哪些？", "V3 呢"],
@@ -113,7 +113,7 @@ async def test_detail_tool_rejects_titles_not_returned_product_ids_before_bff(mo
 
     monkeypatch.setattr(runtime.product_service, "product", detail)
     runtime._current_known_product_ids = {"real-id"}
-    _payload, success, code = await runtime._tool(SimpleNamespace(id=7), 1, "get_product_detail", {"product_id": "Wilson Clash V3"}, {"get_product_detail"})
+    _payload, success, code = await runtime._tool(SimpleNamespace(id=7), 1, "product.get_product_detail", {"product_id": "Wilson Clash V3"}, {"product.get_product_detail"})
     assert success is False
     assert code == "tool_argument_grounding_failed"
     assert called is False
@@ -121,6 +121,7 @@ async def test_detail_tool_rejects_titles_not_returned_product_ids_before_bff(mo
 
 class _Content:
     def __init__(self, body: bytes): self.body = body
+    async def read(self, _size=None): return self.body if _size is None else self.body[:_size]
     async def iter_chunked(self, _size):
         yield self.body
 
@@ -164,29 +165,29 @@ async def test_bff_retries_once_for_retryable_gateway_errors_then_succeeds(monke
 async def test_bff_does_not_retry_client_error_and_classifies_payload_and_timeout(monkeypatch):
     responses = [_Response(400)]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
+    with pytest.raises(ProductIntelligenceError, match="product_unavailable"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [_Response(404)]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
+    with pytest.raises(ProductIntelligenceError, match="product_not_found"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [_Response(422)]
     seen_kwargs = []
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: seen_kwargs.append(kwargs) or _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="product_intelligence_upstream_client_error"):
+    with pytest.raises(ProductIntelligenceError, match="product_unavailable"):
         await ProductIntelligenceService(base_url="http://bff", trust_env=False)._get("/api/products")
     assert len(seen_kwargs) == 1
     assert seen_kwargs[0]["trust_env"] is False
     assert seen_kwargs[0]["timeout"].sock_connect == 3
-    assert seen_kwargs[0]["timeout"].sock_read == 5
+    assert seen_kwargs[0]["timeout"].sock_read == 8
     responses = [_Response(200, b"not-json")]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
-    with pytest.raises(ProductIntelligenceError, match="product_intelligence_schema_error"):
+    with pytest.raises(ProductIntelligenceError, match="product_schema_invalid"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
     responses = [asyncio.TimeoutError(), asyncio.TimeoutError()]
     monkeypatch.setattr(product_module.aiohttp, "ClientSession", lambda **kwargs: _Client(responses, **kwargs))
     async def no_wait(_delay): return None
     monkeypatch.setattr(product_module.asyncio, "sleep", no_wait)
-    with pytest.raises(ProductIntelligenceError, match="product_intelligence_timeout"):
+    with pytest.raises(ProductIntelligenceError, match="product_timeout"):
         await ProductIntelligenceService(base_url="http://bff")._get("/api/products")
-    assert product_intelligence_error_summary("product_intelligence_timeout") == "upstream_timeout"
+    assert product_intelligence_error_summary("product_timeout") == "upstream_timeout"

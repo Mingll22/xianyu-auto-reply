@@ -165,7 +165,7 @@ export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null
   latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; settings_version?: number | null; credential_version?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
   tool_name?: string | null; status?: string | null; retry_count?: number | null; arguments?: Record<string, string | number | boolean>; result_count?: number | null
-  products?: Array<{ product_id:string; title:string; brand:string|null; category_path:string|null; reference_price:string|number|null; reported_quantity:string|number|null }>; grounded_product_ids?: string[]
+  products?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
   history_message_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; allowed_tool_count?: number | null; item_attached?: boolean | null
   plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number
   error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null
@@ -201,7 +201,7 @@ export interface DebugTraceEvent {
   error_code?: string
   error?: AgentErrorInfo | null
   query?: string
-  top_matches?: Array<{ product_id:string; title:string; brand:string|null; category_path:string|null; reference_price:string|number|null; reported_quantity:string|number|null }>
+  top_matches?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null }>
   history_message_count?: number
   item_attached?: boolean
   allowed_tool_count?: number

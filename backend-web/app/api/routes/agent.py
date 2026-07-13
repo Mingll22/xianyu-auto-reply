@@ -29,6 +29,7 @@ from common.schemas.agent import (
 )
 from common.schemas.common import ApiResponse
 from common.agent.prompts import PLATFORM_SAFETY_PROMPT
+from common.agent.product_tools import safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.runtime import AgentRuntime
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
 from common.models import AgentConversation, AgentConversationMessage
@@ -63,7 +64,7 @@ _TRACE_EXTRA_FIELDS = frozenset({
     "tool_name", "arguments_summary", "result_count", "error_code",
     "error",
     "sequence_no", "credential_name", "credential_version",
-    "query", "top_matches",
+    "query", "products",
 })
 
 
@@ -131,15 +132,13 @@ def _safe_product_grounding(summary: object) -> tuple[str | None, list[dict]]:
     """防御性投影持久化 JSON；历史异常字段也不能穿透到调试页面。"""
     data = summary if isinstance(summary, dict) else {}
     query = data.get("query")
-    matches = data.get("top_matches")
+    matches = data.get("products", data.get("top_matches"))
     safe = []
     if isinstance(matches, list):
         for row in matches[:5]:
             if not isinstance(row, dict):
                 continue
-            safe.append({key: row.get(key) for key in (
-                "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
-            )})
+            safe.append(safe_historical_product_projection(row))
     return (str(query)[:100] if isinstance(query, str) else None, safe)
 
 
@@ -207,7 +206,7 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
     total_messages = (await session.execute(select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id))).scalar_one()
     rows=list((await session.execute(message_query.order_by(AgentConversationMessage.created_at.desc()).offset((page - 1) * page_size).limit(page_size))).scalars())
     recent_runs=list((await session.execute(select(AgentRun).where(AgentRun.conversation_id==conversation.id).order_by(AgentRun.created_at.desc()).limit(6))).scalars())
-    return {"session_id":session_id,"item_id":conversation.item_id or None,"messages":[{"id":x.id,"role":x.role,"content":x.content,"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+    return {"session_id":session_id,"item_id":conversation.item_id or None,"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
 
 
 @debug_router.get("/sessions/{session_id}/runs")
@@ -584,7 +583,7 @@ async def test_product_intelligence_settings(
             current.id, request_source="product_intelligence_test",
         )
         if not config.product_intelligence_enabled:
-            raise ProductIntelligenceError("product_intelligence_not_configured")
+            raise ProductIntelligenceError("product_not_configured")
         await ProductIntelligenceService(
             base_url=config.product_intelligence_base_url,
             # An explicit empty key prevents a process-level legacy key from
@@ -602,7 +601,7 @@ async def test_product_intelligence_settings(
 
     latency_ms = round((time.perf_counter() - started) * 1000)
     setting.product_last_test_status = "healthy" if success else (
-        "unconfigured" if error_code == "product_intelligence_not_configured" else "unavailable"
+        "unconfigured" if error_code == "product_not_configured" else "unavailable"
     )
     setting.product_last_test_at = started_at
     setting.product_last_test_latency_ms = latency_ms

@@ -9,6 +9,7 @@ import { AgentExecutionStepDrawer } from './AgentExecutionStepDrawer'
 import { AgentExecutionStepTimeline } from './AgentExecutionStepTimeline'
 import { AgentPageHeader, AgentPageShell, AgentScopeHeader, AgentSectionCard, AgentStatusTag, CompactEmpty, SafeErrorPanel, agentFieldClass, agentPrimaryButtonClass } from './AgentPageLayout'
 import { AGENT_DEBUG_SESSION_STORAGE_KEY, getInitialDebugSession, isDebugSessionNotFound } from './agentDebugSessionState'
+import { runAfterAuthHydration } from './agentDebugHydrationPolicy'
 
 const quickQuestions = ['帮我查一下 Wilson 网球拍的参考信息', '还有更便宜的选择吗？', '这个商品库存情况如何？']
 const date = (value?: string | null) => value ? new Date(value).toLocaleString() : '—'
@@ -17,7 +18,7 @@ const statusLabel = (value?: string | null) => value === 'generated' ? '成功' 
 function RunError({ run }: { run: DebugRunHistory }) { const error = presentAgentError(run.error_code, run.error); return <button type="button" className="w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-left text-xs text-amber-950 dark:border-amber-900/70 dark:bg-amber-950/25 dark:text-amber-100"><p className="font-semibold">Run #{run.run_id} {error?.message || '未生成回复'}</p>{error && <p className="mt-1 line-clamp-2 opacity-80">{error.safe_detail} · {error.code}</p>}</button> }
 
 export function AgentDebugPage() {
-  const { user } = useAuthStore()
+  const { user, _hasHydrated: authReady } = useAuthStore()
   const initial = getInitialDebugSession(window.location.search, localStorage.getItem(AGENT_DEBUG_SESSION_STORAGE_KEY))
   const [settings, setSettings] = useState<AgentSettings | null>(null)
   const [credentials, setCredentials] = useState<AgentCredential[]>([])
@@ -48,9 +49,9 @@ export function AgentDebugPage() {
   const loadSession = useCallback(async (sessionId: string) => { const requestId = ++sessionRequest.current; try { const [nextHistory, nextRuns] = await Promise.all([getAgentDebugSession(sessionId), getAgentDebugRuns(sessionId)]); if (requestId !== sessionRequest.current || selectedSessionRef.current !== sessionId) return; setHistory(nextHistory); setRuns(nextRuns.items); const requested = selectedRun && nextRuns.items.some(item => item.run_id === selectedRun) ? selectedRun : nextRuns.items[0]?.run_id ?? null; setSelectedRun(requested); if (requested) void loadTrace(requested); else setTrace(null) } catch (cause) { if (isDebugSessionNotFound(cause)) { localStorage.removeItem(AGENT_DEBUG_SESSION_STORAGE_KEY); setSelectedSession(null); setHistory(null); setRuns([]); setTrace(null); void refreshSessions(1, '') } else setError(getApiErrorMessage(cause, '无法加载调试会话')) } }, [loadTrace, refreshSessions, selectedRun])
   const selectSession = useCallback((sessionId: string, runId: number | null = null) => { localStorage.setItem(AGENT_DEBUG_SESSION_STORAGE_KEY, sessionId); setSelectedStep(null); setSelectedSession(sessionId); setSelectedRun(runId); window.history.replaceState(null, '', `/admin/agent/debug?session_id=${encodeURIComponent(sessionId)}${runId ? `&run_id=${runId}` : ''}`) }, [])
   const selectRun = (runId: number) => { setSelectedRun(runId); setSelectedStep(null); if (selectedSession) window.history.replaceState(null, '', `/admin/agent/debug?session_id=${encodeURIComponent(selectedSession)}&run_id=${runId}`); void loadTrace(runId) }
-  useEffect(() => { void refreshScope().catch(cause => setError(getApiErrorMessage(cause, '无法加载当前用户状态'))) }, [refreshScope])
-  useEffect(() => { void refreshSessions(1, appliedQuery).catch(cause => setError(getApiErrorMessage(cause, '无法加载调试会话'))) }, [appliedQuery, refreshSessions])
-  useEffect(() => { if (selectedSession) void loadSession(selectedSession) }, [loadSession, selectedSession])
+  useEffect(() => { void runAfterAuthHydration(authReady, refreshScope).catch(cause => setError(getApiErrorMessage(cause, '无法加载当前用户状态'))) }, [authReady, refreshScope])
+  useEffect(() => { void runAfterAuthHydration(authReady, () => refreshSessions(1, appliedQuery)).catch(cause => setError(getApiErrorMessage(cause, '无法加载调试会话'))) }, [appliedQuery, authReady, refreshSessions])
+  useEffect(() => { if (selectedSession) void runAfterAuthHydration(authReady, () => loadSession(selectedSession)) }, [authReady, loadSession, selectedSession])
   useEffect(() => { const viewport = messageViewport.current; if (viewport && nearBottom.current) viewport.scrollTop = viewport.scrollHeight }, [history, runs, running])
   const send = async (message = input) => { const content = message.trim(); if (!content || running) return; setRunning(true); setError(null); try { const result = await runAgentDebug({ session_id: selectedSession || undefined, message: content }); if (!result.run_id) throw new Error('调试 Run 未创建'); selectSession(result.session_id, result.run_id); setInput(''); await refreshSessions(1, '') } catch (cause) { setError(getApiErrorMessage(cause, '调试运行未完成')) } finally { setRunning(false) } }
   const remove = async (sessionId: string) => { if (!window.confirm('删除该调试会话？历史 Run 审计记录会保留。')) return; try { await deleteAgentDebugSession(sessionId); if (selectedSession === sessionId) { localStorage.removeItem(AGENT_DEBUG_SESSION_STORAGE_KEY); setSelectedSession(null); setHistory(null); setRuns([]); setTrace(null) } await refreshSessions(1, '') } catch (cause) { setError(getApiErrorMessage(cause, '删除会话失败')) } }

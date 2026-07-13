@@ -35,9 +35,9 @@ _WEAK_ENTITY_RE = re.compile(r"^(?:v\d+|\d+[a-z]{0,3})$", re.IGNORECASE)
 
 # 这些是内部实现或原始工具结构，任何一个进入最终客户回复都不能安全修复。
 _FORBIDDEN_MARKERS = (
-    "reasoning_content", "raw_json", "tool_calls", "search_products", "get_product_detail",
-    "list_product_categories", "search_products_by_category", "deepseek", "authorization",
-    "device id", "device_id", "api_key", "reference_price", "reported_quantity",
+    "reasoning_content", "raw_json", "tool_calls", "product.search_products", "product.get_product_detail",
+    "product.list_categories", "deepseek", "authorization", "device id", "device_id", "api_key",
+    "reference_price", "reported_quantity", "preprice", "recprice", "costprice", "grossprofit",
     "host.docker.internal", "/api/products",
 )
 _UNSAFE_PROMISES = (
@@ -86,7 +86,7 @@ def normalize_chat_plain_text(value: Any, *, max_length: int = MAX_CHAT_REPLY_LE
 def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for summary in tool_summaries:
-        rows = summary.get("top_matches") if isinstance(summary, dict) else None
+        rows = summary.get("products") if isinstance(summary, dict) else None
         if isinstance(rows, list):
             matches.extend(row for row in rows if isinstance(row, dict))
     return matches
@@ -131,8 +131,8 @@ def final_reply_instruction(
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
-        "工具名、内部字段或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；价格只能称参考价格或系统参考价格；"
-        "数量只能称系统记录数量；实际库存、成交价和发货需人工确认。"
+        "工具名、内部字段、价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
+        "可用性、成交价和发货均需人工确认。"
         + evidence_rule
     )
 

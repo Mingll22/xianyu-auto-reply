@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import sqlite
 
 from app.api.routes.agent import _debug_conversation_conditions, _debug_title, _historical_trace_event, _safe_error, _safe_product_grounding
+from common.agent.product_tools import safe_historical_debug_message_content
 from common.models import AgentConversation
 
 
@@ -32,25 +33,33 @@ def test_historical_trace_keeps_only_safe_whitelisted_fields():
 
 def test_product_grounding_projects_only_safe_fields():
     query, matches = _safe_product_grounding({
-        "query": "Clash V3", "top_matches": [{
+        "query": "Clash V3", "products": [{
             "product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson",
-            "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5,
+            "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "image_available": True,
+            "reference_price": 2390, "reported_quantity": 5,
             "raw_json": {"secret": 1}, "cost": 1, "barcode": "private",
         }],
     })
     assert query == "Clash V3"
-    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 2390, "reported_quantity": 5}]
+    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "image_available": True, "updated_at": None, "specification": None}]
+
+
+def test_history_product_grounding_drops_price_derived_title_without_dropping_model_digits():
+    _, matches = _safe_product_grounding({"products": [{
+        "product_id": "safe", "title": "Wilson Clash V3 100L 原价 1999元", "brand": "Wilson",
+    }]})
+    assert matches[0]["title"] == "Wilson Clash V3 100L"
 
 
 def test_historical_uppercase_product_error_gets_safe_lowercase_contract():
     error = _safe_error("PRODUCT_INTELLIGENCE_NOT_CONFIGURED")
     assert error == {
-        "code": "product_intelligence_not_configured",
+        "code": "product_not_configured",
         "message": "商品查询服务未配置",
         "stage": "tool_execution",
         "retryable": False,
-        "action": "请检查 backend-web 与 websocket 的商品服务配置是否一致。",
-        "safe_detail": "当前运行环境未加载有效的商品服务配置。",
+        "action": "请在当前用户配置商品查询服务。",
+        "safe_detail": "当前用户未配置或未启用商品服务。",
     }
 
 
@@ -61,3 +70,17 @@ def test_debug_session_query_is_scoped_to_the_current_admin_prefix():
     assert "debug:42" in compiled
     assert "debug:42:%" in compiled
     assert "debug:41" not in compiled
+
+
+def test_historical_debug_message_projection_preserves_buyer_input_but_hides_legacy_internal_price_reply():
+    buyer_message = "这个参考价格还能便宜吗？V3 100L 2025款 16×19，1090 元可以吗？"
+    legacy_reply = "系统参考价格 1090 元，成本价 800 元，利润 290 元。"
+
+    assert safe_historical_debug_message_content("user", buyer_message) == buyer_message
+    assert safe_historical_debug_message_content("assistant", legacy_reply) == "旧版回复包含未验证价格信息，已隐藏"
+
+
+def test_historical_debug_message_projection_fails_closed_for_legacy_tool_and_unknown_price_content_without_removing_model_numbers():
+    assert safe_historical_debug_message_content("tool", "reference_price=1999; preprice=1800") == "旧版商品记录已安全隐藏内部价格信息"
+    assert safe_historical_debug_message_content("legacy", "recprice 1999") == "旧版商品记录已安全隐藏内部价格信息"
+    assert safe_historical_debug_message_content("assistant", "Clash V3 100L 2025款 16×19") == "Clash V3 100L 2025款 16×19"

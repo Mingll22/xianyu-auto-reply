@@ -4,32 +4,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 import aiohttp
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
 from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall
-from common.schemas.agent import ALLOWED_TOOL_NAMES
-from common.schemas.product_intelligence import ProductSearchInput
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, validate_final_chat_reply
+from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_product_projection
 
-
-class ToolBase(BaseModel): model_config = ConfigDict(extra="forbid")
-class SearchProducts(ToolBase): query: str = Field(min_length=1,max_length=100,description="商品核心词；不要包含价格、库存等自然语言问句，也不要猜测品牌或系列"); brand: str|None=Field(None,max_length=100,description="仅在用户或已确认上下文明确提供品牌时填写"); category_id: str|None=Field(None,max_length=64); include_children: bool=True; page_size:int=Field(5,ge=1,le=10)
-class ProductDetail(ToolBase): product_id: str = Field(min_length=1,max_length=64,description="必须是当前会话中已被商品工具验证过的 product_id，不能填写标题、型号或猜测文本")
-class Categories(ToolBase): query: str|None=Field(None,max_length=100); max_depth:int=Field(3,ge=1,le=4)
-class CategorySearch(ToolBase): category_id:str=Field(min_length=1,max_length=64); query:str|None=Field(None,max_length=100); include_children:bool=True; page_size:int=Field(5,ge=1,le=10)
-TOOL_MODELS = {"search_products": SearchProducts, "get_product_detail": ProductDetail, "list_product_categories": Categories, "search_products_by_category": CategorySearch}
-TOOL_DESCRIPTIONS = {
-    "search_products": "固定只读商品检索。弱实体（如 V3）没有品牌/系列上下文时只检索该弱实体，不得推断具体系列。结果为零时必须向客户澄清，不得编造例子。",
-    "get_product_detail": "固定只读商品详情。仅可查询当前会话内商品工具已验证过的 product_id；不得以标题、型号、自然语言或猜测内容代替 ID。",
-    "list_product_categories": "固定只读商品分类查询。",
-    "search_products_by_category": "固定只读商品分类内检索。",
-}
-TOOL_SCHEMAS = [{"type":"function","function":{"name":name,"description":TOOL_DESCRIPTIONS[name],"parameters":model.model_json_schema()}} for name, model in TOOL_MODELS.items()]
 
 @dataclass
 class AgentRunResult:
@@ -52,12 +36,13 @@ class AgentConversationLock:
         client=await get_redis_client(); await client.eval("if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end",1,self.key,self.token); self.locked=False
 
 class AgentRuntime:
-    def __init__(self, session: AsyncSession, product_service: ProductIntelligenceService|None=None):
+    def __init__(self, session: AsyncSession, product_service: ProductIntelligenceService|None=None, tool_registry: ProductToolRegistry | None = None):
         self.session=session
         self._product_service_explicit = product_service is not None
         # Retain a local default for direct tool-unit tests. Real runtime calls
         # replace it below with the resolved user's database configuration.
         self.product_service=product_service or ProductIntelligenceService()
+        self.tool_registry = tool_registry or ProductToolRegistry.default()
 
     def _configure_product_service(self, config: ResolvedAgentConfig) -> None:
         if not self._product_service_explicit:
@@ -92,12 +77,15 @@ class AgentRuntime:
         return conv
     @staticmethod
     def _safe_product_matches(rows: list[Any]) -> list[dict[str, Any]]:
-        """仅保留管理员调试可见的商品依据白名单，绝不保存上游原文。"""
-        return [{
-            "product_id": row.id, "title": row.title, "brand": row.brand,
-            "category_path": row.category_path, "reference_price": row.reference_price,
-            "reported_quantity": row.reported_quantity,
-        } for row in rows[:5]]
+        """Runtime/Debug 共享 Registry 的安全商品 DTO 投影。"""
+        safe = [{
+            "product_id": row.product_id, "title": row.title, "brand": row.brand,
+            "model_or_sku": row.model_or_sku, "category_path": row.category_path,
+            "availability_state": row.availability_state, "image_available": row.image_available,
+            "updated_at": row.updated_at,
+        } for row in rows[:10]]
+        assert_safe_product_payload(safe)
+        return safe
     @classmethod
     def _safe_grounding_summary(cls, summary: Any) -> dict[str, Any] | None:
         if not isinstance(summary, dict):
@@ -111,13 +99,13 @@ class AgentRuntime:
         query = summary.get("query")
         if isinstance(query, str) and query.strip():
             safe["query"] = query[:100]
-        matches = summary.get("top_matches")
+        matches = summary.get("products", summary.get("top_matches"))
         if isinstance(matches, list):
-            safe["top_matches"] = [{
-                key: row.get(key) for key in (
-                    "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
-                )
-            } for row in matches[:5] if isinstance(row, dict)]
+            safe["products"] = [
+                safe_historical_product_projection(row, include_specification=False)
+                for row in matches[:5] if isinstance(row, dict)
+            ]
+        assert_safe_product_payload(safe)
         return safe or None
 
     @staticmethod
@@ -126,7 +114,7 @@ class AgentRuntime:
         products: list[dict[str, Any]] = []
         known_ids: set[str] = set()
         for summary in summaries:
-            for match in summary.get("top_matches", []):
+            for match in summary.get("products", []):
                 if not isinstance(match, dict):
                     continue
                 product_id = str(match.get("product_id") or "").strip()
@@ -135,7 +123,7 @@ class AgentRuntime:
                 known_ids.add(product_id)
                 products.append({
                     key: match.get(key) for key in (
-                        "product_id", "title", "brand", "category_path", "reference_price", "reported_quantity",
+                        "product_id", "title", "brand", "model_or_sku", "category_path", "availability_state", "image_available", "updated_at",
                     )
                 })
                 if len(products) >= 20:
@@ -156,7 +144,7 @@ class AgentRuntime:
             .where(
                 AgentRun.conversation_id == conversation_id,
                 AgentToolCall.success.is_(True),
-                AgentToolCall.tool_name.in_(("search_products", "search_products_by_category", "get_product_detail")),
+                AgentToolCall.tool_name.in_(("product.search_products", "product.get_product_detail", "search_products", "search_products_by_category", "get_product_detail")),
             )
             .order_by(AgentToolCall.id.desc())
             .limit(limit)
@@ -167,51 +155,26 @@ class AgentRuntime:
             summary = self._safe_grounding_summary(row.result_summary_json)
             if not summary:
                 continue
-            for match in summary.get("top_matches", []):
+            for match in summary.get("products", []):
                 product_id = str(match.get("product_id") or "").strip()
                 if product_id:
                     known_product_ids.add(product_id)
             summaries.append(summary)
         return summaries, known_product_ids
 
-    async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str]):
-        started=time.perf_counter(); success=False; code=None; summary:dict[str,Any]={}
-        try:
-            if name not in ALLOWED_TOOL_NAMES or name not in allowed: raise ValueError("tool_not_allowed")
-            data=TOOL_MODELS[name].model_validate(args)
-            if name=="get_product_detail":
-                if data.product_id not in getattr(self, "_current_known_product_ids", set()):
-                    raise ValueError("tool_argument_grounding_failed")
-                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
-                product = await self.product_service.product(data.product_id)
-                payload = {"item": self._safe_product_matches([product])[0]}
-                summary = {"result_count": 1, "top_matches": self._safe_product_matches([product])}
-            elif name=="list_product_categories":
-                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
-                rows=await self.product_service.category_tree(); payload={"categories":[x.model_dump() for x in rows[:20]]}
-            else:
-                if self.product_service is None: raise ProductIntelligenceError("product_intelligence_not_configured")
-                query=data.query or "商品"; rows=await self.product_service.search(ProductSearchInput(query=query,brand=getattr(data,"brand",None),category_id=getattr(data,"category_id",None),include_children=getattr(data,"include_children",True),page_size=min(getattr(data,"page_size",5),5))); payload={"items":self._safe_product_matches(rows)}
-                summary={"result_count": len(payload["items"]), "query": query[:100], "top_matches": self._safe_product_matches(rows)}
-            if not summary:
-                summary={"result_count":len(payload.get("items",payload.get("categories",[]))) if isinstance(payload,dict) else 1}
-            success=True
-        except ValidationError: payload={"error":"工具参数不合法"}; code="tool_argument_validation_failed"
-        except ValueError as exc:
-            code=normalize_product_intelligence_error_code(str(exc)) or "tool_execution_failed"; payload={"error":"工具参数缺少已确认依据","code":code}
-        except ProductIntelligenceError as exc:
-            code=exc.code; payload={"error":"商品服务暂不可用","code":code}
-        except Exception: payload={"error":"工具执行失败"}; code="tool_execution_failed"
-        if not success:
-            summary = summary or {"result_count": 0, "error_code": code, "error_category": product_intelligence_error_summary(code)}
-        self.session.add(AgentToolCall(agent_run_id=run.id,sequence_no=sequence,tool_name=name,arguments_json=args,result_summary_json=summary,success=success,error_code=code,latency_ms=round((time.perf_counter()-started)*1000)))
-        await self.session.flush(); return payload,success,code
-    async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True):
+    async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str], *, product_configured: bool = True):
+        started = time.perf_counter()
+        outcome = await self.tool_registry.dispatch(name, args, allowed_tools=allowed, context=ProductToolContext(product_service=self.product_service, product_configured=getattr(self, "_current_product_configured", product_configured), known_product_ids=getattr(self, "_current_known_product_ids", set()), timeout_seconds=getattr(self, "_current_product_timeout_seconds", 8)))
+        self._last_tool_result_summary = outcome.result_summary
+        self.session.add(AgentToolCall(agent_run_id=run.id, sequence_no=sequence, tool_name=name, arguments_json=outcome.arguments_summary, result_summary_json=outcome.result_summary, success=outcome.success, error_code=outcome.error_code, latency_ms=round((time.perf_counter()-started)*1000)))
+        await self.session.flush()
+        return outcome.payload, outcome.success, outcome.error_code
+    async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True, allowed_tools: set[str] | None = None):
         timeout=aiohttp.ClientTimeout(total=config.request_timeout_seconds); started=utc_now(); timer=time.perf_counter(); status=None
         try:
             payload={"model":config.model,"messages":messages,"stream":False,"temperature":config.temperature,"max_tokens":config.max_tokens}
             if tools_enabled:
-                payload.update({"tools":TOOL_SCHEMAS,"tool_choice":"auto"})
+                payload.update({"tools":self.tool_registry.provider_schemas(allowed_tools or set()),"tool_choice":"auto"})
             async with aiohttp.ClientSession(timeout=timeout) as client:
                 async with client.post(config.base_url.rstrip('/')+"/chat/completions",json=payload,headers={"Authorization":f"Bearer {credential.api_key}","Content-Type":"application/json"}) as response:
                     status=response.status; body=await response.json(content_type=None)
@@ -255,7 +218,7 @@ class AgentRuntime:
                 message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":config.effective_prompt}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
-            history_message_count=len(prior); allowed=set(config.allowed_tools if config.product_intelligence_enabled else ()); deadline=time.monotonic()+config.request_timeout_seconds
+            history_message_count=len(prior); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=config.product_intelligence_enabled); self._current_product_configured=config.product_intelligence_enabled; self._current_product_timeout_seconds=config.product_timeout_seconds; deadline=time.monotonic()+config.request_timeout_seconds
             confirmed_user_messages=[x.content for x in prior if x.role == "user"]
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
             current_tool_summaries: list[dict[str, Any]] = []
@@ -272,7 +235,7 @@ class AgentRuntime:
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
                 message = {}; usage = {}; http_status = None; error = None; started = utc_now(); latency = 0
                 for provider_attempt in range(2):
-                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=round_no < max_tool_rounds and not final_reply_retry); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=bool(allowed) and round_no < max_tool_rounds and not final_reply_retry,allowed_tools=allowed); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                     calls = message.get("tool_calls") or []
                     # phase describes the business step only. request_type and run_source
                     # retain the debug/manual invocation context separately.
@@ -310,19 +273,25 @@ class AgentRuntime:
                 for call in calls:
                     name=(call.get("function") or {}).get("name",""); raw=(call.get("function") or {}).get("arguments","")
                     try: args=json.loads(raw) if isinstance(raw,str) else raw
-                    except Exception: args={}; result,ok,code=({"error":"工具参数不合法"},False,"tool_argument_validation_failed")
-                    else: result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
+                    except Exception: args={}; result,ok,code,summary=({"error_code":"tool_argument_invalid"},False,"tool_argument_invalid",{"result_count":0,"error_code":"tool_argument_invalid"})
+                    else:
+                        self._last_tool_result_summary = None
+                        result,ok,code=await self._tool(run,run.tool_call_count+1,name,args,allowed)
+                        summary = getattr(self, "_last_tool_result_summary", None)
+                        if not isinstance(summary, dict):
+                            rows = result.get("items") if isinstance(result, dict) else None
+                            item = result.get("item") if isinstance(result, dict) else None
+                            summary = self._safe_grounding_summary({
+                                "result_count": len(rows) if isinstance(rows, list) else 1 if isinstance(item, dict) else 0,
+                                "products": rows if isinstance(rows, list) else [item] if isinstance(item, dict) else [],
+                            }) or ({"result_count": 0, "error_code": code} if code else {"result_count": 0})
                     run.tool_call_count+=1; messages.append({"role":"tool","tool_call_id":call.get("id",""),"content":json.dumps(result,ensure_ascii=False)[:8192]})
                     if ok:
-                        summary = {"result_count": len(result.get("items", [])) if isinstance(result, dict) else 0}
+                        safe_summary = self._safe_grounding_summary(summary)
                         if isinstance(result, dict) and isinstance(result.get("items"), list):
-                            summary["top_matches"] = result["items"]
-                            summary["query"] = str(args.get("query") or "")[:100]
                             known_product_ids.update(str(row.get("product_id")) for row in result["items"] if isinstance(row, dict) and row.get("product_id"))
                         elif isinstance(result, dict) and isinstance(result.get("item"), dict):
-                            summary = {"result_count": 1, "top_matches": [result["item"]]}
                             known_product_ids.add(str(result["item"].get("product_id")))
-                        safe_summary = self._safe_grounding_summary(summary)
                         if safe_summary:
                             current_tool_summaries.append(safe_summary)
                             grounded_tool_summaries.append(safe_summary)

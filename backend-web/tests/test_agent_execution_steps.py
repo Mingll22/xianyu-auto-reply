@@ -26,10 +26,10 @@ def provider(identifier, phase, *, success=True):
 
 def tool(identifier=1):
     return SimpleNamespace(
-        id=identifier, sequence_no=identifier, tool_name="search_products", success=True,
+        id=identifier, sequence_no=identifier, tool_name="product.search_products", success=True,
         created_at=NOW + timedelta(seconds=2), latency_ms=4, error_code=None,
-        arguments_json={"query": "Wilson", "barcode": "must-not-leak", "page_size": 5},
-        result_summary_json={"result_count": 1, "top_matches": [{
+        arguments_json={"query": "Wilson", "barcode": "must-not-leak", "limit": 5},
+        result_summary_json={"result_count": 1, "products": [{
             "product_id": "p-1", "title": "Wilson", "brand": "Wilson", "category_path": "球拍",
             "reference_price": 1999, "reported_quantity": 2, "raw_json": {"token": "must-not-leak"},
             "costprice": 1, "barcode": "must-not-leak",
@@ -83,7 +83,7 @@ def test_step_details_are_allowlisted_and_do_not_leak_raw_provider_or_product_fi
     tool_detail = next(step["detail"] for step in steps if step["kind"] == "tool_call")
     rendered = repr(steps)
 
-    assert tool_detail["arguments"] == {"query": "Wilson", "page_size": 5}
+    assert tool_detail["arguments"] == {"query": "Wilson", "limit": 5}
     assert "reasoning_content" not in rendered
     assert "raw_json" not in rendered
     assert "barcode" not in rendered
@@ -91,8 +91,30 @@ def test_step_details_are_allowlisted_and_do_not_leak_raw_provider_or_product_fi
     assert "must-not-leak" not in rendered
 
 
+def test_historical_tool_projection_normalizes_name_and_fails_closed_on_price_title():
+    historical = tool()
+    historical.tool_name = "search_products"
+    historical.result_summary_json["products"][0]["title"] = "Wilson Clash V3 原价 1999 元"
+
+    steps = build_execution_steps(run(), [], [historical], _safe_error)
+    detail = next(step["detail"] for step in steps if step["kind"] == "tool_call")
+
+    assert detail["tool_name"] == "product.search_products"
+    assert detail["products"][0]["title"] == "Wilson Clash V3"
+
+
+def test_historical_title_keeps_legitimate_model_numbers():
+    historical = tool()
+    historical.result_summary_json["products"][0]["title"] = "Clash V3 100L 2025款 16×19"
+
+    steps = build_execution_steps(run(), [], [historical], _safe_error)
+    detail = next(step["detail"] for step in steps if step["kind"] == "tool_call")
+
+    assert detail["products"][0]["title"] == "Clash V3 100L 2025款 16×19"
+
+
 def test_errors_are_lowercase_and_unknown_errors_use_safe_fallback():
-    assert _safe_error("PRODUCT_INTELLIGENCE_TIMEOUT")["code"] == "product_intelligence_timeout"
+    assert _safe_error("PRODUCT_INTELLIGENCE_TIMEOUT")["code"] == "product_timeout"
     assert _safe_error("OUTPUT_VALIDATION_FAILED")["message"] == "回复未通过安全输出校验"
     assert _safe_error("UNEXPECTED-THING") == {
         "code": "unexpected_thing", "message": "Agent 运行失败", "stage": "provider_call",
@@ -113,7 +135,7 @@ def test_tool_failure_is_not_repeated_as_validation_root_error():
 
     tool_step = next(step for step in steps if step["kind"] == "tool_call")
     validation_step = next(step for step in steps if step["kind"] == "output_validation")
-    assert tool_step["error"]["code"] == "product_intelligence_not_configured"
+    assert tool_step["error"]["code"] == "product_not_configured"
     assert validation_step["error"] is None
     assert validation_step["detail"]["error"] is None
 

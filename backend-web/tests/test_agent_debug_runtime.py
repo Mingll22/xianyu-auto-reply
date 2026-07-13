@@ -28,7 +28,7 @@ def _legacy_test_config_adapter(monkeypatch):
             return SimpleNamespace(
                 enabled=True, provider_preset="deepseek_official", base_url="https://api.deepseek.com",
                 default_model="test-model", request_timeout_seconds=12, system_prompt="",
-                allowed_tools_json=["search_products"], max_tool_rounds=1,
+                allowed_tools_json=["product.search_products"], max_tool_rounds=1,
             )
 
     async def default_credential(_session, _settings):
@@ -101,13 +101,13 @@ class _Lock:
 @pytest.mark.asyncio
 async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(monkeypatch):
     session = _Session()
-    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="业务提示", allowed_tools_json=["search_products"], max_tool_rounds=2)
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="业务提示", allowed_tools_json=["product.search_products"], max_tool_rounds=2)
     credential = SimpleNamespace(credential_version=7, credential_id=42, credential_name="active-key", api_key="secret")
     runtime = AgentRuntime(session)
     provider_credentials = []
     calls = [
-        ({"tool_calls": [{"id": "tool-1", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, 200, None, utc_now(), 4),
-        ({"content": "## **有 Wilson 网球拍**\n\n- 系统参考价格请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
+        ({"tool_calls": [{"id": "tool-1", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, 200, None, utc_now(), 4),
+        ({"content": "## **有 Wilson 网球拍**\n\n- 具体情况请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
     ]
 
     async def get_settings(_self):
@@ -124,9 +124,9 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
         return calls.pop(0)
 
     async def tool(_run, _sequence, name, args, allowed):
-        assert name == "search_products"
+        assert name == "product.search_products"
         assert args == {"query": "Wilson"}
-        assert allowed == {"search_products"}
+        assert allowed == {"product.search_products"}
         return {"items": [{"product_id": "wilson-1", "title": "Wilson"}]}, True, None
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
@@ -139,7 +139,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     result = await runtime.generate(cookie_id="debug:9", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="item-1", source_message_id="debug:one", content="查询 Wilson", force=True, debug=True)
 
     assert result.status == "generated"
-    assert result.reply_text == "有 Wilson 网球拍\n\n1. 系统参考价格请以人工确认结果为准。"
+    assert result.reply_text == "有 Wilson 网球拍\n\n1. 具体情况请以人工确认结果为准。"
     assert result.provider_call_count == 2
     assert result.tool_call_count == 1
     assert result.total_tokens == 34
@@ -239,7 +239,7 @@ async def test_disabled_or_missing_active_credential_never_calls_provider(monkey
 @pytest.mark.asyncio
 async def test_debug_product_failure_never_creates_a_draft_or_calls_a_send_adapter(monkeypatch):
     session = _Session()
-    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.search_products"], max_tool_rounds=1)
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     send_called = False
@@ -248,9 +248,9 @@ async def test_debug_product_failure_never_creates_a_draft_or_calls_a_send_adapt
     async def resolve(_session, _settings): return credential, None
     async def conversation(*_args): return SimpleNamespace(id=107)
     async def provider(*_args, **_kwargs):
-        return {"tool_calls": [{"id": "tool", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1
+        return {"tool_calls": [{"id": "tool", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1
     async def failed_tool(*_args):
-        return {"error": "商品查询服务未配置", "code": "product_intelligence_not_configured"}, False, "product_intelligence_not_configured"
+        return {"error_code": "product_not_configured"}, False, "product_not_configured"
     async def send_adapter(*_args, **_kwargs):
         nonlocal send_called
         send_called = True
@@ -265,18 +265,18 @@ async def test_debug_product_failure_never_creates_a_draft_or_calls_a_send_adapt
 
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:product-error", content="查 Wilson", force=True, debug=True)
     assert result.status == "tool_failed"
-    assert result.error_code == "product_intelligence_not_configured"
+    assert result.error_code == "product_not_configured"
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
     assert send_called is False
 
 @pytest.mark.asyncio
 async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkeypatch):
     session = _Session()
-    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.search_products"], max_tool_rounds=1)
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_responses = [
-        ({"tool_calls": [{"id": "a", "function": {"name": "search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "a", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1),
         ({"content": "系统参考价请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
     ]
     tool_calls = 0
@@ -315,7 +315,7 @@ async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(m
     prior_summary = {
         "result_count": 1,
         "query": "Clash",
-        "top_matches": [{"product_id": "verified-clash-v3", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "reference_price": 1090, "reported_quantity": 2}],
+        "products": [{"product_id": "verified-clash-v3", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "availability_state": "recorded", "image_available": False}],
     }
     provider_messages = []
 
@@ -325,7 +325,7 @@ async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(m
     async def grounding(_conversation_id): return [prior_summary], {"verified-clash-v3"}
     async def provider(_settings, _credential, messages, **_kwargs):
         provider_messages.extend(messages)
-        return {"content": "Wilson Clash V3 的系统参考价格请以人工确认为准。"}, {}, 200, None, utc_now(), 1
+        return {"content": "Wilson Clash V3 的具体情况请以人工确认为准。"}, {}, 200, None, utc_now(), 1
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
@@ -376,7 +376,7 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
 @pytest.mark.asyncio
 async def test_second_invalid_candidate_fails_once_without_persisting_candidate_or_recalling_tools(monkeypatch):
     session = _Session()
-    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["search_products"], max_tool_rounds=1)
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.search_products"], max_tool_rounds=1)
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_requests = []
@@ -479,13 +479,13 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
                         result_summary_json={
                             "query": "Clash 网球拍",
                             "result_count": 1,
-                            "top_matches": [{
+                            "products": [{
                                 "product_id": "clash-v3",
                                 "title": "Wilson Clash V3 100",
                                 "brand": "Wilson",
                                 "category_path": "球拍/网球拍",
-                                "reference_price": 1299,
-                                "reported_quantity": 1,
+                                "availability_state": "recorded",
+                                "image_available": False,
                             }],
                         }
                     ),
@@ -493,12 +493,12 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
             return _HistoryResult()
 
     session = _HistorySession()
-    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["get_product_detail"], max_tool_rounds=1)
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.get_product_detail"], max_tool_rounds=1)
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_responses = [
-        ({"tool_calls": [{"id": "detail-1", "function": {"name": "get_product_detail", "arguments": '{"product_id":"clash-v3"}'}}]}, {}, 200, None, utc_now(), 1),
-        ({"content": "Wilson Clash V3 的参考价格请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "detail-1", "function": {"name": "product.get_product_detail", "arguments": '{"product_id":"clash-v3"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "Wilson Clash V3 的具体情况请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def get_settings(_self): return settings
@@ -507,7 +507,7 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
     async def provider(*_args, **_kwargs):
         return provider_responses.pop(0)
     async def detail(_product_id):
-        return ProductOut(id="clash-v3", title="Wilson Clash V3 100", brand="Wilson", category_path="球拍/网球拍", reference_price=1299, reported_quantity=1)
+        return ProductOut(id="clash-v3", title="Wilson Clash V3 100", brand="Wilson", category_path="球拍/网球拍", availability_state="recorded")
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
@@ -520,5 +520,5 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="item-1", source_message_id="debug:follow-up", content="V3 呢", force=True, debug=True)
 
     assert result.status == "generated"
-    assert result.reply_text == "Wilson Clash V3 的参考价格请以人工确认为准。"
+    assert result.reply_text == "Wilson Clash V3 的具体情况请以人工确认为准。"
     assert result.tool_call_count == 1

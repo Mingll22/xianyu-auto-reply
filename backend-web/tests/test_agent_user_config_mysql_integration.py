@@ -19,14 +19,20 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api.routes import agent as agent_routes
 from app.api.routes._exports import api_router
 from common.models import (
+    AgentConversation,
     AgentGlobalSettings,
     AgentLegacyConfigClaim,
     AgentProviderCredential,
+    AgentReplyDraft,
+    AgentRun,
+    AgentToolCall,
     AgentUserSettings,
     User,
     UserRole,
     UserStatus,
 )
+from common.agent.product_tools import assert_safe_product_payload
+from common.db.base_class import Base
 from common.schemas.agent import AgentSettingsUpdate
 from common.schemas.agent_credentials import CredentialCreate
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
@@ -40,8 +46,10 @@ pytestmark = pytest.mark.skipif(not MYSQL_URL, reason="requires isolated A21_MYS
 async def db():
     engine = create_async_engine(MYSQL_URL, pool_pre_ping=True)
     maker = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
     async with maker() as session:
-        for model in (AgentLegacyConfigClaim, AgentUserSettings, AgentProviderCredential, AgentGlobalSettings):
+        for model in (AgentReplyDraft, AgentToolCall, AgentRun, AgentConversation, AgentLegacyConfigClaim, AgentUserSettings, AgentProviderCredential, AgentGlobalSettings):
             await session.execute(delete(model))
         await session.execute(delete(User).where(User.id.in_((91001, 91002))))
         session.add_all([
@@ -62,8 +70,8 @@ async def test_two_user_resolver_isolation_and_restart_recovery(db):
         credential_b = AgentProviderCredential(platform_user_id=91002, name="b-key", api_key="b-synthetic-key", enabled=True, credential_version=7)
         session.add_all([credential_a, credential_b])
         await session.flush()
-        setting_a = AgentUserSettings(platform_user_id=91001, enabled=False, trigger_mode="manual", business_prompt="A business prompt", product_intelligence_enabled=True, product_intelligence_base_url="https://a-products.example.test", active_credential_id=credential_a.id, allowed_tools_json=["search_products"], settings_version=3)
-        setting_b = AgentUserSettings(platform_user_id=91002, enabled=False, trigger_mode="manual", business_prompt="B business prompt", product_intelligence_enabled=True, product_intelligence_base_url="https://b-products.example.test", active_credential_id=credential_b.id, allowed_tools_json=["search_products"], settings_version=8)
+        setting_a = AgentUserSettings(platform_user_id=91001, enabled=False, trigger_mode="manual", business_prompt="A business prompt", product_intelligence_enabled=True, product_intelligence_base_url="https://a-products.example.test", active_credential_id=credential_a.id, allowed_tools_json=["product.search_products"], settings_version=3)
+        setting_b = AgentUserSettings(platform_user_id=91002, enabled=False, trigger_mode="manual", business_prompt="B business prompt", product_intelligence_enabled=True, product_intelligence_base_url="https://b-products.example.test", active_credential_id=credential_b.id, allowed_tools_json=["product.search_products"], settings_version=8)
         session.add_all([setting_a, setting_b]); await session.commit()
 
     async with db() as session:
@@ -161,7 +169,29 @@ async def test_credential_onboarding_is_owned_and_product_test_needs_no_provider
         assert result.data["status"] == "unconfigured"
         setting = (await session.execute(select(AgentUserSettings).where(AgentUserSettings.platform_user_id == owner.id))).scalar_one()
         assert setting.active_credential_id is None
-        assert setting.product_last_test_error_code == "product_intelligence_not_configured"
+        assert setting.product_last_test_error_code == "product_not_configured"
+
+
+@pytest.mark.asyncio
+async def test_tool_call_persists_only_safe_registry_summary_and_never_creates_draft(db):
+    async with db() as session:
+        conversation = AgentConversation(conversation_key="mysql-safe-tool", cookie_id="synthetic", chat_id="synthetic", item_id="")
+        session.add(conversation)
+        await session.flush()
+        run = AgentRun(conversation_id=conversation.id, source_message_id="synthetic-tool", idempotency_key="mysql-safe-tool-run", status="generated", run_source="debug_console", platform_user_id=91001, model="synthetic-model", credential_version=0)
+        session.add(run)
+        await session.flush()
+        safe_summary = {"result_count": 1, "products": [{"product_id": "p-safe", "title": "测试商品", "brand": "品牌", "model_or_sku": "SKU", "category_path": "分类", "availability_state": "recorded", "image_available": True, "updated_at": None}]}
+        assert_safe_product_payload(safe_summary)
+        session.add(AgentToolCall(agent_run_id=run.id, sequence_no=1, tool_name="product.search_products", arguments_json={"query": "测试", "limit": 5}, result_summary_json=safe_summary, success=True, latency_ms=1))
+        await session.commit()
+
+    async with db() as session:
+        stored = (await session.execute(select(AgentToolCall).where(AgentToolCall.tool_name == "product.search_products"))).scalar_one()
+        assert stored.arguments_json == {"query": "测试", "limit": 5}
+        assert stored.result_summary_json["products"][0]["product_id"] == "p-safe"
+        assert_safe_product_payload(stored.result_summary_json)
+        assert (await session.execute(select(AgentReplyDraft))).scalars().all() == []
 
 
 @pytest.mark.asyncio
