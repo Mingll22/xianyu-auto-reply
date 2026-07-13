@@ -67,8 +67,9 @@ from common.models.agent_legacy_config_claim import AgentLegacyConfigClaim
 from common.models.agent_user_settings import AgentUserSettings
 from common.models.agent_provider_call_log import AgentProviderCallLog
 from common.models.agent_provider_credential import AgentProviderCredential
+from common.models.agent_product_source import AgentProductSource
 from common.models.service_health_check import ServiceHealthCheck
-from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction
+from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent
 
 __all__ = [
     "User",
@@ -141,6 +142,7 @@ __all__ = [
     "AgentUserSettings",
     "AgentProviderCallLog",
     "AgentProviderCredential",
+    "AgentProductSource",
     "ServiceHealthCheck",
-    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction",
+    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent",
 ]

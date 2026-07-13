@@ -3,17 +3,18 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Literal
+import os
 import time
 from types import SimpleNamespace
 
-import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentRun, AgentToolCall, AgentUserSettings, User
+from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentProductSource, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, AgentExecutionEvent, User
 from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
+from common.schemas.product_source import ProductSourceInput, ProductSourceResponse, ProductSourceTestRequest
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
     AgentProviderFailureResponse,
@@ -38,12 +39,58 @@ import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
-from app.services.agent_execution_steps import build_execution_steps
+from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash
+from common.services.agent_provider_client import AgentProviderClient
+from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
 admin_settings_router = APIRouter(prefix="/agent-settings", tags=["Agent设置"])
 admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Agent可观测性"])
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
 debug_router = APIRouter(prefix="/agent-debug", tags=["Agent调试台"])
+product_sources_router = APIRouter(prefix="/agent-product-sources", tags=["Agent商品数据源"])
+
+
+def _fixture_enabled() -> bool:
+    """Keep the synthetic catalog unreachable in production deployments."""
+    return (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "").casefold() in {"development", "dev", "test", "testing"}
+
+
+def _fixture_catalog_products() -> list[dict]:
+    # Deliberately synthetic and price-free.  It is only an adapter test
+    # target, never a Product Intelligence fallback.
+    return [
+        {"id": "fixture-racket-1", "title": "演示网球拍 控制型100", "brand": "演示品牌", "sku": "控制型100", "category_id": "tennis", "category_path": "运动/网球", "specification": "100平方英寸演示款", "image": True, "availability": True, "updated_at": "2026-07-13T00:00:00Z"},
+        {"id": "fixture-racket-2", "title": "演示网球拍 旋转型98", "brand": "演示品牌", "sku": "旋转型98", "category_id": "tennis", "category_path": "运动/网球", "specification": "98平方英寸演示款", "image": False, "availability": True, "updated_at": "2026-07-13T00:00:00Z"},
+    ]
+
+
+@product_sources_router.get("/fixture/catalog/categories")
+async def fixture_product_categories() -> dict:
+    if not _fixture_enabled():
+        raise HTTPException(404, "not_found")
+    return {"items": [
+        {"id": "tennis", "name": "网球", "path": "运动/网球", "parent_id": "sports", "level": 2},
+        {"id": "accessory", "name": "运动配件", "path": "运动/配件", "parent_id": "sports", "level": 2},
+    ]}
+
+
+@product_sources_router.get("/fixture/catalog/products")
+async def fixture_product_search(query: str = "") -> dict:
+    if not _fixture_enabled():
+        raise HTTPException(404, "not_found")
+    needle = query.casefold().strip()
+    rows = [row for row in _fixture_catalog_products() if not needle or needle in row["title"].casefold() or needle in row["brand"].casefold()]
+    return {"items": rows}
+
+
+@product_sources_router.get("/fixture/catalog/products/{product_id}")
+async def fixture_product_detail(product_id: str) -> dict:
+    if not _fixture_enabled():
+        raise HTTPException(404, "not_found")
+    for row in _fixture_catalog_products():
+        if row["id"] == product_id:
+            return {"data": row}
+    raise HTTPException(404, "fixture_product_not_found")
 
 
 class DebugRunPayload(BaseModel):
@@ -55,6 +102,149 @@ class DebugRunPayload(BaseModel):
 
 class LegacyConfigClaimPayload(BaseModel):
     confirm: Literal[True]
+
+
+def _product_source_response(source: AgentProductSource, *, active_id: int | None) -> ProductSourceResponse:
+    return ProductSourceResponse(
+        id=source.id, name=source.name, source_type=source.source_type, base_url=source.base_url,
+        enabled=source.enabled, active=source.id == active_id, version=source.version,
+        categories_endpoint=source.categories_endpoint, search_endpoint=source.search_endpoint,
+        detail_endpoint=source.detail_endpoint, parameter_mapping_json=source.parameter_mapping_json or {},
+        response_mapping_json=source.response_mapping_json or {}, authentication_type=source.authentication_type,
+        credential_configured=bool(source.credential_reference), timeout_seconds=source.timeout_seconds,
+        last_test_status=source.last_test_status, last_test_error_code=source.last_test_error_code,
+        last_tested_at=source.last_tested_at, created_at=source.created_at, updated_at=source.updated_at,
+    )
+
+
+async def _owned_product_source(session: AsyncSession, source_id: int, user_id: int) -> AgentProductSource:
+    source = (await session.execute(select(AgentProductSource).where(AgentProductSource.id == source_id, AgentProductSource.platform_user_id == user_id))).scalar_one_or_none()
+    if source is None:
+        raise HTTPException(404, "商品数据源不存在")
+    return source
+
+
+@product_sources_router.get("", response_model=list[ProductSourceResponse])
+async def list_product_sources(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> list[ProductSourceResponse]:
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    rows = list((await session.execute(select(AgentProductSource).where(AgentProductSource.platform_user_id == current.id).order_by(AgentProductSource.created_at.desc()))).scalars())
+    return [_product_source_response(row, active_id=setting.active_product_source_id) for row in rows]
+
+
+@product_sources_router.post("", response_model=ProductSourceResponse, status_code=201)
+async def create_product_source(payload: ProductSourceInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    if payload.authentication_type != "none" and not payload.credential_reference:
+        raise HTTPException(422, "source_auth_failed")
+    source = AgentProductSource(platform_user_id=current.id, **payload.model_dump())
+    session.add(source)
+    await session.flush()
+    await session.commit()
+    await session.refresh(source)
+    return _product_source_response(source, active_id=None)
+
+
+@product_sources_router.get("/{source_id}", response_model=ProductSourceResponse)
+async def get_product_source(source_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    source = await _owned_product_source(session, source_id, current.id)
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    return _product_source_response(source, active_id=setting.active_product_source_id)
+
+
+@product_sources_router.put("/{source_id}", response_model=ProductSourceResponse)
+async def update_product_source(source_id: int, payload: ProductSourceInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    source = await _owned_product_source(session, source_id, current.id)
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    for key, value in payload.model_dump().items():
+        # Editing never returns a reference to the browser.  A blank field
+        # therefore preserves the existing protected reference instead of
+        # accidentally deleting it.
+        if key == "credential_reference" and value is None and source.credential_reference:
+            continue
+        setattr(source, key, value)
+    source.version += 1
+    if not source.enabled and setting.active_product_source_id == source.id:
+        setting.active_product_source_id = None
+        setting.settings_version += 1
+    await session.commit()
+    await session.refresh(source)
+    return _product_source_response(source, active_id=setting.active_product_source_id)
+
+
+@product_sources_router.post("/{source_id}/activate", response_model=ProductSourceResponse)
+async def activate_product_source(source_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    source = await _owned_product_source(session, source_id, current.id)
+    if not source.enabled:
+        raise HTTPException(409, "source_disabled")
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    setting.active_product_source_id = source.id
+    setting.settings_version += 1
+    await session.commit()
+    return _product_source_response(source, active_id=source.id)
+
+
+@product_sources_router.post("/{source_id}/enable", response_model=ProductSourceResponse)
+async def enable_product_source(source_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    source = await _owned_product_source(session, source_id, current.id)
+    source.enabled = True
+    source.version += 1
+    await session.commit()
+    return _product_source_response(source, active_id=(await AgentUserConfigResolver(session).get_or_create_settings(current.id)).active_product_source_id)
+
+
+@product_sources_router.post("/{source_id}/disable", response_model=ProductSourceResponse)
+async def disable_product_source(source_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    source = await _owned_product_source(session, source_id, current.id)
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    source.enabled = False
+    source.version += 1
+    if setting.active_product_source_id == source.id:
+        setting.active_product_source_id = None
+        setting.settings_version += 1
+    await session.commit()
+    return _product_source_response(source, active_id=setting.active_product_source_id)
+
+
+@product_sources_router.delete("/{source_id}", status_code=204)
+async def delete_product_source(source_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> None:
+    source = await _owned_product_source(session, source_id, current.id)
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    if setting.active_product_source_id == source.id:
+        raise HTTPException(409, "active_source_must_be_deactivated")
+    await session.delete(source)
+    await session.commit()
+
+
+@product_sources_router.post("/{source_id}/test")
+async def test_product_source(source_id: int, payload: ProductSourceTestRequest, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> dict:
+    source = await _owned_product_source(session, source_id, current.id)
+    router = ProductSourceRouter(session, current.id)
+    router.source = source
+    started = time.perf_counter()
+    status = "healthy"
+    error_code = None
+    sample: list[dict] = []
+    result_count = 0
+    try:
+        if payload.capability == "connection":
+            await router.category_tree()
+        elif payload.capability == "categories":
+            rows = await router.category_tree(); result_count = len(rows); sample = [{"category_id": row.type_id or row.id, "name": row.name, "path": row.path, "parent_id": row.parent_id, "level": row.level} for row in rows[:3]]
+        elif payload.capability == "search":
+            from common.schemas.product_intelligence import ProductSearchInput
+            rows, _ = await router.search_page(ProductSearchInput(query=payload.query, limit=3)); result_count = len(rows); sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at} for row in rows]
+        else:
+            row = await router.product(payload.product_id); result_count = 1; sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "specification": row.specification, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at}]
+    except ProductSourceError as exc:
+        status, error_code = "failed", exc.code
+    except Exception:
+        # A test endpoint must preserve the same fail-closed, secret-free
+        # contract as Runtime even if an adapter has an unexpected defect.
+        status, error_code = "failed", "source_schema_invalid"
+    source.last_test_status = status
+    source.last_test_error_code = error_code
+    source.last_tested_at = datetime.now().astimezone()
+    await session.commit()
+    return {"success": status == "healthy", "status": status, "error_code": error_code, "latency_ms": round((time.perf_counter() - started) * 1000), "result_count": result_count, "sample": sample, "source_version": source.version, "source_hash": source_config_hash(source)}
 
 
 _TRACE_EXTRA_FIELDS = frozenset({
@@ -94,6 +284,15 @@ def _safe_error(code: str | None) -> dict | None:
         }
     provider_errors = {
         "provider_timeout": ("Provider 响应超时", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 在限定时间内未完成响应。"),
+        "provider_network_error": ("Provider 网络连接失败", True, "请稍后重试；如持续发生，请检查网络或 Provider 服务状态。", "Provider 网络请求未能完成。"),
+        "provider_rate_limited": ("Provider 请求受限", True, "请稍后重试。", "Provider 暂时限制了请求频率。"),
+        "provider_auth_failed": ("Provider 凭据认证失败", False, "请检查当前用户凭据状态。", "Provider 拒绝了当前凭据。"),
+        "provider_model_not_supported": ("Provider 不支持当前模型", False, "请在 Agent 配置中选择 Provider 支持的模型。", "当前模型未被 Provider 接受。"),
+        "provider_schema_invalid": ("Provider 不接受请求结构", False, "请检查当前 Provider 的工具兼容性与配置。", "Provider 拒绝了受限请求结构。"),
+        "provider_bad_request": ("Provider 拒绝请求", False, "请检查当前模型与 Agent 配置。", "Provider 返回了安全分类后的请求错误。"),
+        "provider_endpoint_not_found": ("Provider 接口地址无效", False, "请检查 Provider Base URL。", "Provider 未找到请求接口。"),
+        "provider_response_invalid": ("Provider 响应格式无效", False, "请检查 Provider 兼容性。", "Provider 未返回可安全解析的响应。"),
+        "provider_unavailable": ("Provider 服务不可用", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了服务端错误。"),
         "provider_request_failed": ("Provider 请求失败", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 请求未能完成。"),
         "provider_http_error": ("Provider 服务返回异常", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了非成功状态。"),
         "agent_timeout": ("Agent 运行超时", True, "请稍后重试；如持续发生，请检查运行超时设置。", "运行在限定时间内未完成。"),
@@ -175,6 +374,9 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
         return []
     calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == result.run_id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
+    events = list((await session.execute(select(AgentExecutionEvent).where(AgentExecutionEvent.run_id == result.run_id).order_by(AgentExecutionEvent.sequence.asc()))).scalars())
+    if events:
+        return build_persisted_execution_steps(events, _safe_error)
     return build_execution_steps(
         run, calls, tools, _safe_error,
         history_message_count=result.history_message_count,
@@ -229,7 +431,8 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     providers = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == run.id).order_by(AgentProviderCallLog.id.asc()))).scalars())
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == run.id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
     credential = providers[0] if providers else None
-    trace = build_execution_steps(run, providers, tools, _safe_error)
+    events = list((await session.execute(select(AgentExecutionEvent).where(AgentExecutionEvent.run_id == run.id).order_by(AgentExecutionEvent.sequence.asc()))).scalars())
+    trace = build_persisted_execution_steps(events, _safe_error) if events else build_execution_steps(run, providers, tools, _safe_error)
     error = _safe_error(run.error_code)
     elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
     return {"run":{"id":run.id,"status":run.status,"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
@@ -239,7 +442,51 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
 async def delete_debug_session(session_id: uuid.UUID, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
     conversation = await _debug_conversation(session, current.id, str(session_id))
     if not conversation: raise HTTPException(404,"调试会话不存在")
+    # SQLAlchemy relationships are intentionally not relied on here because
+    # the historic tables have no database foreign keys.  Delete only the
+    # owned session's dependent trace rows first, so fixture cleanup cannot
+    # leave unowned execution-event/provider/tool orphans behind.
+    run_ids = list((await session.execute(select(AgentRun.id).where(
+        AgentRun.conversation_id == conversation.id,
+        AgentRun.platform_user_id == current.id,
+        AgentRun.run_source == "debug_console",
+    ))).scalars())
+    if run_ids:
+        await session.execute(delete(AgentExecutionEvent).where(AgentExecutionEvent.run_id.in_(run_ids)))
+        await session.execute(delete(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id.in_(run_ids)))
+        await session.execute(delete(AgentToolCall).where(AgentToolCall.agent_run_id.in_(run_ids)))
+        await session.execute(delete(AgentRun).where(AgentRun.id.in_(run_ids)))
+    await session.execute(delete(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id))
     await session.delete(conversation); await session.commit()
+
+
+@debug_router.delete("/orphaned-traces")
+async def cleanup_orphaned_debug_traces(current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)) -> dict:
+    """Repair only owner-scoped Debug rows left by pre-cascade deletion.
+
+    A Run with a surviving conversation or any draft is deliberately retained.
+    This endpoint never touches message-triggered runs or another user's data.
+    """
+    missing_conversation = ~select(AgentConversation.id).where(AgentConversation.id == AgentRun.conversation_id).exists()
+    has_draft = select(AgentReplyDraft.id).where(AgentReplyDraft.agent_run_id == AgentRun.id).exists()
+    run_ids = list((await session.execute(select(AgentRun.id).where(
+        AgentRun.platform_user_id == current.id,
+        AgentRun.run_source == "debug_console",
+        AgentRun.source_message_id.like("debug:%"),
+        missing_conversation,
+        ~has_draft,
+    ))).scalars())
+    if not run_ids:
+        return {"runs": 0, "events": 0, "provider_calls": 0, "tool_calls": 0}
+    event_count = (await session.execute(select(func.count()).select_from(AgentExecutionEvent).where(AgentExecutionEvent.run_id.in_(run_ids)))).scalar_one()
+    provider_count = (await session.execute(select(func.count()).select_from(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id.in_(run_ids)))).scalar_one()
+    tool_count = (await session.execute(select(func.count()).select_from(AgentToolCall).where(AgentToolCall.agent_run_id.in_(run_ids)))).scalar_one()
+    await session.execute(delete(AgentExecutionEvent).where(AgentExecutionEvent.run_id.in_(run_ids)))
+    await session.execute(delete(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id.in_(run_ids)))
+    await session.execute(delete(AgentToolCall).where(AgentToolCall.agent_run_id.in_(run_ids)))
+    await session.execute(delete(AgentRun).where(AgentRun.id.in_(run_ids)))
+    await session.commit()
+    return {"runs": len(run_ids), "events": event_count, "provider_calls": provider_count, "tool_calls": tool_count}
 
 def _masked(key: str) -> str:
     return "****" if len(key) < 5 else f"{key[:3]}****{key[-4:]}"
@@ -259,7 +506,7 @@ def _settings_response(setting: AgentUserSettings) -> AgentSettingsAdminResponse
     return AgentSettingsAdminResponse(
         id=setting.id, settings_version=setting.settings_version, enabled=setting.enabled,
         provider_preset=setting.provider, base_url=setting.base_url,
-        active_credential_id=setting.active_credential_id, default_model=setting.model,
+        active_credential_id=setting.active_credential_id, active_product_source_id=setting.active_product_source_id, default_model=setting.model,
         temperature=setting.temperature, max_tokens=setting.max_tokens,
         thinking_enabled=False, reasoning_effort=None, system_prompt=setting.business_prompt,
         reply_mode="draft", trigger_mode=setting.trigger_mode,
@@ -289,22 +536,12 @@ async def _owned_credential(session: AsyncSession, credential_id: int, platform_
 
 
 async def _test_user_credential(config, credential: AgentProviderCredential) -> tuple[bool, str, int | None, datetime, datetime]:
-    """Run a bounded /models probe without changing any active credential."""
-    started_at = datetime.now().astimezone()
-    started = time.perf_counter()
-    try:
-        timeout = aiohttp.ClientTimeout(total=config.request_timeout_seconds)
-        async with aiohttp.ClientSession(timeout=timeout) as client:
-            async with client.get(
-                config.base_url.rstrip("/") + "/models",
-                headers={"Authorization": f"Bearer {credential.api_key}"},
-            ) as response:
-                await response.read()
-                success = 200 <= response.status < 300
-    except (aiohttp.ClientError, TimeoutError):
-        success = False
-    latency_ms = round((time.perf_counter() - started) * 1000)
-    return success, "healthy" if success else "unavailable", latency_ms, started_at, datetime.now().astimezone()
+    """Run the same bounded client/config path used by Agent Runtime."""
+    result = await AgentProviderClient().probe_models(
+        base_url=config.base_url, api_key=credential.api_key,
+        timeout_seconds=config.request_timeout_seconds,
+    )
+    return not result.error_code, "healthy" if not result.error_code else "unavailable", result.latency_ms, result.started_at, datetime.now().astimezone()
 
 
 async def _record_credential_health_check(session: AsyncSession, config, credential: AgentProviderCredential, *, success: bool, started_at: datetime, finished_at: datetime, latency_ms: int | None) -> None:

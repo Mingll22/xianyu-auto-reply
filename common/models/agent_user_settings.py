@@ -32,6 +32,9 @@ class AgentUserSettings(Base):
     request_timeout_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     allowed_tools_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     active_credential_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Product Intelligence v1 is retained for read-only compatibility.  New
+    # product tools resolve only this explicit, user-owned source selection.
+    active_product_source_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     settings_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     updated_by: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

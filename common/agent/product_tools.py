@@ -40,7 +40,7 @@ PRODUCT_FORBIDDEN_FIELDS = frozenset({
 _CANONICAL_FORBIDDEN_FIELDS = frozenset(
     re.sub(r"[^a-z0-9]+", "", field.casefold()) for field in PRODUCT_FORBIDDEN_FIELDS
 )
-_ERROR_CODES = ("product_not_configured", "product_unavailable", "product_timeout", "product_schema_invalid", "product_not_found", "product_stale", "invalid_cursor", "tool_argument_invalid", "tool_argument_grounding_failed", "tool_not_allowed")
+_ERROR_CODES = ("product_not_configured", "product_unavailable", "product_timeout", "product_schema_invalid", "product_not_found", "product_stale", "invalid_cursor", "tool_argument_invalid", "tool_argument_grounding_failed", "tool_not_allowed", "source_not_configured", "source_disabled", "source_not_allowed", "source_ssrf_blocked", "source_timeout", "source_unavailable", "source_auth_failed", "source_response_too_large", "source_mapping_invalid")
 _HISTORICAL_TOOL_ALIASES = {
     "list_categories": "product.list_categories",
     "list_product_categories": "product.list_categories",
@@ -48,6 +48,15 @@ _HISTORICAL_TOOL_ALIASES = {
     "search_products_by_category": "product.search_products",
     "get_product_detail": "product.get_product_detail",
 }
+# OpenAI-compatible providers such as DeepSeek restrict function names to
+# alphanumerics, underscores and dashes. The public v1 contracts deliberately
+# use dotted names, so translate only at the provider protocol boundary.
+_PROVIDER_TOOL_NAMES = {
+    "product.list_categories": "product_list_categories",
+    "product.search_products": "product_search_products",
+    "product.get_product_detail": "product_get_product_detail",
+}
+_STABLE_TOOL_NAMES_BY_PROVIDER = {provider: stable for stable, provider in _PROVIDER_TOOL_NAMES.items()}
 _HISTORICAL_TITLE_SENSITIVE = re.compile(
     r"(?:¥|￥|(?:原|售|参考|批发|成本|最低)?价(?:格)?|批发|成本|毛利|利润(?:率)?|"
     r"recprice|preprice|costprice|wholesale|minimum[ _-]?price|reference[ _-]?price|profit|margin)",
@@ -171,7 +180,7 @@ class ProductToolDefinition:
         return self.output_model.model_json_schema() if self.output_model else {"type": "object"}
 
     def provider_schema(self) -> dict[str, Any]:
-        return {"type": "function", "function": {"name": self.name, "description": self.description, "parameters": self.input_schema()}}
+        return {"type": "function", "function": {"name": _PROVIDER_TOOL_NAMES[self.name], "description": self.description, "parameters": self.input_schema()}}
 
 
 def _cursor_offset(cursor: str | None) -> int:
@@ -289,6 +298,11 @@ class ProductToolRegistry:
     def provider_schemas(self, allowed_tools: set[str] | None = None) -> list[dict[str, Any]]:
         return [definition.provider_schema() for definition in self.definitions() if allowed_tools is None or definition.name in allowed_tools]
     def definition(self, name: str) -> ProductToolDefinition | None: return self._definitions.get(name)
+
+    def stable_name_from_provider(self, name: object) -> str:
+        """Map a protocol-safe provider name back to its stable v1 contract."""
+        value = str(name) if isinstance(name, str) else ""
+        return _STABLE_TOOL_NAMES_BY_PROVIDER.get(value, value)
 
     def authorized_names(self, allowed_tools: Iterable[str] | None, *, product_configured: bool) -> set[str]:
         """NULL and [] both deny tools; only explicit stable names can authorize."""

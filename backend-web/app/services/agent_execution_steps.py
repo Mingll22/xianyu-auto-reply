@@ -15,10 +15,39 @@ _PHASE_TITLES = {
     "legacy_call": "历史 Provider 调用",
 }
 _TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth"})
+_EVENT_TITLES = {
+    "request_received": "收到调试请求", "user_scope_resolved": "用户作用域已解析", "configuration_resolved": "配置解析", "context_built": "Context Builder",
+    "provider_decision_started": "Provider 决策", "provider_decision_completed": "Provider 决策", "tool_started": "工具调用", "tool_completed": "工具调用",
+    "provider_final_started": "Provider 最终生成", "provider_final_completed": "Provider 最终生成", "validation_completed": "输出安全校验", "final_answer_ready": "最终回答", "run_failed": "Run 失败",
+}
 
 
 def _value(row: object, name: str, default: Any = None) -> Any:
     return getattr(row, name, default)
+
+
+def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None]) -> list[dict[str, Any]]:
+    """Real event projection for new runs; legacy runs keep the old projection."""
+    steps: list[dict[str, Any]] = []
+    for event in events:
+        summary = _value(event, "safe_summary_json") if isinstance(_value(event, "safe_summary_json"), dict) else {}
+        event_type = str(_value(event, "event_type") or "run_failed")
+        kind = "context_build" if event_type in {"user_scope_resolved", "configuration_resolved", "context_built"} else ("provider_call" if event_type.startswith("provider_") else ("tool_call" if event_type.startswith("tool_") else ("output_validation" if event_type == "validation_completed" else "run_result")))
+        error = safe_error(_value(event, "error_code")) if _value(event, "error_code") else None
+        detail = dict(summary)
+        if kind == "provider_call":
+            # Runtime writes a per-phase attempt; preserve it as a safe UI
+            # field without exposing request or response bodies.
+            detail["retry_index"] = summary.get("attempt")
+        if kind == "tool_call":
+            detail["arguments"] = _safe_tool_arguments(summary.get("arguments"))
+            result_count, products = _safe_product_summary(summary)
+            detail["result_count"] = result_count
+            detail["products"] = products
+            detail["grounded_product_ids"] = [row["product_id"] for row in products if row.get("product_id")]
+        detail["error"] = error
+        steps.append({"id": f"event:{_value(event, 'id')}", "sequence": _value(event, "sequence"), "kind": kind, "phase": _value(event, "phase"), "phase_inferred": False, "title": _EVENT_TITLES.get(event_type, "执行事件"), "status": "success" if _value(event, "status") in {"success", "running"} else "failed", "started_at": _value(event, "started_at"), "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms"), "retryable": bool((error or {}).get("retryable", False)), "summary": "已记录安全摘要。" if not error else (error or {}).get("safe_detail", "执行未完成。"), "detail_available": True, "detail": detail, "error": error})
+    return steps
 
 
 def _duration_ms(started_at: object, finished_at: object) -> int | None:

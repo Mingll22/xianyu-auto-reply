@@ -1359,6 +1359,21 @@ class DatabaseInitializer:
                 PRIMARY KEY (id), UNIQUE KEY uk_aus_platform_user (platform_user_id), KEY idx_aus_platform_user (platform_user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='平台用户Agent配置';
         """,
+        "xy_agent_product_sources": """
+            CREATE TABLE IF NOT EXISTS xy_agent_product_sources (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                name VARCHAR(120) NOT NULL, source_type VARCHAR(32) NOT NULL DEFAULT 'http_product_v1',
+                base_url VARCHAR(512) NOT NULL, enabled TINYINT(1) NOT NULL DEFAULT 0,
+                version INT NOT NULL DEFAULT 1, categories_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/categories/tree',
+                search_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products', detail_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products/{product_id}',
+                parameter_mapping_json JSON NOT NULL, response_mapping_json JSON NOT NULL,
+                authentication_type VARCHAR(32) NOT NULL DEFAULT 'none', credential_reference VARCHAR(160) DEFAULT NULL,
+                timeout_seconds INT NOT NULL DEFAULT 8, last_test_status VARCHAR(32) DEFAULT NULL,
+                last_test_error_code VARCHAR(120) DEFAULT NULL, last_tested_at DATETIME DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), KEY idx_aps_platform_enabled (platform_user_id, enabled), KEY idx_aps_platform_created (platform_user_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级Agent商品数据源';
+        """,
         "xy_agent_legacy_config_claims": """
             CREATE TABLE IF NOT EXISTS xy_agent_legacy_config_claims (
                 id BIGINT NOT NULL AUTO_INCREMENT,
@@ -1387,6 +1402,18 @@ class DatabaseInitializer:
         "xy_agent_tool_calls": """
             CREATE TABLE IF NOT EXISTS xy_agent_tool_calls (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, sequence_no BIGINT NOT NULL, tool_name VARCHAR(80) NOT NULL, arguments_json JSON NOT NULL, result_summary_json JSON NOT NULL, success TINYINT(1) NOT NULL, error_code VARCHAR(120) NULL, latency_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_tool_sequence (agent_run_id, sequence_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
+        "xy_agent_execution_events": """
+            CREATE TABLE IF NOT EXISTS xy_agent_execution_events (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, run_id BIGINT NOT NULL,
+                debug_session_id VARCHAR(128) DEFAULT NULL, sequence BIGINT NOT NULL, event_type VARCHAR(64) NOT NULL,
+                phase VARCHAR(32) DEFAULT NULL, status VARCHAR(32) NOT NULL, safe_summary_json JSON NOT NULL,
+                config_snapshot_hash VARCHAR(64) DEFAULT NULL, context_hash VARCHAR(64) DEFAULT NULL,
+                started_at DATETIME DEFAULT NULL, completed_at DATETIME DEFAULT NULL, latency_ms BIGINT DEFAULT NULL,
+                error_code VARCHAR(120) DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_execution_event_sequence (run_id, sequence),
+                KEY idx_aee_run_sequence (run_id, sequence), KEY idx_aee_platform_created (platform_user_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent安全执行事件';
+        """,
         "xy_agent_reply_drafts": """
             CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
@@ -1398,6 +1425,7 @@ class DatabaseInitializer:
             CREATE TABLE IF NOT EXISTS xy_agent_provider_call_logs (
                 id BIGINT NOT NULL AUTO_INCREMENT,
                 agent_run_id BIGINT DEFAULT NULL COMMENT '后续Agent Run关联',
+                attempt INT NOT NULL DEFAULT 1,
                 provider_config_id INT NOT NULL DEFAULT 1,
                 credential_version INT NOT NULL,
                 credential_id BIGINT DEFAULT NULL,
@@ -1788,6 +1816,8 @@ class DatabaseInitializer:
             ("credential_id", "BIGINT DEFAULT NULL", "settings_version"),
             ("effective_prompt_hash", "VARCHAR(64) DEFAULT NULL", "credential_id"),
             ("resolved_config_hash", "VARCHAR(64) DEFAULT NULL", "effective_prompt_hash"),
+            ("context_hash", "VARCHAR(64) DEFAULT NULL", "resolved_config_hash"),
+            ("context_snapshot_json", "JSON DEFAULT NULL", "context_hash"),
         ],
         "xy_agent_reply_drafts": [
             ("send_idempotency_key", "VARCHAR(128) DEFAULT NULL", "status"),
@@ -1797,6 +1827,7 @@ class DatabaseInitializer:
             ("credential_name_snapshot", "VARCHAR(120) DEFAULT NULL COMMENT 'Provider凭据名称快照'", "credential_id"),
             ("platform_user_id", "BIGINT DEFAULT NULL", "agent_run_id"),
             ("phase", "VARCHAR(32) DEFAULT NULL", "platform_user_id"),
+            ("attempt", "INT NOT NULL DEFAULT 1", "phase"),
         ],
         "xy_agent_provider_credentials": [
             ("platform_user_id", "BIGINT DEFAULT NULL", "id"),
@@ -1810,6 +1841,7 @@ class DatabaseInitializer:
             ("product_last_test_at", "DATETIME DEFAULT NULL", "product_last_test_status"),
             ("product_last_test_latency_ms", "INT DEFAULT NULL", "product_last_test_at"),
             ("product_last_test_error_code", "VARCHAR(120) DEFAULT NULL", "product_last_test_latency_ms"),
+            ("active_product_source_id", "BIGINT DEFAULT NULL", "active_credential_id"),
         ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),

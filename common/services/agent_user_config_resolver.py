@@ -85,6 +85,7 @@ class ResolvedAgentConfig:
     max_tool_rounds: int
     request_timeout_seconds: int
     resolved_config_hash: str
+    active_product_source_id: int | None = None
 
 
 class AgentUserConfigResolver:
@@ -169,6 +170,7 @@ class AgentUserConfigResolver:
             "allowed_tools": list(settings.allowed_tools_json or []),
             "max_tool_rounds": min(max(int(settings.max_tool_rounds), 0), 3),
             "request_timeout_seconds": min(max(int(settings.request_timeout_seconds), 5), 120),
+            "active_product_source_id": getattr(settings, "active_product_source_id", None),
         }
         config_hash = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return ResolvedAgentConfig(
@@ -196,4 +198,5 @@ class AgentUserConfigResolver:
             max_tool_rounds=normalized["max_tool_rounds"],
             request_timeout_seconds=normalized["request_timeout_seconds"],
             resolved_config_hash=config_hash,
+            active_product_source_id=getattr(settings, "active_product_source_id", None),
         )

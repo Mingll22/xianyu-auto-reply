@@ -14,6 +14,7 @@ export interface AgentSettings {
   provider_preset: 'deepseek_official'
   base_url: string
   active_credential_id: number | null
+  active_product_source_id: number | null
   // 兼容旧页面的临时字段；后端不返回、也不用于保存。
   api_key?: string
   credential_version?: number
@@ -162,12 +163,12 @@ export interface AgentErrorInfo {
 
 export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
 export interface DebugStepDetail {
-  phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null
-  latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; settings_version?: number | null; credential_version?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
+  phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
+  latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
   tool_name?: string | null; status?: string | null; retry_count?: number | null; arguments?: Record<string, string | number | boolean>; result_count?: number | null
   products?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
-  history_message_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; allowed_tool_count?: number | null; item_attached?: boolean | null
-  plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number
+  history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
+  plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number; validation_code?: string | null
   error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null
 }
 export interface DebugTraceEvent {
@@ -229,6 +230,9 @@ export interface DebugSession {
   runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
 }
 export interface PromptPreview { platform_prompt:string; effective_prompt:string }
+export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
+export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
+export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
 export interface LegacyConfigSummary {
   legacy_global_settings_exists: boolean
   legacy_credential_exists: boolean
@@ -245,6 +249,14 @@ export const getAgentSettings = () => get<AgentSettings>(ADMIN_SETTINGS_PREFIX)
 export const updateAgentSettings = (payload: Partial<AgentSettings>) => put<AgentSettings>(ADMIN_SETTINGS_PREFIX, payload)
 export const testAgentSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/test`)
 export const testProductIntelligenceSettings = () => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/product-intelligence/test`)
+export const getProductSources = () => get<ProductSource[]>('/api/v1/admin/agent-product-sources')
+export const createProductSource = (payload:ProductSourceInput) => post<ProductSource>('/api/v1/admin/agent-product-sources', payload)
+export const updateProductSource = (id:number, payload:ProductSourceInput) => put<ProductSource>(`/api/v1/admin/agent-product-sources/${id}`, payload)
+export const activateProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/activate`)
+export const enableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/enable`)
+export const disableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/disable`)
+export const deleteProductSource = (id:number) => import('@/utils/request').then(({del}) => del<void>(`/api/v1/admin/agent-product-sources/${id}`))
+export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail') => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability })
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
 export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)
@@ -263,6 +275,7 @@ export const claimLegacyConfig = () => post<{ settings_id:number; settings_versi
 export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
+export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').then(({ del }) => del<{ runs:number; events:number; provider_calls:number; tool_calls:number }>('/api/v1/admin/agent-debug/orphaned-traces'))
 export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)

@@ -231,12 +231,14 @@ class AgentProviderCallRecorder:
         cache_miss_prompt_tokens: int | None = None,
         tool_call_count: int = 0,
         phase: str | None = None,
+        attempt: int = 1,
     ) -> AgentProviderCallLog:
         log = AgentProviderCallLog(
             agent_run_id=agent_run_id,
             provider_config_id=getattr(settings, "settings_id", 1),
             platform_user_id=getattr(settings, "platform_user_id", None),
             phase=phase,
+            attempt=max(1, int(attempt)),
             credential_version=credential.credential_version,
             credential_id=credential.credential_id,
             credential_name_snapshot=credential.credential_name,

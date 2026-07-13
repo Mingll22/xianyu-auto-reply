@@ -68,6 +68,7 @@ class AgentSettingsAdminResponse(BaseModel):
     provider_preset: str
     base_url: str
     active_credential_id: int | None
+    active_product_source_id: int | None
     default_model: str
     temperature: float
     max_tokens: int
@@ -182,6 +183,7 @@ class AgentProviderCallLogResponse(BaseModel):
     credential_name_snapshot: str | None
     model: str
     request_type: str
+    attempt: int
     success: bool
     http_status: int | None
     error_type: str | None

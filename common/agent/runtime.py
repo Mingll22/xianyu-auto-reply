@@ -3,7 +3,6 @@ import asyncio, hashlib, json, time, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-import aiohttp
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
@@ -13,6 +12,10 @@ from common.services.agent_user_config_resolver import AgentConfigResolutionErro
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, validate_final_chat_reply
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_product_projection
+from common.agent.context_builder import ContextBuilder
+from common.services.agent_execution_events import ExecutionEventWriter
+from common.services.product_source_router import ProductSourceRouter, ProductSourceError
+from common.services.agent_provider_client import AgentProviderClient
 
 
 @dataclass
@@ -43,6 +46,7 @@ class AgentRuntime:
         # replace it below with the resolved user's database configuration.
         self.product_service=product_service or ProductIntelligenceService()
         self.tool_registry = tool_registry or ProductToolRegistry.default()
+        self.provider_client = AgentProviderClient()
 
     def _configure_product_service(self, config: ResolvedAgentConfig) -> None:
         if not self._product_service_explicit:
@@ -164,24 +168,29 @@ class AgentRuntime:
 
     async def _tool(self, run:AgentRun, sequence:int,name:str,args:dict,allowed:set[str], *, product_configured: bool = True):
         started = time.perf_counter()
+        writer = getattr(self, "_event_writer", None)
+        if writer:
+            await writer.emit("tool_started", phase="tool", status="running", summary={"tool_name": name, "arguments": args})
         outcome = await self.tool_registry.dispatch(name, args, allowed_tools=allowed, context=ProductToolContext(product_service=self.product_service, product_configured=getattr(self, "_current_product_configured", product_configured), known_product_ids=getattr(self, "_current_known_product_ids", set()), timeout_seconds=getattr(self, "_current_product_timeout_seconds", 8)))
         self._last_tool_result_summary = outcome.result_summary
         self.session.add(AgentToolCall(agent_run_id=run.id, sequence_no=sequence, tool_name=name, arguments_json=outcome.arguments_summary, result_summary_json=outcome.result_summary, success=outcome.success, error_code=outcome.error_code, latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush()
+        if writer:
+            await writer.emit("tool_completed", phase="tool", status="success" if outcome.success else "failed", summary={"tool_name": name, "arguments": outcome.arguments_summary, "result_count": outcome.result_summary.get("result_count", 0), "products": outcome.result_summary.get("products", [])}, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
         return outcome.payload, outcome.success, outcome.error_code
     async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True, allowed_tools: set[str] | None = None):
-        timeout=aiohttp.ClientTimeout(total=config.request_timeout_seconds); started=utc_now(); timer=time.perf_counter(); status=None
-        try:
-            payload={"model":config.model,"messages":messages,"stream":False,"temperature":config.temperature,"max_tokens":config.max_tokens}
-            if tools_enabled:
-                payload.update({"tools":self.tool_registry.provider_schemas(allowed_tools or set()),"tool_choice":"auto"})
-            async with aiohttp.ClientSession(timeout=timeout) as client:
-                async with client.post(config.base_url.rstrip('/')+"/chat/completions",json=payload,headers={"Authorization":f"Bearer {credential.api_key}","Content-Type":"application/json"}) as response:
-                    status=response.status; body=await response.json(content_type=None)
-                    if status<200 or status>=300: raise RuntimeError("PROVIDER_HTTP_ERROR")
-            choice=(body.get("choices") or [{}])[0]; usage=body.get("usage") or {}; return choice.get("message") or {}, usage, status, None, started, round((time.perf_counter()-timer)*1000)
-        except asyncio.TimeoutError: return {},{},status,"PROVIDER_TIMEOUT",started,round((time.perf_counter()-timer)*1000)
-        except Exception: return {},{},status,"PROVIDER_REQUEST_FAILED",started,round((time.perf_counter()-timer)*1000)
+        tools = self.tool_registry.provider_schemas(allowed_tools or set()) if tools_enabled else []
+        result = await self.provider_client.chat_completion(
+            base_url=config.base_url, api_key=credential.api_key,
+            timeout_seconds=config.request_timeout_seconds, model=config.model,
+            messages=messages, temperature=config.temperature, max_tokens=config.max_tokens,
+            tools=tools,
+        )
+        return result.message, result.usage, result.http_status, result.error_code, result.started_at, result.latency_ms
+
+    @staticmethod
+    def _provider_error_retryable(error: str | None) -> bool:
+        return (error or "").casefold() in {"provider_timeout", "provider_network_error", "provider_rate_limited", "provider_request_failed"}
     @staticmethod
     def _validate_reply(content:Any, *, confirmed_user_messages: list[str] | None = None, tool_summaries: list[dict[str, Any]] | None = None)->str|None:
         try:
@@ -198,10 +207,22 @@ class AgentRuntime:
             return AgentRunResult(None,"provider_failed",error_code=exc.code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         if platform_user_id is not None and config.platform_user_id != platform_user_id:
             return AgentRunResult(None,"provider_failed",error_code="agent_config_owner_mismatch", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
-        if not config.enabled:return AgentRunResult(None,"disabled",error_code="agent_disabled", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
+        # Debug is an explicitly invoked, isolated inspection workflow.  It
+        # must not require enabling the message-triggered Agent globally (and
+        # never creates a draft), while every non-debug runtime invocation
+        # remains fail-closed when the Agent is disabled.
+        if not config.enabled and not debug:
+            return AgentRunResult(None,"disabled",error_code="agent_disabled", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         credential = config.credential
         if credential is None:return AgentRunResult(None,"provider_failed",error_code="agent_no_active_credential", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
-        self._configure_product_service(config)
+        # New managed sources always go through the Router.  The narrow branch
+        # below exists only for pre-7B callers whose value object predates the
+        # explicit source field; persisted modern settings never take it.
+        has_source_field = hasattr(config, "active_product_source_id")
+        active_source_id = getattr(config, "active_product_source_id", None)
+        router = ProductSourceRouter(self.session, config.platform_user_id)
+        if active_source_id is not None:
+            self.product_service = router
         lock=AgentConversationLock(cookie_id,chat_id,item_id)
         try:
             if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
@@ -211,6 +232,10 @@ class AgentRuntime:
             existing=(await self.session.execute(select(AgentRun).where(AgentRun.idempotency_key==key))).scalar_one_or_none()
             if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
             run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=config.model,platform_user_id=config.platform_user_id,agent_settings_id=config.settings_id,settings_version=config.settings_version,credential_id=config.credential_id,credential_version=credential.credential_version,effective_prompt_hash=config.effective_prompt_hash,resolved_config_hash=config.resolved_config_hash,started_at=utc_now()); self.session.add(run); await self.session.flush()
+            source_snapshot = await router.snapshot() if active_source_id is not None else None
+            self._event_writer = ExecutionEventWriter(self.session, platform_user_id=config.platform_user_id, run_id=run.id, debug_session_id=chat_id if debug else None, config_snapshot_hash=config.resolved_config_hash, context_hash=None)
+            await self._event_writer.emit("request_received", status="success", summary={"run_source": run.run_source})
+            await self._event_writer.emit("user_scope_resolved", status="success", summary={"settings_version": config.settings_version, "credential_version": config.credential_version})
             message_row=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id,AgentConversationMessage.source_message_id==source_message_id))).scalar_one_or_none()
             if message_row is None:
                 self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
@@ -218,30 +243,43 @@ class AgentRuntime:
                 message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":config.effective_prompt}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
-            history_message_count=len(prior); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=config.product_intelligence_enabled); self._current_product_configured=config.product_intelligence_enabled; self._current_product_timeout_seconds=config.product_timeout_seconds; deadline=time.monotonic()+config.request_timeout_seconds
+            history_message_count=len(prior); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured); self._current_product_configured=product_configured; self._current_product_timeout_seconds=(router.source.timeout_seconds if router.source else config.product_timeout_seconds); deadline=time.monotonic()+config.request_timeout_seconds
             confirmed_user_messages=[x.content for x in prior if x.role == "user"]
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
             current_tool_summaries: list[dict[str, Any]] = []
             grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
             self._current_known_product_ids = known_product_ids
+            context = ContextBuilder.build(config=config, conversation_id=conv.id, account_id=cookie_id if not debug else None, item_id=item_id, debug_session_id=chat_id if debug else None, message_count=history_message_count, grounded_product_ids=known_product_ids, source=source_snapshot)
+            run.context_hash = context.hash
+            run.context_snapshot_json = context.snapshot()
+            self._event_writer.context_hash = context.hash
+            await self._event_writer.emit("configuration_resolved", status="success", summary={"settings_version": config.settings_version, "credential_version": config.credential_version, "allowed_tool_count": len(allowed), "source_id": source_snapshot.source_id if source_snapshot else None, "source_version": source_snapshot.version if source_snapshot else None, "source_hash": source_snapshot.config_hash if source_snapshot else None})
+            await self._event_writer.emit("context_built", status="success", summary={"message_window_count": context.message_window_count, "token_budget": context.token_budget, "allowed_tool_count": len(allowed), "source_id": source_snapshot.source_id if source_snapshot else None})
             grounding_context = self._grounding_context_instruction(historical_tool_summaries)
             if grounding_context:
                 messages.append({"role": "system", "content": grounding_context})
             max_tool_rounds = config.max_tool_rounds
             final_reply_retry = False
+            tool_round_completed = False
             # 预留一次禁工具的输出纠正机会；模型候选不合规时不应靠放宽
             # 校验来“修复”，也不应再次执行商品工具。
             for round_no in range(max_tool_rounds + 2):
                 if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
                 message = {}; usage = {}; http_status = None; error = None; started = utc_now(); latency = 0
-                for provider_attempt in range(2):
-                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=bool(allowed) and round_no < max_tool_rounds and not final_reply_retry,allowed_tools=allowed); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
+                request_tools = bool(allowed) and round_no < max_tool_rounds and not final_reply_retry and not tool_round_completed
+                # Phase is determined before the request.  A failed decision
+                # must never be projected as a final generation just because
+                # it naturally has no returned tool calls.
+                phase = "output_correction" if final_reply_retry else ("decision" if request_tools else "final_generation")
+                start_event = "provider_decision_started" if phase == "decision" else "provider_final_started"
+                completed_event = "provider_decision_completed" if phase == "decision" else "provider_final_completed"
+                for provider_attempt in range(1, 3):
+                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "attempt": provider_attempt, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat"}, started_at=utc_now())
+                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=request_tools,allowed_tools=allowed); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                     calls = message.get("tool_calls") or []
-                    # phase describes the business step only. request_type and run_source
-                    # retain the debug/manual invocation context separately.
-                    phase = "retry" if provider_attempt else ("output_correction" if final_reply_retry else ("decision" if calls else "final_generation"))
-                    await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(calls),phase=phase)
-                    if error not in {"PROVIDER_TIMEOUT", "PROVIDER_REQUEST_FAILED"} or provider_attempt or time.monotonic() > deadline:
+                    await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(calls),phase=phase,attempt=provider_attempt)
+                    await self._event_writer.emit(completed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "attempt": provider_attempt, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "prompt_tokens": int(usage.get("prompt_tokens") or 0), "completion_tokens": int(usage.get("completion_tokens") or 0), "total_tokens": int(usage.get("total_tokens") or 0)}, started_at=started, latency_ms=latency, error_code=error)
+                    if not self._provider_error_retryable(error) or provider_attempt == 2 or time.monotonic() > deadline:
                         break
                 if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
@@ -254,16 +292,23 @@ class AgentRuntime:
                             grounded_tool_summaries=grounded_tool_summaries,
                         )
                     except ChatReplyValidationError as exc:
+                        await self._event_writer.emit(
+                            "validation_completed", status="failed",
+                            summary={"validation": "failed", "validation_code": exc.code},
+                            error_code="output_validation_failed",
+                        )
                         if final_reply_retry:
                             run.status="validation_failed";run.error_code="output_validation_failed";break
                         final_reply_retry = True
                         messages.append({"role": "system", "content": (
                             "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
-                            "不得承诺实时库存、一定有货、保证有货、价格或发货；价格仅称参考价格，"
-                            "数量仅称系统记录数量，均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。不得调用工具。"
+                            "不得承诺实时库存、一定有货、保证有货、价格、库存数字或发货；不得提及商品 ID、内部字段或实现说明；"
+                            "可用性和发货均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。不得调用工具。"
                         )})
                         continue
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
+                    await self._event_writer.emit("validation_completed", status="success", summary={"validation": "passed"})
+                    await self._event_writer.emit("final_answer_ready", status="success", summary={"final_answer_length": len(text)})
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
                 # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
@@ -271,7 +316,9 @@ class AgentRuntime:
                     run.status="validation_failed";run.error_code="max_rounds_exceeded";break
                 messages.append({"role":"assistant","content":message.get("content") or "","tool_calls":calls})
                 for call in calls:
-                    name=(call.get("function") or {}).get("name",""); raw=(call.get("function") or {}).get("arguments","")
+                    provider_name=(call.get("function") or {}).get("name","")
+                    name=self.tool_registry.stable_name_from_provider(provider_name)
+                    raw=(call.get("function") or {}).get("arguments","")
                     try: args=json.loads(raw) if isinstance(raw,str) else raw
                     except Exception: args={}; result,ok,code,summary=({"error_code":"tool_argument_invalid"},False,"tool_argument_invalid",{"result_count":0,"error_code":"tool_argument_invalid"})
                     else:
@@ -298,8 +345,11 @@ class AgentRuntime:
                     if not ok:
                         run.status="tool_failed";run.error_code=code;break
                 if run.status == "tool_failed": break
+                tool_round_completed = True
                 messages.append({"role":"system","content":final_reply_instruction(current_tool_summaries, grounded_tool_summaries=grounded_tool_summaries)})
             else: run.status="validation_failed";run.error_code="max_rounds_exceeded"
             if run.status=="running":run.status="validation_failed";run.error_code="max_rounds_exceeded"
+            if run.status not in {"generated", "draft_pending"}:
+                await self._event_writer.emit("run_failed", status="failed", summary={"error": run.error_code or "run_failed"}, error_code=run.error_code)
             run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))
         finally: await lock.release()

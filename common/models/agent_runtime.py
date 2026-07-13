@@ -50,6 +50,8 @@ class AgentRun(Base):
     credential_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     effective_prompt_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     resolved_config_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    context_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    context_snapshot_json: Mapped[dict | None] = mapped_column(JSON)
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     credential_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     provider_call_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -78,6 +80,32 @@ class AgentToolCall(Base):
     success: Mapped[bool] = mapped_column(Boolean, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(120))
     latency_ms: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AgentExecutionEvent(Base):
+    """Append-only, privacy-safe runtime trace.  Never stores prompts or raw IO."""
+    __tablename__ = "xy_agent_execution_events"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uk_agent_execution_event_sequence"),
+        Index("idx_aee_run_sequence", "run_id", "sequence"),
+        Index("idx_aee_platform_created", "platform_user_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    platform_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    debug_session_id: Mapped[str | None] = mapped_column(String(128))
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    phase: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    safe_summary_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    config_snapshot_hash: Mapped[str | None] = mapped_column(String(64))
+    context_hash: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    latency_ms: Mapped[int | None] = mapped_column(BigInteger)
+    error_code: Mapped[str | None] = mapped_column(String(120))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

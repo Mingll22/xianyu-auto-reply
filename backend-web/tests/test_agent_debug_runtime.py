@@ -148,6 +148,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
     assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]
     assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "final_generation"]
+    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 1]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
 
 
@@ -176,7 +177,8 @@ async def test_transient_provider_failure_records_retry_phase(monkeypatch):
 
     assert result.status == "draft_pending"
     assert result.provider_call_count == 2
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["final_generation", "retry"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "decision"]
+    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -200,11 +202,11 @@ async def test_output_correction_phase_is_persisted(monkeypatch):
     result = await runtime.generate(platform_user_id=9, cookie_id="debug:9", chat_id="correction", buyer_id=None, item_id="", source_message_id="debug:correction", content="帮我查一下", force=True)
 
     assert result.status == "draft_pending"
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["final_generation", "output_correction"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "output_correction"]
 
 
 @pytest.mark.asyncio
-async def test_disabled_or_missing_active_credential_never_calls_provider(monkeypatch):
+async def test_disabled_message_runtime_or_missing_debug_credential_never_calls_provider(monkeypatch):
     session = _Session()
     runtime = AgentRuntime(session)
     called = False
@@ -219,7 +221,10 @@ async def test_disabled_or_missing_active_credential_never_calls_provider(monkey
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", disabled)
     monkeypatch.setattr(runtime, "_call_provider", provider)
-    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:disabled", content="hello", debug=True)
+    # The global enabled flag gates message-triggered runs only.  Explicit
+    # Debug runs are isolated and instead remain gated by the current user's
+    # active credential and their explicit tool/source configuration.
+    result = await runtime.generate(cookie_id="account:1", chat_id="conversation", buyer_id=None, item_id="", source_message_id="message:disabled", content="hello", debug=False)
     assert result.status == "disabled"
     assert called is False
 

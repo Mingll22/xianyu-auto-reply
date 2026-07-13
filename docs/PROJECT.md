@@ -9,22 +9,26 @@
 - `frontend/` 为 Vite/React 管理界面；`backend-web/` 提供 FastAPI 管理 API。
 - `common/` 承载共享模型、Agent Runtime、配置 Resolver 和商品服务 adapter。
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义、授权和调度。
+- 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
+- `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 
 ## 3. 当前范围与非目标
 
-当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约及 Debug 安全投影。
+当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、ContextEnvelope 和 Debug 安全执行轨迹。
 
-非目标包括启用 Product Intelligence、PricingPolicyEngine、真实 Agent Debug、创建 Draft 或发送。
+非目标包括自动启用 Product Intelligence、PricingPolicyEngine、DraftSendAdapter、真实闲鱼发送和自动回复。
 
 ## 4. 已实现能力
 
 - Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
+- Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；参数与响应字段映射均由服务端白名单复验，认证只使用部署拥有的 opaque credential reference。
+- 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
 - 上游商品适配分离为 raw adapter、内部事实、模型安全 DTO 和 Debug 安全 DTO；价格/成本/利润/库存数字/URL/原始响应不进入模型、摘要或 Debug。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
 
 ## 5. 当前阶段与路线
 
-当前阶段为 7B-0D Product Tool Contract + Tool Registry，阶段 7 尚未关闭。execution events、PricingPolicyEngine 与 DraftSendAdapter 均尚未实现。
+当前阶段为 7B Product Source、Context 与 Debug trace。PricingPolicyEngine 与 DraftSendAdapter 仍未实现；阶段 7 尚未关闭。
 
 ## 6. 关键工程约束
 
@@ -32,3 +36,5 @@
 - 工具调用只使用当前用户 Resolver 的配置；`allowed_tools_json` 为 `NULL` 或 `[]` 都表示拒绝全部工具，只有显式列出稳定工具名才授权。管理员未来启用商品服务时，必须显式保存所需的 `product.*` 工具名。
 - DB Tool Call 只保存安全输入/输出摘要；不保存 raw response 或内部价格。
 - 上游异常正文、URL、堆栈和数据库细节不得进入 API/Debug。
+- 商品源私网/本地地址默认拒绝，仅 development/test 的服务端精确 host:port allowlist 可例外；不允许前端绕过。
+- Execution Event 与 Context snapshot 只保存版本、hash、数量和安全 DTO，绝不保存完整 Prompt、reasoning_content、raw response 或凭据。

@@ -150,6 +150,7 @@ api_router.include_router(risk_control_logs.router, tags=["风控日志"])
 # 管理员功能
 api_router.include_router(admin.router, prefix="/admin", tags=["管理员功能"])
 api_router.include_router(agent.admin_settings_router, prefix="/admin")
+api_router.include_router(agent.product_sources_router, prefix="/admin")
 api_router.include_router(agent.admin_observability_router, prefix="/admin")
 api_router.include_router(agent.debug_router, prefix="/admin")
 api_router.include_router(cookies_refresh_logs.router, prefix="/admin", tags=["COOKIES刷新日志"])

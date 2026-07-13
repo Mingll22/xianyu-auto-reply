@@ -56,6 +56,16 @@ def test_registry_exposes_only_three_versioned_product_contracts():
         assert "reference_price" not in str(schema)
 
 
+def test_provider_names_are_safe_aliases_but_internal_contracts_stay_stable():
+    registry = ProductToolRegistry.default()
+    schemas = registry.provider_schemas({"product.list_categories", "product.search_products", "product.get_product_detail"})
+    assert {row["function"]["name"] for row in schemas} == {
+        "product_list_categories", "product_search_products", "product_get_product_detail",
+    }
+    assert registry.stable_name_from_provider("product_search_products") == "product.search_products"
+    assert registry.stable_name_from_provider("product.search_products") == "product.search_products"
+
+
 def test_authorized_names_fails_closed_for_null_empty_and_legacy_values():
     registry = ProductToolRegistry.default()
     assert registry.authorized_names(None, product_configured=True) == set()
