@@ -11,6 +11,7 @@ DEFAULT_ALLOWED_TOOLS = [
     "product.list_categories",
     "product.search_products",
     "product.get_product_detail",
+    "pricing.propose_quote",
 ]
 ALLOWED_TOOL_NAMES = set(DEFAULT_ALLOWED_TOOLS)
 

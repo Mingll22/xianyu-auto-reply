@@ -2,12 +2,14 @@ export const STABLE_PRODUCT_TOOL_NAMES = [
   'product.list_categories',
   'product.search_products',
   'product.get_product_detail',
+  'pricing.propose_quote',
 ] as const
 
 export const PRODUCT_TOOL_OPTIONS = [
   { value: 'product.list_categories', label: '读取商品分类' },
   { value: 'product.search_products', label: '搜索商品' },
   { value: 'product.get_product_detail', label: '读取商品详情' },
+  { value: 'pricing.propose_quote', label: '生成公开报价' },
 ] as const
 
 type PromptPolicySource = {

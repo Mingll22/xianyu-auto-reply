@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, JSON, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 from common.db.base_class import Base
 
@@ -52,6 +52,8 @@ class AgentRun(Base):
     resolved_config_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     context_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     context_snapshot_json: Mapped[dict | None] = mapped_column(JSON)
+    pricing_policy_version: Mapped[int | None] = mapped_column(BigInteger)
+    pricing_source_version: Mapped[int | None] = mapped_column(BigInteger)
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     credential_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     provider_call_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -125,6 +127,10 @@ class AgentReplyDraft(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     send_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    quote_id: Mapped[str | None] = mapped_column(String(128))
+    pricing_policy_version: Mapped[int | None] = mapped_column(Integer)
+    pricing_snapshot_hash: Mapped[str | None] = mapped_column(String(64))
+    price_validation_status: Mapped[str] = mapped_column(String(32), nullable=False, default="not_applicable")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

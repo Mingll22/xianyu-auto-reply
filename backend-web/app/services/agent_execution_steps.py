@@ -14,10 +14,10 @@ _PHASE_TITLES = {
     "health_check": "Provider 健康检查",
     "legacy_call": "历史 Provider 调用",
 }
-_TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth"})
+_TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth", "buyer_offer_fen", "quantity", "negotiation_stage"})
 _EVENT_TITLES = {
     "request_received": "收到调试请求", "user_scope_resolved": "用户作用域已解析", "configuration_resolved": "配置解析", "context_built": "Context Builder",
-    "provider_decision_started": "Provider 决策", "provider_decision_completed": "Provider 决策", "tool_started": "工具调用", "tool_completed": "工具调用",
+    "provider_decision_started": "Provider 决策", "provider_decision_completed": "Provider 决策", "tool_started": "工具调用", "tool_completed": "工具调用", "price_intent_detected": "价格意图检测", "quote_started": "报价决策", "quote_completed": "报价完成", "output_price_validation": "价格输出校验",
     "provider_final_started": "Provider 最终生成", "provider_final_completed": "Provider 最终生成", "validation_completed": "输出安全校验", "final_answer_ready": "最终回答", "run_failed": "Run 失败",
 }
 

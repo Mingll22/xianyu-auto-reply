@@ -28,6 +28,7 @@ from common.schemas.product_intelligence import (
     ProductSearchInput,
 )
 from common.services.product_intelligence_service import ProductIntelligenceError
+from common.agent.pricing import PRICING_ERROR_CODES, PricingError, PublicQuoteDTO
 
 
 PRODUCT_FORBIDDEN_FIELDS = frozenset({
@@ -55,6 +56,7 @@ _PROVIDER_TOOL_NAMES = {
     "product.list_categories": "product_list_categories",
     "product.search_products": "product_search_products",
     "product.get_product_detail": "product_get_product_detail",
+    "pricing.propose_quote": "pricing_propose_quote",
 }
 _STABLE_TOOL_NAMES_BY_PROVIDER = {provider: stable for stable, provider in _PROVIDER_TOOL_NAMES.items()}
 _HISTORICAL_TITLE_SENSITIVE = re.compile(
@@ -138,12 +140,24 @@ class ProductDetailInput(_ToolModel):
     product_id: str = Field(min_length=1, max_length=64)
 
 
+class ProposeQuoteInput(_ToolModel):
+    product_id: str = Field(min_length=1, max_length=64)
+    buyer_offer_fen: int | None = Field(default=None, ge=0)
+    quantity: int = Field(ge=1, le=100)
+    negotiation_stage: str = Field(pattern="^(initial|counter|final)$")
+
+
 @dataclass(frozen=True)
 class ProductToolContext:
     product_service: Any | None
     product_configured: bool
     known_product_ids: set[str]
     timeout_seconds: int = 8
+    pricing_engine: Any | None = None
+    platform_user_id: int | None = None
+    conversation_id: int | None = None
+    debug_session_id: str | None = None
+    run_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -278,6 +292,20 @@ async def _get_product_detail(context: ProductToolContext, data: BaseModel) -> d
     return {"item": _safe_detail(await context.product_service.product(values.product_id))}
 
 
+async def _propose_quote(context: ProductToolContext, data: BaseModel) -> dict[str, Any]:
+    values = ProposeQuoteInput.model_validate(data)
+    if context.pricing_engine is None or context.platform_user_id is None:
+        raise PricingError("pricing_not_configured")
+    quote = await context.pricing_engine.quote(
+        platform_user_id=context.platform_user_id, conversation_id=context.conversation_id,
+        debug_session_id=context.debug_session_id, run_id=context.run_id,
+        product_id=values.product_id, buyer_offer_fen=values.buyer_offer_fen,
+        quantity=values.quantity, negotiation_stage=values.negotiation_stage,
+        grounded_product_ids=context.known_product_ids,
+    )
+    return quote.model_dump(mode="json")
+
+
 class ProductToolRegistry:
     def __init__(self, definitions: Iterable[ProductToolDefinition]):
         definitions = tuple(definitions)
@@ -292,6 +320,7 @@ class ProductToolRegistry:
             ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
             ProductToolDefinition("product.search_products", "v1", "安全搜索当前用户已配置商品库；不返回价格、库存数字或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 10, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
             ProductToolDefinition("product.get_product_detail", "v1", "仅查询当前会话已搜索到且未过期的商品 ID。", ProductDetailInput, ModelSafeProductDetailResponse, 8, 1, _ERROR_CODES, "current_user.product_intelligence_enabled", _get_product_detail, (*product_fields, "specification"), (*product_fields, "specification")),
+            ProductToolDefinition("pricing.propose_quote", "v1", "根据当前用户策略为已验证商品生成公开报价；不得自行计算或改写价格。", ProposeQuoteInput, PublicQuoteDTO, 8, 1, PRICING_ERROR_CODES, "current_user.product_intelligence_enabled_and_pricing_enabled", _propose_quote, ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"), ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")),
         ))
 
     def definitions(self) -> tuple[ProductToolDefinition, ...]: return tuple(self._definitions.values())
@@ -324,12 +353,17 @@ class ProductToolRegistry:
             async with asyncio.timeout(timeout_seconds):
                 payload = await definition.handler(context, data)
             payload = definition.output_model.model_validate(payload).model_dump() if definition.output_model else payload
-            assert_safe_product_payload(payload)
-            return ToolDispatchResult(payload, True, None, arguments_summary, _result_summary(payload))
+            if not name.startswith("pricing."):
+                assert_safe_product_payload(payload)
+            summary = ({key: payload.get(key) for key in ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")} if name.startswith("pricing.") else _result_summary(payload))
+            return ToolDispatchResult(payload, True, None, arguments_summary, summary)
         except TimeoutError:
             return ToolDispatchResult({"error_code": "product_timeout"}, False, "product_timeout", arguments_summary, {"result_count": 0, "error_code": "product_timeout"})
         except ProductIntelligenceError as exc:
             code = exc.code if exc.code in _ERROR_CODES else "product_unavailable"
+            return ToolDispatchResult({"error_code": code}, False, code, arguments_summary, {"result_count": 0, "error_code": code})
+        except PricingError as exc:
+            code = exc.code if exc.code in PRICING_ERROR_CODES else "price_manual_review_required"
             return ToolDispatchResult({"error_code": code}, False, code, arguments_summary, {"result_count": 0, "error_code": code})
         except (ValueError, TypeError):
             return ToolDispatchResult({"error_code": "product_schema_invalid"}, False, "product_schema_invalid", arguments_summary, {"result_count": 0, "error_code": "product_schema_invalid"})

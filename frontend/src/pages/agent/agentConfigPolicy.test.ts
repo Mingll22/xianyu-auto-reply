@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { buildPromptPolicyUpdate, createPromptPolicyValues, PRODUCT_TOOL_OPTIONS, productToolAuthorizationState, STABLE_PRODUCT_TOOL_NAMES } from './agentConfigPolicy'
 
-const stable = ['product.list_categories', 'product.search_products', 'product.get_product_detail']
+const stable = ['product.list_categories', 'product.search_products', 'product.get_product_detail', 'pricing.propose_quote']
 
 describe('Agent 配置的稳定 Product Tool ID', () => {
-  it('只将三个稳定 ID 作为可授权工具', () => {
+  it('只将固定稳定 ID 作为可授权工具', () => {
     expect(STABLE_PRODUCT_TOOL_NAMES).toEqual(stable)
     expect(PRODUCT_TOOL_OPTIONS.map(tool => tool.value)).toEqual(stable)
-    expect(PRODUCT_TOOL_OPTIONS.map(tool => tool.label)).toEqual(['读取商品分类', '搜索商品', '读取商品详情'])
+    expect(PRODUCT_TOOL_OPTIONS.map(tool => tool.label)).toEqual(['读取商品分类', '搜索商品', '读取商品详情', '生成公开报价'])
     expect(createPromptPolicyValues({ allowed_tools: ['search_products', 'product.search_products', 'get_product_detail'] }).allowed_tools).toEqual(['product.search_products'])
   })
 

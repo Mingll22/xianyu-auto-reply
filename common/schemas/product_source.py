@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from common.services.product_source_router import AUTH_TYPES, validate_endpoint_path, validate_source_mapping
+from common.services.product_source_router import AUTH_TYPES, validate_endpoint_path, validate_source_mapping, validate_protected_price_mapping
 
 
 class ProductSourceInput(BaseModel):
@@ -16,6 +16,7 @@ class ProductSourceInput(BaseModel):
     detail_endpoint: str = "/api/products/{product_id}"
     parameter_mapping_json: dict = Field(default_factory=dict)
     response_mapping_json: dict = Field(default_factory=dict)
+    protected_price_mapping_json: dict = Field(default_factory=dict)
     authentication_type: Literal["none", "bearer_token_reference", "api_key_header_reference"] = "none"
     credential_reference: str | None = Field(default=None, max_length=160)
     timeout_seconds: int = Field(default=8, ge=1, le=30)
@@ -40,6 +41,7 @@ class ProductSourceInput(BaseModel):
 
     def model_post_init(self, __context) -> None:
         validate_source_mapping(self.parameter_mapping_json, self.response_mapping_json)
+        validate_protected_price_mapping(self.protected_price_mapping_json)
 
 
 class ProductSourceUpdate(ProductSourceInput):
@@ -60,6 +62,7 @@ class ProductSourceResponse(BaseModel):
     detail_endpoint: str
     parameter_mapping_json: dict
     response_mapping_json: dict
+    protected_price_mapping_json: dict
     authentication_type: str
     credential_configured: bool
     timeout_seconds: int
@@ -71,6 +74,6 @@ class ProductSourceResponse(BaseModel):
 
 
 class ProductSourceTestRequest(BaseModel):
-    capability: Literal["connection", "categories", "search", "detail"] = "connection"
+    capability: Literal["connection", "categories", "search", "detail", "protected_price"] = "connection"
     query: str = Field(default="fixture", max_length=100)
     product_id: str = Field(default="fixture-racket-1", max_length=64)

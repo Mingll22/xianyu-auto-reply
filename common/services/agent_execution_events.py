@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.models import AgentExecutionEvent
 
-_SAFE_KEYS = frozenset({"message_window_count", "settings_version", "credential_version", "allowed_tool_count", "source_id", "source_version", "source_hash", "result_count", "tool_name", "arguments", "products", "provider_call_index", "attempt", "model", "request_schema", "response_schema", "token_budget", "prompt_tokens", "completion_tokens", "total_tokens", "validation", "validation_code", "final_answer_length", "error", "run_source"})
+_SAFE_KEYS = frozenset({"message_window_count", "settings_version", "credential_version", "allowed_tool_count", "source_id", "source_version", "source_hash", "result_count", "tool_name", "arguments", "products", "provider_call_index", "attempt", "model", "request_schema", "response_schema", "token_budget", "prompt_tokens", "completion_tokens", "total_tokens", "validation", "validation_code", "final_answer_length", "error", "run_source", "quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"})
 
 
 def safe_event_summary(value: dict[str, Any] | None) -> dict[str, Any]:

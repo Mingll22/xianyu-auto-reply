@@ -229,9 +229,9 @@ export interface DebugSession {
   total_messages:number
   runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
 }
-export interface PromptPreview { platform_prompt:string; effective_prompt:string }
-export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
-export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
+export interface PromptPreview { platform_prompt_version:string; effective_prompt_hash:string; settings_version:number; business_prompt_length:number; safe_summary:string }
+export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
+export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
 export interface LegacyConfigSummary {
   legacy_global_settings_exists: boolean
@@ -256,7 +256,11 @@ export const activateProductSource = (id:number) => post<ProductSource>(`/api/v1
 export const enableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/enable`)
 export const disableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/disable`)
 export const deleteProductSource = (id:number) => import('@/utils/request').then(({del}) => del<void>(`/api/v1/admin/agent-product-sources/${id}`))
-export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail') => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability })
+export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail'|'protected_price') => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability })
+export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY'; min_gross_margin_bps:number; min_absolute_profit_fen:number; initial_target_margin_bps:number; counter_target_margin_bps:number; final_target_margin_bps:number; quote_ttl_seconds:number; price_freshness_seconds:number; max_quantity:number; version:number; created_at:string; updated_at:string }
+export type PricingPolicyInput = Omit<PricingPolicy, 'id'|'platform_user_id'|'version'|'created_at'|'updated_at'>
+export const getPricingPolicy = () => get<PricingPolicy | null>('/api/v1/admin/agent-pricing/policy')
+export const updatePricingPolicy = (payload:PricingPolicyInput) => put<PricingPolicy>('/api/v1/admin/agent-pricing/policy', payload)
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
 export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)

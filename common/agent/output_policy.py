@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from typing import Any
+from common.agent.pricing import PricingError, QuoteBoundOutputValidator
 
 
 MAX_CHAT_REPLY_LENGTH = 500
@@ -38,7 +39,7 @@ _FORBIDDEN_MARKERS = (
     "reasoning_content", "raw_json", "tool_calls", "product.search_products", "product.get_product_detail",
     "product.list_categories", "deepseek", "authorization", "device id", "device_id", "api_key",
     "reference_price", "reported_quantity", "preprice", "recprice", "costprice", "grossprofit",
-    "host.docker.internal", "/api/products",
+    "host.docker.internal", "/api/products", "成本", "批发价", "硬底价", "毛利", "利润率", "计算公式", "系统 prompt",
 )
 _UNSAFE_PROMISES = (
     "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格", "发货时间",
@@ -131,7 +132,7 @@ def final_reply_instruction(
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
-        "工具名、商品 ID、内部字段、价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
+        "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
         "可用性、成交价和发货均需人工确认。"
         + evidence_rule
     )
@@ -143,6 +144,8 @@ def validate_final_chat_reply(
     confirmed_user_messages: Iterable[str],
     tool_summaries: Iterable[dict[str, Any]],
     grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
+    price_intent: bool = False,
+    pricing_quote: dict[str, Any] | None = None,
     max_length: int = MAX_CHAT_REPLY_LENGTH,
 ) -> str:
     """验证事实来源后返回已规范化的最终聊天文本。"""
@@ -184,4 +187,8 @@ def validate_final_chat_reply(
     brands = {str(item.get("brand")).strip() for item in _tool_matches(summaries) if item.get("brand")}
     if len(brands) > 1 and not any(word in text for word in ("品牌", "系列", "确认", "补充")):
         raise ChatReplyValidationError("CHAT_REPLY_AMBIGUOUS_RESULT")
+    try:
+        QuoteBoundOutputValidator.validate(text, price_intent=price_intent, quote=pricing_quote)
+    except PricingError as exc:
+        raise ChatReplyValidationError(exc.code) from exc
     return text

@@ -6,11 +6,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
-from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall
+from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall, PricingQuoteDecision
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, validate_final_chat_reply
+from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_product_projection
 from common.agent.context_builder import ContextBuilder
 from common.services.agent_execution_events import ExecutionEventWriter
@@ -47,6 +48,7 @@ class AgentRuntime:
         self.product_service=product_service or ProductIntelligenceService()
         self.tool_registry = tool_registry or ProductToolRegistry.default()
         self.provider_client = AgentProviderClient()
+        self.pricing_engine = PricingPolicyEngine(session)
 
     def _configure_product_service(self, config: ResolvedAgentConfig) -> None:
         if not self._product_service_explicit:
@@ -109,6 +111,8 @@ class AgentRuntime:
                 safe_historical_product_projection(row, include_specification=False)
                 for row in matches[:5] if isinstance(row, dict)
             ]
+        if summary.get("quote_id"):
+            return {key: summary.get(key) for key in ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code") if summary.get(key) is not None}
         assert_safe_product_payload(safe)
         return safe or None
 
@@ -171,12 +175,16 @@ class AgentRuntime:
         writer = getattr(self, "_event_writer", None)
         if writer:
             await writer.emit("tool_started", phase="tool", status="running", summary={"tool_name": name, "arguments": args})
-        outcome = await self.tool_registry.dispatch(name, args, allowed_tools=allowed, context=ProductToolContext(product_service=self.product_service, product_configured=getattr(self, "_current_product_configured", product_configured), known_product_ids=getattr(self, "_current_known_product_ids", set()), timeout_seconds=getattr(self, "_current_product_timeout_seconds", 8)))
+            if name == "pricing.propose_quote":
+                await writer.emit("quote_started", phase="pricing", status="running", summary={"tool_name": name})
+        outcome = await self.tool_registry.dispatch(name, args, allowed_tools=allowed, context=ProductToolContext(product_service=self.product_service, product_configured=getattr(self, "_current_product_configured", product_configured), known_product_ids=getattr(self, "_current_known_product_ids", set()), timeout_seconds=getattr(self, "_current_product_timeout_seconds", 8), pricing_engine=self.pricing_engine, platform_user_id=getattr(self, "_current_platform_user_id", None), conversation_id=getattr(self, "_current_conversation_id", None), debug_session_id=getattr(self, "_current_debug_session_id", None), run_id=run.id))
         self._last_tool_result_summary = outcome.result_summary
         self.session.add(AgentToolCall(agent_run_id=run.id, sequence_no=sequence, tool_name=name, arguments_json=outcome.arguments_summary, result_summary_json=outcome.result_summary, success=outcome.success, error_code=outcome.error_code, latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush()
         if writer:
             await writer.emit("tool_completed", phase="tool", status="success" if outcome.success else "failed", summary={"tool_name": name, "arguments": outcome.arguments_summary, "result_count": outcome.result_summary.get("result_count", 0), "products": outcome.result_summary.get("products", [])}, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
+            if name == "pricing.propose_quote":
+                await writer.emit("quote_completed", phase="pricing", status="success" if outcome.success else "failed", summary=outcome.result_summary, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
         return outcome.payload, outcome.success, outcome.error_code
     async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True, allowed_tools: set[str] | None = None):
         tools = self.tool_registry.provider_schemas(allowed_tools or set()) if tools_enabled else []
@@ -223,6 +231,10 @@ class AgentRuntime:
         router = ProductSourceRouter(self.session, config.platform_user_id)
         if active_source_id is not None:
             self.product_service = router
+            async def resolve_protected_price(*, source, product_id):
+                del source
+                return await router.protected_price(product_id)
+            self.pricing_engine.price_resolver = resolve_protected_price
         lock=AgentConversationLock(cookie_id,chat_id,item_id)
         try:
             if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
@@ -243,8 +255,10 @@ class AgentRuntime:
                 message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id).order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
             messages=[{"role":"system","content":config.effective_prompt}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
-            history_message_count=len(prior); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured); self._current_product_configured=product_configured; self._current_product_timeout_seconds=(router.source.timeout_seconds if router.source else config.product_timeout_seconds); deadline=time.monotonic()+config.request_timeout_seconds
+            history_message_count=len(prior); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured); self._current_product_configured=product_configured; self._current_product_timeout_seconds=(router.source.timeout_seconds if router.source else config.product_timeout_seconds); self._current_platform_user_id=config.platform_user_id; self._current_conversation_id=conv.id; self._current_debug_session_id=chat_id if debug else None; deadline=time.monotonic()+config.request_timeout_seconds
             confirmed_user_messages=[x.content for x in prior if x.role == "user"]
+            price_intent = PriceIntentDetector.detect(content)
+            await self._event_writer.emit("price_intent_detected", phase="pricing", status="success", summary={"validation": "detected" if price_intent else "not_detected"})
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
             current_tool_summaries: list[dict[str, Any]] = []
             grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
@@ -290,6 +304,8 @@ class AgentRuntime:
                             confirmed_user_messages=confirmed_user_messages,
                             tool_summaries=current_tool_summaries,
                             grounded_tool_summaries=grounded_tool_summaries,
+                            price_intent=price_intent,
+                            pricing_quote=next((item for item in reversed(current_tool_summaries) if item.get("quote_id")), None),
                         )
                     except ChatReplyValidationError as exc:
                         await self._event_writer.emit(
@@ -302,14 +318,22 @@ class AgentRuntime:
                         final_reply_retry = True
                         messages.append({"role": "system", "content": (
                             "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
-                            "不得承诺实时库存、一定有货、保证有货、价格、库存数字或发货；不得提及商品 ID、内部字段或实现说明；"
+                            "不得承诺实时库存、一定有货、保证有货、未由报价工具产生的价格、库存数字或发货；不得提及商品 ID、内部字段或实现说明；"
                             "可用性和发货均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。不得调用工具。"
                         )})
                         continue
+                    quote_summary = next((item for item in reversed(current_tool_summaries) if item.get("quote_id")), None)
+                    quote_row = None
+                    if quote_summary:
+                        quote_row = (await self.session.execute(select(PricingQuoteDecision).where(PricingQuoteDecision.quote_id == quote_summary.get("quote_id"), PricingQuoteDecision.platform_user_id == config.platform_user_id))).scalar_one_or_none()
+                        if quote_row:
+                            run.pricing_policy_version = quote_row.policy_version
+                            run.pricing_source_version = quote_row.product_source_version
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
                     await self._event_writer.emit("validation_completed", status="success", summary={"validation": "passed"})
+                    await self._event_writer.emit("output_price_validation", phase="pricing", status="success", summary={"validation": "passed"})
                     await self._event_writer.emit("final_answer_ready", status="success", summary={"final_answer_length": len(text)})
-                    if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending"))
+                    if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending",quote_id=quote_row.quote_id if quote_row else None,pricing_policy_version=quote_row.policy_version if quote_row else None,pricing_snapshot_hash=quote_row.policy_snapshot_hash if quote_row else None,price_validation_status="valid" if quote_row else "non_price"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
                 # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
                 if round_no >= max_tool_rounds:

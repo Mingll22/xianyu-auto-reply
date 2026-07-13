@@ -32,6 +32,7 @@ SAFE_PRODUCT_FIELDS = frozenset({
     "specification", "image_available", "availability_state", "updated_at",
 })
 SAFE_CATEGORY_FIELDS = frozenset({"category_id", "name", "path", "parent_id", "level"})
+PROTECTED_PRICE_FIELDS = frozenset({"cost_price", "wholesale_price", "recommended_retail_price", "minimum_sale_price"})
 FORBIDDEN_FIELD_MARKERS = ("price", "cost", "profit", "margin", "supplier", "raw", "cookie", "token", "secret", "remark")
 INPUT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "offset", "product_id"})
 AUTH_TYPES = frozenset({"none", "bearer_token_reference", "api_key_header_reference"})
@@ -106,12 +107,28 @@ def validate_source_mapping(parameter_mapping: object, response_mapping: object)
     return normalized_parameters, normalized_responses
 
 
+def validate_protected_price_mapping(value: object) -> dict[str, str]:
+    mapping = value if isinstance(value, dict) else {}
+    if not mapping:
+        return {}
+    unknown = set(mapping) - PROTECTED_PRICE_FIELDS
+    if unknown or "cost_price" not in mapping:
+        raise ProductSourceError("source_mapping_invalid")
+    result: dict[str, str] = {}
+    for target, path in mapping.items():
+        if not isinstance(path, str) or not path.strip() or any(token in path.casefold() for token in ("raw", "secret", "token", "cookie")):
+            raise ProductSourceError("source_mapping_invalid")
+        result[target] = path.strip()
+    return result
+
+
 def source_config_hash(source: AgentProductSource) -> str:
     public = {
         "id": source.id, "version": source.version, "type": source.source_type,
         "base_url": source.base_url, "enabled": bool(source.enabled),
         "endpoints": [source.categories_endpoint, source.search_endpoint, source.detail_endpoint],
         "parameters": source.parameter_mapping_json, "responses": source.response_mapping_json,
+        "protected_prices": getattr(source, "protected_price_mapping_json", {}) or {},
         "authentication_type": source.authentication_type, "timeout_seconds": source.timeout_seconds,
     }
     return hashlib.sha256(json.dumps(public, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -308,6 +325,30 @@ class ProductSourceRouter:
         if not rows:
             raise ProductSourceError("source_schema_invalid")
         return rows[0]
+
+    async def protected_price(self, product_id: str) -> dict[str, Any]:
+        """Resolve only the server-side cost mapping; never return raw response."""
+        source = self.source or await self.resolve()
+        mapping = validate_protected_price_mapping(
+            getattr(source, "protected_price_mapping_json", {}) or {}
+        )
+        raw, _, _ = await self._request("detail", {"product_id": product_id})
+        _, response_mappings = validate_source_mapping(source.parameter_mapping_json, source.response_mapping_json)
+        entries = _walk_path(raw, response_mappings["detail"]["items_path"])
+        entry = entries[0] if isinstance(entries, list) and entries else entries if isinstance(entries, dict) else None
+        if not isinstance(entry, dict):
+            raise ProductSourceError("source_schema_invalid")
+        def walk(value: Any, path: str) -> Any:
+            node = value
+            for part in [piece for piece in path.split(".") if piece]:
+                if not isinstance(node, dict):
+                    return None
+                node = node.get(part)
+            return node
+        cost = walk(entry, mapping["cost_price"])
+        freshness = walk(entry, response_mappings["detail"]["fields"].get("updated_at", ""))
+        from common.agent.pricing import parse_fen
+        return {"cost_price_fen": parse_fen(cost), "freshness_at": freshness}
 
     async def _products_from(self, capability: str, raw: Any, limit: int) -> list[InternalProductFacts]:
         source = self.source or await self.resolve()

@@ -33,13 +33,15 @@ from common.agent.prompts import PLATFORM_SAFETY_PROMPT
 from common.agent.product_tools import safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.runtime import AgentRuntime
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
-from common.models import AgentConversation, AgentConversationMessage
+from common.models import AgentConversation, AgentConversationMessage, PricingPolicySettings
 from pydantic import BaseModel, Field
 import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
-from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash
+from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash, validate_protected_price_mapping
+from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
+from common.agent.pricing import validate_policy_values
 from common.services.agent_provider_client import AgentProviderClient
 from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
@@ -48,6 +50,7 @@ admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Age
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
 debug_router = APIRouter(prefix="/agent-debug", tags=["Agent调试台"])
 product_sources_router = APIRouter(prefix="/agent-product-sources", tags=["Agent商品数据源"])
+pricing_router = APIRouter(prefix="/agent-pricing", tags=["Agent价格策略"])
 
 
 def _fixture_enabled() -> bool:
@@ -55,12 +58,43 @@ def _fixture_enabled() -> bool:
     return (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "").casefold() in {"development", "dev", "test", "testing"}
 
 
+def _pricing_response(row: PricingPolicySettings | None) -> PricingPolicyResponse | None:
+    if row is None:
+        return None
+    return PricingPolicyResponse.model_validate(row, from_attributes=True)
+
+
+@pricing_router.get("/policy", response_model=PricingPolicyResponse | None)
+async def get_pricing_policy(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    row = (await session.execute(select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == current.id))).scalar_one_or_none()
+    return _pricing_response(row)
+
+
+@pricing_router.put("/policy", response_model=PricingPolicyResponse)
+async def update_pricing_policy(payload: PricingPolicyInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    row = (await session.execute(select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == current.id))).scalar_one_or_none()
+    if row is None:
+        row = PricingPolicySettings(platform_user_id=current.id, **payload.model_dump())
+        session.add(row)
+    else:
+        for key, value in payload.model_dump().items():
+            setattr(row, key, value)
+        row.version += 1
+    try:
+        validate_policy_values(row)
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(422, "pricing_policy_invalid") from exc
+    await session.commit(); await session.refresh(row)
+    return _pricing_response(row)
+
+
 def _fixture_catalog_products() -> list[dict]:
     # Deliberately synthetic and price-free.  It is only an adapter test
     # target, never a Product Intelligence fallback.
     return [
-        {"id": "fixture-racket-1", "title": "演示网球拍 控制型100", "brand": "演示品牌", "sku": "控制型100", "category_id": "tennis", "category_path": "运动/网球", "specification": "100平方英寸演示款", "image": True, "availability": True, "updated_at": "2026-07-13T00:00:00Z"},
-        {"id": "fixture-racket-2", "title": "演示网球拍 旋转型98", "brand": "演示品牌", "sku": "旋转型98", "category_id": "tennis", "category_path": "运动/网球", "specification": "98平方英寸演示款", "image": False, "availability": True, "updated_at": "2026-07-13T00:00:00Z"},
+        {"id": "fixture-racket-1", "title": "演示网球拍 控制型100", "brand": "演示品牌", "sku": "控制型100", "category_id": "tennis", "category_path": "运动/网球", "specification": "100平方英寸演示款", "image": True, "availability": True, "updated_at": "2026-07-14T00:00:00Z"},
+        {"id": "fixture-racket-2", "title": "演示网球拍 旋转型98", "brand": "演示品牌", "sku": "旋转型98", "category_id": "tennis", "category_path": "运动/网球", "specification": "98平方英寸演示款", "image": False, "availability": True, "updated_at": "2026-07-14T00:00:00Z"},
     ]
 
 
@@ -89,7 +123,10 @@ async def fixture_product_detail(product_id: str) -> dict:
         raise HTTPException(404, "not_found")
     for row in _fixture_catalog_products():
         if row["id"] == product_id:
-            return {"data": row}
+            # The private field exists only in the development server-to-server
+            # fixture response and is consumed by ProductSourceRouter; it is
+            # never returned by a managed source API or Debug projection.
+            return {"data": {**row, "internal": {"cost_fen": 10_000}}}
     raise HTTPException(404, "fixture_product_not_found")
 
 
@@ -110,7 +147,7 @@ def _product_source_response(source: AgentProductSource, *, active_id: int | Non
         enabled=source.enabled, active=source.id == active_id, version=source.version,
         categories_endpoint=source.categories_endpoint, search_endpoint=source.search_endpoint,
         detail_endpoint=source.detail_endpoint, parameter_mapping_json=source.parameter_mapping_json or {},
-        response_mapping_json=source.response_mapping_json or {}, authentication_type=source.authentication_type,
+        response_mapping_json=source.response_mapping_json or {}, protected_price_mapping_json=source.protected_price_mapping_json or {}, authentication_type=source.authentication_type,
         credential_configured=bool(source.credential_reference), timeout_seconds=source.timeout_seconds,
         last_test_status=source.last_test_status, last_test_error_code=source.last_test_error_code,
         last_tested_at=source.last_tested_at, created_at=source.created_at, updated_at=source.updated_at,
@@ -135,6 +172,10 @@ async def list_product_sources(current: User = Depends(deps.get_current_active_u
 async def create_product_source(payload: ProductSourceInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
     if payload.authentication_type != "none" and not payload.credential_reference:
         raise HTTPException(422, "source_auth_failed")
+    try:
+        validate_protected_price_mapping(payload.protected_price_mapping_json)
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code)
     source = AgentProductSource(platform_user_id=current.id, **payload.model_dump())
     session.add(source)
     await session.flush()
@@ -153,6 +194,10 @@ async def get_product_source(source_id: int, current: User = Depends(deps.get_cu
 @product_sources_router.put("/{source_id}", response_model=ProductSourceResponse)
 async def update_product_source(source_id: int, payload: ProductSourceInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
     source = await _owned_product_source(session, source_id, current.id)
+    try:
+        validate_protected_price_mapping(payload.protected_price_mapping_json)
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code)
     setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
     for key, value in payload.model_dump().items():
         # Editing never returns a reference to the browser.  A blank field
@@ -232,8 +277,12 @@ async def test_product_source(source_id: int, payload: ProductSourceTestRequest,
         elif payload.capability == "search":
             from common.schemas.product_intelligence import ProductSearchInput
             rows, _ = await router.search_page(ProductSearchInput(query=payload.query, limit=3)); result_count = len(rows); sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at} for row in rows]
-        else:
+        elif payload.capability == "detail":
             row = await router.product(payload.product_id); result_count = 1; sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "specification": row.specification, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at}]
+        else:
+            protected = await router.protected_price(payload.product_id)
+            result_count = 1
+            sample = [{"protected_price_mapping_configured": True, "cost_price_present": bool(protected.get("cost_price_fen")), "cost_price_valid": isinstance(protected.get("cost_price_fen"), int), "freshness_at": protected.get("freshness_at")}]
     except ProductSourceError as exc:
         status, error_code = "failed", exc.code
     except Exception:
@@ -254,7 +303,7 @@ _TRACE_EXTRA_FIELDS = frozenset({
     "tool_name", "arguments_summary", "result_count", "error_code",
     "error",
     "sequence_no", "credential_name", "credential_version",
-    "query", "products",
+    "query", "products", "quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code",
 })
 
 
@@ -746,7 +795,7 @@ async def get_agent_settings(
 @admin_settings_router.get("/prompt-preview")
 async def prompt_preview(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="prompt_preview")
-    return {"platform_prompt": PLATFORM_SAFETY_PROMPT, "effective_prompt": config.effective_prompt}
+    return {"platform_prompt_version": "pricing-safe-v1", "effective_prompt_hash": config.effective_prompt_hash, "settings_version": config.settings_version, "business_prompt_length": len(config.effective_prompt) - len(PLATFORM_SAFETY_PROMPT), "safe_summary": "完整 Prompt 仅在服务端运行；此接口不返回 Prompt、凭据或商品数据。"}
 
 
 @admin_settings_router.put("", response_model=AgentSettingsAdminResponse)

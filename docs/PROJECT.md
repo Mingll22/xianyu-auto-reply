@@ -14,9 +14,9 @@
 
 ## 3. 当前范围与非目标
 
-当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、ContextEnvelope 和 Debug 安全执行轨迹。
+当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、受保护价格映射、用户级定价策略、确定性 Quote Guard、ContextEnvelope 和 Debug 安全执行轨迹。
 
-非目标包括自动启用 Product Intelligence、PricingPolicyEngine、DraftSendAdapter、真实闲鱼发送和自动回复。
+非目标包括自动启用 Product Intelligence、真实闲鱼发送和自动回复；本阶段只把统一 Quote Guard 接入 Draft 确认边界，不执行发送。
 
 ## 4. 已实现能力
 
@@ -24,11 +24,14 @@
 - Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；参数与响应字段映射均由服务端白名单复验，认证只使用部署拥有的 opaque credential reference。
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
 - 上游商品适配分离为 raw adapter、内部事实、模型安全 DTO 和 Debug 安全 DTO；价格/成本/利润/库存数字/URL/原始响应不进入模型、摘要或 Debug。
+- `common/services/product_source_router.py` 的受保护价格映射仅允许固定内部语义（第一版必须有 `cost_price`），价格值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径；普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
+- `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
+- 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
 
 ## 5. 当前阶段与路线
 
-当前阶段为 7B Product Source、Context 与 Debug trace。PricingPolicyEngine 与 DraftSendAdapter 仍未实现；阶段 7 尚未关闭。
+当前阶段为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与 Debug trace。DraftSendAdapter 的真实发送验证和阶段 7 最终关闭仍未完成。
 
 ## 6. 关键工程约束
 

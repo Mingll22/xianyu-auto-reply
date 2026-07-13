@@ -29,6 +29,7 @@ class AgentProductSource(Base):
     detail_endpoint: Mapped[str] = mapped_column(String(256), nullable=False, default="/api/products/{product_id}")
     parameter_mapping_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     response_mapping_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    protected_price_mapping_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     authentication_type: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     credential_reference: Mapped[str | None] = mapped_column(String(160))
     timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=8)

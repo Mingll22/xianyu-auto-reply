@@ -40,10 +40,10 @@ class _Service:
         return InternalProductFacts(product_id=product_id, title="测试商品", specification="规格\x00A", image_available=False)
 
 
-def test_registry_exposes_only_three_versioned_product_contracts():
+def test_registry_exposes_product_contracts_and_explicit_pricing_contract():
     registry = ProductToolRegistry.default()
     definitions = {definition.name: definition for definition in registry.definitions()}
-    assert set(definitions) == {"product.list_categories", "product.search_products", "product.get_product_detail"}
+    assert set(definitions) == {"product.list_categories", "product.search_products", "product.get_product_detail", "pricing.propose_quote"}
     for definition in definitions.values():
         assert definition.contract_version == "v1"
         assert definition.timeout_seconds == 8

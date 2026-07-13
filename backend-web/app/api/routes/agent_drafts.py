@@ -11,6 +11,7 @@ from app.api import deps
 from app.services.agent_draft_send_service import AgentDraftSendService
 from common.agent.runtime import AgentRuntime
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
+from common.agent.pricing import draft_price_validation
 from common.models import AgentApprovalAction, AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, User, XYAccount
 from common.utils.auth_scope import is_admin_user
 
@@ -58,6 +59,8 @@ def view(d: AgentReplyDraft, c: AgentConversation | None = None) -> dict:
         "id": d.id, "conversation_id": d.conversation_id, "agent_run_id": d.agent_run_id,
         "content": d.content, "edited_content": d.edited_content,
         "effective_content": d.edited_content or d.content, "status": d.status,
+        "quote_id": d.quote_id, "pricing_policy_version": d.pricing_policy_version,
+        "pricing_snapshot_hash": d.pricing_snapshot_hash, "price_validation_status": d.price_validation_status,
         "chat_id": c.chat_id if c else None, "account_id": c.cookie_id if c else None,
         "created_at": d.created_at, "updated_at": d.updated_at,
     }
@@ -160,9 +163,10 @@ async def edit(draft_id: int, payload: Edit, current_user: User = Depends(deps.g
         raise HTTPException(404, "草稿不存在")
     c = await conversation_for_user(session, d.conversation_id, current_user)
     before = d.edited_content or d.content
+    validation_status = await draft_price_validation(session, content=content, quote_id=d.quote_id, owner_id=current_user.id, conversation_id=d.conversation_id)
     changed = await session.execute(update(AgentReplyDraft).where(
         AgentReplyDraft.id == d.id, AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES),
-    ).values(edited_content=content, status="edited"))
+    ).values(edited_content=content, status="edited", price_validation_status=validation_status))
     if not changed.rowcount:
         raise HTTPException(409, "草稿不可编辑")
     session.add(AgentApprovalAction(draft_id=d.id, actor_user_id=current_user.id, action="edit", before_content=before, after_content=content))
@@ -193,6 +197,9 @@ async def approve(draft_id: int, current_user: User = Depends(deps.get_current_a
         raise HTTPException(404, "草稿不存在")
     c = await conversation_for_user(session, d.conversation_id, current_user)
     account = await account_for_user(session, c.cookie_id, current_user)
+    validation_status = await draft_price_validation(session, content=(d.edited_content or d.content).strip(), quote_id=d.quote_id, owner_id=current_user.id, conversation_id=d.conversation_id)
+    if validation_status == "invalid":
+        raise HTTPException(409, detail={"code": "draft_price_invalid", "message": "草稿未通过价格安全校验，无法确认发送"})
     if account.status != "active":
         raise HTTPException(409, detail={"code": "AGENT_ACCOUNT_UNAVAILABLE", "message": "账号已停用，无法发送"})
     key = uuid.uuid4().hex

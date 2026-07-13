@@ -38,3 +38,10 @@
 
 - 涉及仓库工作先运行 `git status --short && git branch --show-current && git log --oneline -5`，并隔离用户既有改动。
 - Product Tool Registry、安全 DTO、阶段状态或约束实质变化时同步 `docs/PROJECT.md`。
+
+## 7. 价格安全边界
+
+- 价格源映射只允许固定受保护语义；`cost_price` 等内部值只能由 `PricingPolicyEngine` 使用，不能进入 Provider、普通 API、Tool Call、Execution Event、日志或 Debug。
+- 唯一可产生对外价格意图的工具是 `pricing.propose_quote`；所有公开报价必须绑定当前用户、会话、商品、数量、策略版本和商品源版本的有效 Quote。
+- `QuoteBoundOutputValidator` 与 Draft 生成/编辑/确认边界必须 fail-closed；Prompt 只提供行为辅助，不能替代服务端底价与金额校验。
+- 本阶段不执行真实闲鱼发送、不启用自动回复、不自动 Claim Legacy Credential；后续发送适配器必须复用现有 Quote Guard。

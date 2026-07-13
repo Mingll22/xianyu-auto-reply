@@ -1367,6 +1367,7 @@ class DatabaseInitializer:
                 version INT NOT NULL DEFAULT 1, categories_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/categories/tree',
                 search_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products', detail_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products/{product_id}',
                 parameter_mapping_json JSON NOT NULL, response_mapping_json JSON NOT NULL,
+                protected_price_mapping_json JSON NOT NULL,
                 authentication_type VARCHAR(32) NOT NULL DEFAULT 'none', credential_reference VARCHAR(160) DEFAULT NULL,
                 timeout_seconds INT NOT NULL DEFAULT 8, last_test_status VARCHAR(32) DEFAULT NULL,
                 last_test_error_code VARCHAR(120) DEFAULT NULL, last_tested_at DATETIME DEFAULT NULL,
@@ -1388,6 +1389,43 @@ class DatabaseInitializer:
                 UNIQUE KEY uk_alcc_credential (credential_id),
                 UNIQUE KEY uk_alcc_target_user (platform_user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='旧全局Agent配置显式认领审计';
+        """,
+        "pricing_policy_settings": """
+            CREATE TABLE IF NOT EXISTS pricing_policy_settings (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 0, currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+                min_gross_margin_bps INT NOT NULL, min_absolute_profit_fen BIGINT NOT NULL,
+                initial_target_margin_bps INT NOT NULL, counter_target_margin_bps INT NOT NULL, final_target_margin_bps INT NOT NULL,
+                quote_ttl_seconds INT NOT NULL DEFAULT 900, price_freshness_seconds INT NOT NULL DEFAULT 86400,
+                max_quantity INT NOT NULL DEFAULT 1, version INT NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_pricing_policy_user (platform_user_id), KEY idx_pricing_policy_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级价格策略';
+        """,
+        "pricing_product_overrides": """
+            CREATE TABLE IF NOT EXISTS pricing_product_overrides (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, product_id VARCHAR(80) NOT NULL,
+                min_gross_margin_bps INT NULL, min_absolute_profit_fen BIGINT NULL,
+                initial_target_margin_bps INT NULL, counter_target_margin_bps INT NULL, final_target_margin_bps INT NULL,
+                version INT NOT NULL DEFAULT 1, enabled TINYINT(1) NOT NULL DEFAULT 1, expires_at DATETIME NULL,
+                actor BIGINT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_pricing_override_product (platform_user_id, product_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商品级价格策略覆盖';
+        """,
+        "pricing_quote_decisions": """
+            CREATE TABLE IF NOT EXISTS pricing_quote_decisions (
+                id BIGINT NOT NULL AUTO_INCREMENT, quote_id VARCHAR(128) NOT NULL, platform_user_id BIGINT NOT NULL,
+                conversation_id BIGINT NULL, debug_session_id VARCHAR(128) NULL, run_id BIGINT NULL, product_id VARCHAR(80) NOT NULL,
+                quantity INT NOT NULL, negotiation_stage VARCHAR(16) NOT NULL, buyer_offer_fen BIGINT NULL, approved_price_fen BIGINT NULL,
+                currency VARCHAR(8) NOT NULL DEFAULT 'CNY', decision VARCHAR(24) NOT NULL, public_reason_code VARCHAR(64) NOT NULL,
+                policy_version INT NOT NULL, policy_snapshot_hash VARCHAR(64) NOT NULL, product_source_id BIGINT NOT NULL,
+                product_source_version INT NOT NULL, product_price_freshness_at DATETIME NOT NULL, quote_expires_at DATETIME NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'active', superseded_at DATETIME NULL, used_at DATETIME NULL,
+                private_cost_fen BIGINT NULL, private_hard_floor_fen BIGINT NULL, private_target_fen BIGINT NULL, private_snapshot_json JSON NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id), UNIQUE KEY uk_pricing_quote_id (quote_id),
+                KEY idx_pricing_quote_owner_created (platform_user_id, created_at), KEY idx_pricing_quote_scope (platform_user_id, conversation_id, product_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='价格报价决策';
         """,
 
         "xy_agent_conversations": """
@@ -1818,9 +1856,15 @@ class DatabaseInitializer:
             ("resolved_config_hash", "VARCHAR(64) DEFAULT NULL", "effective_prompt_hash"),
             ("context_hash", "VARCHAR(64) DEFAULT NULL", "resolved_config_hash"),
             ("context_snapshot_json", "JSON DEFAULT NULL", "context_hash"),
+            ("pricing_policy_version", "BIGINT DEFAULT NULL", "context_snapshot_json"),
+            ("pricing_source_version", "BIGINT DEFAULT NULL", "pricing_policy_version"),
         ],
         "xy_agent_reply_drafts": [
             ("send_idempotency_key", "VARCHAR(128) DEFAULT NULL", "status"),
+            ("quote_id", "VARCHAR(128) DEFAULT NULL", "send_idempotency_key"),
+            ("pricing_policy_version", "INT DEFAULT NULL", "quote_id"),
+            ("pricing_snapshot_hash", "VARCHAR(64) DEFAULT NULL", "pricing_policy_version"),
+            ("price_validation_status", "VARCHAR(32) NOT NULL DEFAULT 'not_applicable'", "pricing_snapshot_hash"),
         ],
         "xy_agent_provider_call_logs": [
             ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
@@ -1842,6 +1886,9 @@ class DatabaseInitializer:
             ("product_last_test_latency_ms", "INT DEFAULT NULL", "product_last_test_at"),
             ("product_last_test_error_code", "VARCHAR(120) DEFAULT NULL", "product_last_test_latency_ms"),
             ("active_product_source_id", "BIGINT DEFAULT NULL", "active_credential_id"),
+        ],
+        "xy_agent_product_sources": [
+            ("protected_price_mapping_json", "JSON NOT NULL DEFAULT ('{}')", "response_mapping_json"),
         ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),
