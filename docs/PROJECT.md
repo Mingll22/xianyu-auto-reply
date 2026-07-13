@@ -11,6 +11,7 @@
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义、授权和调度。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
+- Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session/Run、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。
 
 ## 3. 当前范围与非目标
 
@@ -23,6 +24,10 @@
 - Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
 - Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；参数与响应字段映射均由服务端白名单复验，认证只使用部署拥有的 opaque credential reference。
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
+- Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Provider decision、工具执行、final generation、输出校验及失败事件分别记录 phase、attempt、耗时、Token、安全错误码、retryable 与 correlation ID，reload 后可恢复。
+- 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
+- development/test 可初始化当前用户隔离的轻量 Debug Fixture，覆盖安全商品成功、timeout、schema-invalid 和 upstream-500 场景；production 服务端硬拒绝，清理只恢复该用户先前的 source/tool 设置。
+- Agent 配置、商品源、Pricing、状态/日志和 Debug 子页统一采用全宽管理布局；Debug 使用三栏独立滚动的桌面工作台。
 - 上游商品适配分离为 raw adapter、内部事实、模型安全 DTO 和 Debug 安全 DTO；价格/成本/利润/库存数字/URL/原始响应不进入模型、摘要或 Debug。
 - `common/services/product_source_router.py` 的受保护价格映射仅允许固定内部语义（第一版必须有 `cost_price`），价格值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径；普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
@@ -31,7 +36,7 @@
 
 ## 5. 当前阶段与路线
 
-当前阶段为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与 Debug trace。DraftSendAdapter 的真实发送验证和阶段 7 最终关闭仍未完成。
+当前阶段仍为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与已稳定化的 Debug workspace。DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成；本次 Debug 稳定化不代表阶段关闭。
 
 ## 6. 关键工程约束
 

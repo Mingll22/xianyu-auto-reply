@@ -16,7 +16,7 @@ describe('presentAgentError', () => {
 
   it('uses a safe normalized fallback for unknown errors', () => {
     expect(presentAgentError('UNEXPECTED-THING')).toMatchObject({
-      code: 'unexpected_thing', message: '商品查询失败', safe_detail: '系统未能识别具体失败类型。',
+      code: 'unexpected_thing', message: 'Agent 运行失败', safe_detail: '系统未能识别具体失败类型。',
     })
   })
 

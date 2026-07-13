@@ -169,7 +169,7 @@ export interface DebugStepDetail {
   products?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
   history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
   plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number; validation_code?: string | null
-  error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null
+  error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null; event_type?: string | null; correlation_id?: string | null
 }
 export interface DebugTraceEvent {
   id?: string
@@ -178,7 +178,7 @@ export interface DebugTraceEvent {
   type?: DebugStepKind | 'context_built' | 'run_completed'
   phase?: string | null
   phase_inferred?: boolean
-  status: 'success' | 'failed'
+  status: 'running' | 'success' | 'failed'
   title: string
   summary: string
   duration_ms?: number | null
@@ -216,6 +216,7 @@ export interface DebugRunResult {
   session_id: string
   run_id: number | null
   status: string
+  duplicate?: boolean
   reply_text: string | null
   usage: { provider_calls:number; tool_calls:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number }
   trace: DebugTraceEvent[]
@@ -228,6 +229,15 @@ export interface DebugSession {
   page_size:number
   total_messages:number
   runs: Array<{ id:number; status:string; run_source:string; provider_call_count:number; tool_call_count:number; total_tokens:number; created_at:string }>
+}
+export type DebugFixtureMode = 'success' | 'timeout' | 'schema_invalid' | 'upstream_500'
+export interface DebugFixtureStatus {
+  namespace: string
+  mode: DebugFixtureMode
+  active: boolean
+  product_source: { id:number; name:string; status:string|null } | null
+  tools: string[]
+  notice: string
 }
 export interface PromptPreview { platform_prompt_version:string; effective_prompt_hash:string; settings_version:number; business_prompt_length:number; safe_summary:string }
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
@@ -276,10 +286,14 @@ export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OB
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
 export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })
-export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
+export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; request_id:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
 export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').then(({ del }) => del<{ runs:number; events:number; provider_calls:number; tool_calls:number }>('/api/v1/admin/agent-debug/orphaned-traces'))
 export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)
+export const initializeAgentDebugFixture = (namespace:string) => post<DebugFixtureStatus>('/api/v1/admin/agent-debug/fixture/initialize', { namespace })
+export const getAgentDebugFixture = (namespace:string) => get<DebugFixtureStatus>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}`)
+export const setAgentDebugFixtureMode = (namespace:string, mode:DebugFixtureMode) => post<{namespace:string;mode:DebugFixtureMode}>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}/mode`, { mode })
+export const cleanupAgentDebugFixture = (namespace:string) => post<{namespace:string;already_clean:boolean;removed:{sources:number;fixtures:number}}>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}/cleanup`, {})

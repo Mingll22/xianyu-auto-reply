@@ -8,7 +8,7 @@ export const agentPrimaryButtonClass = 'inline-flex items-center gap-2 rounded-l
 export const agentSecondaryButtonClass = 'inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-700'
 
 export function AgentPageShell({ children, workspace = false }: { children: ReactNode; workspace?: boolean }) {
-  return <div className={`${workspace ? 'h-[calc(100vh-150px)] min-h-[620px] max-w-none' : 'mx-auto max-w-[1440px]'} w-full space-y-4`}>{children}</div>
+  return <div className={`${workspace ? 'h-[calc(100vh-150px)] min-h-[620px]' : 'min-h-[calc(100vh-150px)]'} w-full min-w-0 max-w-none space-y-4`}>{children}</div>
 }
 
 export function AgentPageHeader({ title, description, eyebrow, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
@@ -30,7 +30,7 @@ export function AgentNotice({ error }: { error: string | null }) {
   return error ? <SafeErrorPanel title="暂时无法加载 Agent 信息" detail={error} /> : null
 }
 
-const statusText: Record<string, string> = { healthy: '健康', unavailable: '暂时不可用', degraded: '需要关注', unconfigured: '未配置', unknown: '未检测', disabled: '已停用', enabled: '已启用', generated: '成功', failed: '失败', running: '运行中' }
+const statusText: Record<string, string> = { healthy: '健康', unavailable: '暂时不可用', degraded: '需要关注', unconfigured: '未配置', unknown: '未检测', disabled: '已停用', enabled: '已启用', generated: '成功', failed: '失败', queued: '排队中', running: '运行中' }
 
 export function AgentStatusTag({ value }: { value?: string | null }) {
   const normalized = value || 'unknown'
@@ -49,7 +49,9 @@ export function SafeErrorPanel({ title = '操作未完成', detail, code = 'agen
 export function AgentScopeHeader({ settings, credentials, metrics: _metrics, username }: { settings: AgentSettings | null; credentials: AgentCredential[]; metrics: AgentMetrics | null; username?: string }) {
   const active = credentials.find(item => item.active)
   const productSourceActive = settings?.active_product_source_id != null
-  const productStatus = settings?.product_last_test_status || (productSourceActive || settings?.product_intelligence_enabled ? 'unknown' : 'unconfigured')
+  const productStatus = productSourceActive
+    ? (settings?.product_last_test_status === 'unavailable' ? 'degraded' : 'healthy')
+    : (settings?.product_intelligence_enabled ? (settings.product_last_test_status || 'unknown') : 'unconfigured')
   return <section className="rounded-2xl border border-emerald-200/70 bg-[linear-gradient(110deg,rgba(236,253,245,.92),rgba(255,255,255,.9))] px-4 py-3 shadow-sm dark:border-emerald-900/60 dark:bg-[linear-gradient(110deg,rgba(6,78,59,.28),rgba(30,41,59,.9))]"><div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm"><div><span className="text-slate-500 dark:text-slate-400">当前配置：</span><strong className="text-slate-950 dark:text-white">{username || '当前管理员'} 的 Agent</strong></div><span className="text-slate-500 dark:text-slate-400">作用域：<strong className="font-semibold text-slate-800 dark:text-slate-100">当前平台用户</strong></span><span className="text-slate-500 dark:text-slate-400">状态：<AgentStatusTag value={settings?.enabled ? 'enabled' : 'disabled'}/></span><span className="text-slate-500 dark:text-slate-400">触发方式：<strong className="font-semibold text-slate-800 dark:text-slate-100">{settings?.trigger_mode === 'incoming_draft' ? '收到消息生成草稿' : '手动生成'}</strong></span><span className="text-slate-500 dark:text-slate-400">Credential：<strong className="font-semibold text-slate-800 dark:text-slate-100">{active ? `${active.name} · 已激活` : '未激活'}</strong></span><span className="text-slate-500 dark:text-slate-400">商品服务：<AgentStatusTag value={productStatus}/></span></div></section>
 }
 

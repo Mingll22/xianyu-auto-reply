@@ -21,7 +21,8 @@ describe('AgentExecutionStepDrawer safe fields', () => {
 
     expect(markup).toContain('安全错误码')
     expect(markup).toContain('中文错误说明')
-    expect(markup).toContain('safe_detail')
+    expect(markup).toContain('失败阶段')
+    expect(markup).toContain('Correlation ID')
     expect(markup).toContain('是否可重试')
     expect(markup).toContain('操作建议')
   })
