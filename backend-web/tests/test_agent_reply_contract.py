@@ -69,6 +69,13 @@ def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
     assert validate_final_chat_reply("Wilson Clash V3 的具体情况请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
 
 
+def test_grounded_model_or_sku_is_allowed_in_customer_reply():
+    grounded = _summary({"product_id": "safe-100", "title": "演示网球拍", "brand": "演示品牌", "model_or_sku": "CONTROL-100"}, query="网球拍")
+    reply = "查到演示品牌的演示网球拍，型号 CONTROL-100，具体情况请以人工确认为准。"
+
+    assert validate_final_chat_reply(reply, confirmed_user_messages=["搜索网球拍"], tool_summaries=[grounded]) == reply
+
+
 def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting_text():
     products = [
         {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}

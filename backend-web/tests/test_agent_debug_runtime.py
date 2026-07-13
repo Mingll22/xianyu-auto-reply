@@ -69,6 +69,7 @@ class _Result:
 class _Session:
     def __init__(self):
         self.added = []
+        self.commit_calls = 0
 
     async def execute(self, _statement):
         return _Result()
@@ -85,6 +86,9 @@ class _Session:
 
     async def flush(self):
         return None
+
+    async def commit(self):
+        self.commit_calls += 1
 
 
 class _Lock:
@@ -150,6 +154,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "final_generation"]
     assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 1]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+    assert session.commit_calls == 1
 
 
 @pytest.mark.asyncio

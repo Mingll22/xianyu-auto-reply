@@ -14,6 +14,7 @@ from . import (
     admin,
     agent,
     agent_drafts,
+    agent_debug_fixtures,
     advertisements,
     ai,
     announcements,
@@ -186,6 +187,7 @@ api_router.include_router(blacklist.router, tags=["黑名单管理"])  # 已定�
 api_router.include_router(search.router, tags=["商品搜索"])  # 已定义prefix="/search"
 api_router.include_router(agent.status_router)
 api_router.include_router(agent_drafts.router)
+api_router.include_router(agent_debug_fixtures.router, prefix="/admin")
 api_router.include_router(product_intelligence.router)
 
 # 在线聊天

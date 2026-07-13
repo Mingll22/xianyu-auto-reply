@@ -1452,6 +1452,17 @@ class DatabaseInitializer:
                 KEY idx_aee_run_sequence (run_id, sequence), KEY idx_aee_platform_created (platform_user_id, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent安全执行事件';
         """,
+        "xy_agent_debug_fixtures": """
+            CREATE TABLE IF NOT EXISTS xy_agent_debug_fixtures (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, namespace VARCHAR(96) NOT NULL,
+                product_source_id BIGINT NOT NULL, previous_active_product_source_id BIGINT DEFAULT NULL,
+                previous_allowed_tools_json JSON NOT NULL, mode VARCHAR(32) NOT NULL DEFAULT 'success',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_debug_fixture_owner_namespace (platform_user_id, namespace),
+                KEY idx_agent_debug_fixture_source (product_source_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='开发调试商品Fixture';
+        """,
         "xy_agent_reply_drafts": """
             CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,

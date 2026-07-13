@@ -22,7 +22,7 @@ import aiohttp
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.models import AgentProductSource, AgentUserSettings
+from common.models import AgentDebugFixture, AgentProductSource, AgentUserSettings
 from common.schemas.product_intelligence import CategoryOut, InternalProductFacts, ProductSearchInput
 from common.services.product_intelligence_service import ProductIntelligenceError
 
@@ -267,7 +267,11 @@ class ProductSourceRouter:
             raise ProductSourceError("source_not_configured")
         if not source.enabled:
             raise ProductSourceError("source_disabled")
-        if source.source_type != "http_product_v1" or source.authentication_type not in AUTH_TYPES:
+        is_debug_fixture = source.source_type == "debug_fixture_v1"
+        runtime_mode = (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "production").casefold()
+        if is_debug_fixture and runtime_mode not in {"development", "dev", "test", "testing"}:
+            raise ProductSourceError("source_not_allowed")
+        if source.source_type not in {"http_product_v1", "debug_fixture_v1"} or source.authentication_type not in AUTH_TYPES:
             raise ProductSourceError("source_not_allowed")
         validate_endpoint_path(source.categories_endpoint)
         validate_endpoint_path(source.search_endpoint)
@@ -285,6 +289,8 @@ class ProductSourceRouter:
 
     async def _request(self, capability: str, values: dict[str, Any]) -> tuple[Any, int, int]:
         source = self.source or await self.resolve()
+        if source.source_type == "debug_fixture_v1":
+            return await self._debug_fixture_request(source, capability, values)
         parameters, _ = validate_source_mapping(source.parameter_mapping_json, source.response_mapping_json)
         endpoint = {"categories": source.categories_endpoint, "search": source.search_endpoint, "detail": source.detail_endpoint}[capability]
         if capability == "detail":
@@ -296,6 +302,41 @@ class ProductSourceRouter:
             if key in values and values[key] is not None and key != "product_id"
         }
         return await SafeProductHttpClient(base_url=source.base_url, timeout_seconds=source.timeout_seconds, credential_reference=source.credential_reference, authentication_type=source.authentication_type).get_json(endpoint, outbound)
+
+    async def _debug_fixture_request(self, source: AgentProductSource, capability: str, values: dict[str, Any]) -> tuple[Any, int, int]:
+        """Return bounded synthetic data without opening a network connection.
+
+        The source is usable only when an owner-scoped fixture relation exists;
+        a copied source row or production runtime therefore fails closed.
+        """
+        runtime_mode = (os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "production").casefold()
+        if runtime_mode not in {"development", "dev", "test", "testing"}:
+            raise ProductSourceError("source_not_allowed")
+        fixture = (await self.session.execute(select(AgentDebugFixture).where(
+            AgentDebugFixture.platform_user_id == self.platform_user_id,
+            AgentDebugFixture.product_source_id == source.id,
+        ))).scalar_one_or_none()
+        if fixture is None:
+            raise ProductSourceError("source_not_allowed")
+        if fixture.mode == "timeout":
+            raise ProductSourceError("source_timeout")
+        if fixture.mode == "upstream_500":
+            raise ProductSourceError("source_unavailable")
+        if fixture.mode == "schema_invalid":
+            return {"unexpected": "shape"}, 200, 1
+        products = [
+            {"id": "debug-racket-100", "title": "演示网球拍 控制型100", "brand": "演示品牌", "sku": "CONTROL-100", "category_id": "tennis", "category_path": "运动/网球", "specification": "100平方英寸，300克", "image": True, "availability": True, "updated_at": "2026-07-14T00:00:00Z", "internal": {"cost_fen": 10000}},
+            {"id": "debug-racket-98", "title": "演示网球拍 旋转型98", "brand": "演示品牌", "sku": "SPIN-98", "category_id": "tennis", "category_path": "运动/网球", "specification": "98平方英寸，305克", "image": False, "availability": True, "updated_at": "2026-07-14T00:00:00Z", "internal": {"cost_fen": 12000}},
+        ]
+        if capability == "categories":
+            return {"items": [{"id": "tennis", "name": "网球", "path": "运动/网球", "parent_id": "sports", "level": 2}, {"id": "accessory", "name": "运动配件", "path": "运动/配件", "parent_id": "sports", "level": 2}]}, 200, 1
+        if capability == "search":
+            query = str(values.get("query") or "").casefold().strip()
+            rows = [row for row in products if not query or query in row["title"].casefold() or query in row["brand"].casefold() or "网球拍" in query]
+            return {"items": rows[: min(max(int(values.get("limit") or 5), 1), 10)]}, 200, 1
+        product_id = str(values.get("product_id") or "")
+        row = next((item for item in products if item["id"] == product_id), None)
+        return ({"data": row} if row else {"data": {}}, 200, 1)
 
     async def category_tree(self) -> list[CategoryOut]:
         raw, _, _ = await self._request("categories", {})

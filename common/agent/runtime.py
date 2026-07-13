@@ -174,7 +174,7 @@ class AgentRuntime:
         started = time.perf_counter()
         writer = getattr(self, "_event_writer", None)
         if writer:
-            await writer.emit("tool_started", phase="tool", status="running", summary={"tool_name": name, "arguments": args})
+            await writer.emit("tool_started", phase="tool", status="running", summary={"tool_name": name, "arguments": args, "attempt": 1})
             if name == "pricing.propose_quote":
                 await writer.emit("quote_started", phase="pricing", status="running", summary={"tool_name": name})
         outcome = await self.tool_registry.dispatch(name, args, allowed_tools=allowed, context=ProductToolContext(product_service=self.product_service, product_configured=getattr(self, "_current_product_configured", product_configured), known_product_ids=getattr(self, "_current_known_product_ids", set()), timeout_seconds=getattr(self, "_current_product_timeout_seconds", 8), pricing_engine=self.pricing_engine, platform_user_id=getattr(self, "_current_platform_user_id", None), conversation_id=getattr(self, "_current_conversation_id", None), debug_session_id=getattr(self, "_current_debug_session_id", None), run_id=run.id))
@@ -182,7 +182,7 @@ class AgentRuntime:
         self.session.add(AgentToolCall(agent_run_id=run.id, sequence_no=sequence, tool_name=name, arguments_json=outcome.arguments_summary, result_summary_json=outcome.result_summary, success=outcome.success, error_code=outcome.error_code, latency_ms=round((time.perf_counter()-started)*1000)))
         await self.session.flush()
         if writer:
-            await writer.emit("tool_completed", phase="tool", status="success" if outcome.success else "failed", summary={"tool_name": name, "arguments": outcome.arguments_summary, "result_count": outcome.result_summary.get("result_count", 0), "products": outcome.result_summary.get("products", [])}, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
+            await writer.emit("tool_completed" if outcome.success else "tool_failed", phase="tool", status="success" if outcome.success else "failed", summary={"tool_name": name, "arguments": outcome.arguments_summary, "result_count": outcome.result_summary.get("result_count", 0), "products": outcome.result_summary.get("products", []), "attempt": 1}, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
             if name == "pricing.propose_quote":
                 await writer.emit("quote_completed", phase="pricing", status="success" if outcome.success else "failed", summary=outcome.result_summary, latency_ms=round((time.perf_counter()-started)*1000), error_code=outcome.error_code)
         return outcome.payload, outcome.success, outcome.error_code
@@ -198,7 +198,7 @@ class AgentRuntime:
 
     @staticmethod
     def _provider_error_retryable(error: str | None) -> bool:
-        return (error or "").casefold() in {"provider_timeout", "provider_network_error", "provider_rate_limited", "provider_request_failed"}
+        return (error or "").casefold() in {"provider_timeout", "provider_network_failed", "provider_rate_limited", "provider_request_failed", "provider_upstream_5xx"}
     @staticmethod
     def _validate_reply(content:Any, *, confirmed_user_messages: list[str] | None = None, tool_summaries: list[dict[str, Any]] | None = None)->str|None:
         try:
@@ -269,6 +269,14 @@ class AgentRuntime:
             self._event_writer.context_hash = context.hash
             await self._event_writer.emit("configuration_resolved", status="success", summary={"settings_version": config.settings_version, "credential_version": config.credential_version, "allowed_tool_count": len(allowed), "source_id": source_snapshot.source_id if source_snapshot else None, "source_version": source_snapshot.version if source_snapshot else None, "source_hash": source_snapshot.config_hash if source_snapshot else None})
             await self._event_writer.emit("context_built", status="success", summary={"message_window_count": context.message_window_count, "token_budget": context.token_budget, "allowed_tool_count": len(allowed), "source_id": source_snapshot.source_id if source_snapshot else None})
+            if debug:
+                # Make the accepted Run and its initial audit events visible to
+                # a reloaded Debug tab before the external Provider call ends.
+                # The request continues to own the remaining deterministic
+                # state transitions and commits its terminal result normally.
+                commit = getattr(self.session, "commit", None)
+                if callable(commit):
+                    await commit()
             grounding_context = self._grounding_context_instruction(historical_tool_summaries)
             if grounding_context:
                 messages.append({"role": "system", "content": grounding_context})
@@ -278,7 +286,7 @@ class AgentRuntime:
             # 预留一次禁工具的输出纠正机会；模型候选不合规时不应靠放宽
             # 校验来“修复”，也不应再次执行商品工具。
             for round_no in range(max_tool_rounds + 2):
-                if time.monotonic()>deadline: run.status="timeout";run.error_code="AGENT_TIMEOUT";break
+                if time.monotonic()>deadline: run.status="provider_failed";run.error_code="provider_timeout";break
                 message = {}; usage = {}; http_status = None; error = None; started = utc_now(); latency = 0
                 request_tools = bool(allowed) and round_no < max_tool_rounds and not final_reply_retry and not tool_round_completed
                 # Phase is determined before the request.  A failed decision
@@ -287,17 +295,19 @@ class AgentRuntime:
                 phase = "output_correction" if final_reply_retry else ("decision" if request_tools else "final_generation")
                 start_event = "provider_decision_started" if phase == "decision" else "provider_final_started"
                 completed_event = "provider_decision_completed" if phase == "decision" else "provider_final_completed"
+                failed_event = "provider_decision_failed" if phase == "decision" else "provider_final_failed"
                 for provider_attempt in range(1, 3):
                     await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "attempt": provider_attempt, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat"}, started_at=utc_now())
                     message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=request_tools,allowed_tools=allowed); run.provider_call_count+=1; run.prompt_tokens+=int(usage.get("prompt_tokens") or 0);run.completion_tokens+=int(usage.get("completion_tokens") or 0);run.total_tokens+=int(usage.get("total_tokens") or 0)
                     calls = message.get("tool_calls") or []
                     await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=int(usage.get("prompt_tokens") or 0),completion_tokens=int(usage.get("completion_tokens") or 0),total_tokens=int(usage.get("total_tokens") or 0),tool_call_count=len(calls),phase=phase,attempt=provider_attempt)
-                    await self._event_writer.emit(completed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "attempt": provider_attempt, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "prompt_tokens": int(usage.get("prompt_tokens") or 0), "completion_tokens": int(usage.get("completion_tokens") or 0), "total_tokens": int(usage.get("total_tokens") or 0)}, started_at=started, latency_ms=latency, error_code=error)
+                    await self._event_writer.emit(completed_event if not error else failed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "prompt_tokens": int(usage.get("prompt_tokens") or 0), "completion_tokens": int(usage.get("completion_tokens") or 0), "total_tokens": int(usage.get("total_tokens") or 0), "retryable": self._provider_error_retryable(error)}, started_at=started, latency_ms=latency, error_code=error)
                     if not self._provider_error_retryable(error) or provider_attempt == 2 or time.monotonic() > deadline:
                         break
-                if error: run.status="timeout" if error == "PROVIDER_TIMEOUT" else "provider_failed";run.error_code=error;break
+                if error: run.status="provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 if not calls:
+                    await self._event_writer.emit("output_validation_started", phase="output_validation", status="running", summary={"attempt": 2 if final_reply_retry else 1})
                     try:
                         text = validate_final_chat_reply(
                             message.get("content"),
@@ -309,7 +319,7 @@ class AgentRuntime:
                         )
                     except ChatReplyValidationError as exc:
                         await self._event_writer.emit(
-                            "validation_completed", status="failed",
+                            "output_validation_failed", phase="output_validation", status="failed",
                             summary={"validation": "failed", "validation_code": exc.code},
                             error_code="output_validation_failed",
                         )
@@ -330,14 +340,14 @@ class AgentRuntime:
                             run.pricing_policy_version = quote_row.policy_version
                             run.pricing_source_version = quote_row.product_source_version
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
-                    await self._event_writer.emit("validation_completed", status="success", summary={"validation": "passed"})
+                    await self._event_writer.emit("output_validation_completed", phase="output_validation", status="success", summary={"validation": "passed", "attempt": 2 if final_reply_retry else 1})
                     await self._event_writer.emit("output_price_validation", phase="pricing", status="success", summary={"validation": "passed"})
                     await self._event_writer.emit("final_answer_ready", status="success", summary={"final_answer_length": len(text)})
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending",quote_id=quote_row.quote_id if quote_row else None,pricing_policy_version=quote_row.policy_version if quote_row else None,pricing_snapshot_hash=quote_row.policy_snapshot_hash if quote_row else None,price_validation_status="valid" if quote_row else "non_price"))
                     self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
                 # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
                 if round_no >= max_tool_rounds:
-                    run.status="validation_failed";run.error_code="max_rounds_exceeded";break
+                    run.status="tool_failed";run.error_code="tool_loop_limit_reached";break
                 messages.append({"role":"assistant","content":message.get("content") or "","tool_calls":calls})
                 for call in calls:
                     provider_name=(call.get("function") or {}).get("name","")
@@ -371,8 +381,8 @@ class AgentRuntime:
                 if run.status == "tool_failed": break
                 tool_round_completed = True
                 messages.append({"role":"system","content":final_reply_instruction(current_tool_summaries, grounded_tool_summaries=grounded_tool_summaries)})
-            else: run.status="validation_failed";run.error_code="max_rounds_exceeded"
-            if run.status=="running":run.status="validation_failed";run.error_code="max_rounds_exceeded"
+            else: run.status="tool_failed";run.error_code="tool_loop_limit_reached"
+            if run.status=="running":run.status="tool_failed";run.error_code="tool_loop_limit_reached"
             if run.status not in {"generated", "draft_pending"}:
                 await self._event_writer.emit("run_failed", status="failed", summary={"error": run.error_code or "run_failed"}, error_code=run.error_code)
             run.finished_at=utc_now(); await self.session.flush(); return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),round((time.perf_counter()-overall_timer)*1000),bool(item_id))

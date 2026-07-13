@@ -44,15 +44,15 @@ def classify_provider_error(status: int | None, body: object = None) -> str:
     if status == 429:
         return "provider_rate_limited"
     if status == 404:
-        return "provider_model_not_supported" if "model" in text else "provider_endpoint_not_found"
+        return "provider_model_not_found" if "model" in text else "provider_endpoint_not_found"
     if status == 400:
         if "model" in text:
-            return "provider_model_not_supported"
+            return "provider_model_not_found"
         if any(token in text for token in ("tool", "function", "schema", "parameter", "json")):
-            return "provider_schema_invalid"
+            return "provider_schema_incompatible"
         return "provider_bad_request"
     if status is not None and status >= 500:
-        return "provider_unavailable"
+        return "provider_upstream_5xx"
     return "provider_request_failed"
 
 
@@ -125,4 +125,4 @@ class AgentProviderClient:
         except asyncio.TimeoutError:
             return ProviderClientResult({}, {}, status, "provider_timeout", started_at, round((time.perf_counter() - timer) * 1000))
         except aiohttp.ClientError:
-            return ProviderClientResult({}, {}, status, "provider_network_error", started_at, round((time.perf_counter() - timer) * 1000))
+            return ProviderClientResult({}, {}, status, "provider_network_failed", started_at, round((time.perf_counter() - timer) * 1000))

@@ -167,7 +167,10 @@ def validate_final_chat_reply(
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
     evidence = "\n".join(str(item or "") for item in confirmed_user_messages)
     for match in _tool_matches(grounded_summaries):
-        evidence += "\n" + " ".join(str(match.get(key) or "") for key in ("title", "brand", "category_path"))
+        evidence += "\n" + " ".join(
+            str(match.get(key) or "")
+            for key in ("title", "brand", "model_or_sku", "category_path")
+        )
     known_ascii = {token.casefold() for token in _ASCII_ENTITY_RE.findall(evidence)}
     for token in _ASCII_ENTITY_RE.findall(text):
         normalized = token.casefold()

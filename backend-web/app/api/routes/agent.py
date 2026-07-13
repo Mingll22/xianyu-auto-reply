@@ -34,7 +34,7 @@ from common.agent.product_tools import safe_historical_debug_message_content, sa
 from common.agent.runtime import AgentRuntime
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
 from common.models import AgentConversation, AgentConversationMessage, PricingPolicySettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
@@ -131,10 +131,15 @@ async def fixture_product_detail(product_id: str) -> dict:
 
 
 class DebugRunPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     # UUID 是调试会话的唯一公开标识，禁止把任意字符串当作会话 key 使用。
     session_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=1000)
     item_id: str | None = Field(default=None, max_length=80)
+    # Generated once by the UI and reused by network retries.  It is not a
+    # caller-selected adapter or execution mode; it only stabilizes the
+    # business idempotency key for this explicit Debug submission.
+    request_id: uuid.UUID = Field(default_factory=uuid.uuid4)
 
 
 class LegacyConfigClaimPayload(BaseModel):
@@ -334,20 +339,36 @@ def _safe_error(code: str | None) -> dict | None:
     provider_errors = {
         "provider_timeout": ("Provider 响应超时", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 在限定时间内未完成响应。"),
         "provider_network_error": ("Provider 网络连接失败", True, "请稍后重试；如持续发生，请检查网络或 Provider 服务状态。", "Provider 网络请求未能完成。"),
+        "provider_network_failed": ("Provider 网络连接失败", True, "请稍后重试；如持续发生，请检查网络或 Provider 服务状态。", "Provider 网络请求未能完成。"),
         "provider_rate_limited": ("Provider 请求受限", True, "请稍后重试。", "Provider 暂时限制了请求频率。"),
         "provider_auth_failed": ("Provider 凭据认证失败", False, "请检查当前用户凭据状态。", "Provider 拒绝了当前凭据。"),
         "provider_model_not_supported": ("Provider 不支持当前模型", False, "请在 Agent 配置中选择 Provider 支持的模型。", "当前模型未被 Provider 接受。"),
+        "provider_model_not_found": ("Provider 未找到当前模型", False, "请在 Agent 配置中选择 Provider 可用模型。", "当前模型未被 Provider 接受。"),
         "provider_schema_invalid": ("Provider 不接受请求结构", False, "请检查当前 Provider 的工具兼容性与配置。", "Provider 拒绝了受限请求结构。"),
+        "provider_schema_incompatible": ("Provider 请求结构不兼容", False, "请检查当前 Provider 的工具兼容性与配置。", "Provider 拒绝了受限请求结构。"),
         "provider_bad_request": ("Provider 拒绝请求", False, "请检查当前模型与 Agent 配置。", "Provider 返回了安全分类后的请求错误。"),
         "provider_endpoint_not_found": ("Provider 接口地址无效", False, "请检查 Provider Base URL。", "Provider 未找到请求接口。"),
         "provider_response_invalid": ("Provider 响应格式无效", False, "请检查 Provider 兼容性。", "Provider 未返回可安全解析的响应。"),
         "provider_unavailable": ("Provider 服务不可用", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了服务端错误。"),
+        "provider_upstream_5xx": ("Provider 上游服务异常", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了服务端错误。"),
         "provider_request_failed": ("Provider 请求失败", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 请求未能完成。"),
         "provider_http_error": ("Provider 服务返回异常", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了非成功状态。"),
         "agent_timeout": ("Agent 运行超时", True, "请稍后重试；如持续发生，请检查运行超时设置。", "运行在限定时间内未完成。"),
         "agent_no_active_credential": ("未配置可用凭据", False, "请在 Agent 设置中配置并启用当前用户的凭据。", "当前用户没有可用于调用 Provider 的凭据。"),
     }
     message, retryable, action, safe_detail = provider_errors.get(normalized, ("Agent 运行失败", False, "请查看本次运行的安全诊断信息。", "系统未能识别具体失败类型。"))
+    source_errors = {
+        "source_not_configured": ("商品源未配置", False, "请初始化开发调试数据或配置当前用户商品源。"),
+        "source_disabled": ("商品源已停用", False, "请启用当前用户商品源后重试。"),
+        "source_not_allowed": ("商品源不符合安全策略", False, "请检查商品源类型和服务端安全配置。"),
+        "source_timeout": ("商品源响应超时", True, "请稍后重试或检查商品源超时设置。"),
+        "source_unavailable": ("商品源暂时不可用", True, "请稍后重试或检查商品源服务状态。"),
+        "source_schema_invalid": ("商品源响应结构无效", False, "请检查商品源响应映射。"),
+        "source_response_too_large": ("商品源响应过大", False, "请缩小商品源响应并重试。"),
+    }
+    if normalized in source_errors:
+        source_message, source_retryable, source_action = source_errors[normalized]
+        return {"code": normalized, "message": source_message, "stage": "tool_execution", "retryable": source_retryable, "action": source_action, "safe_detail": source_message}
     return {"code": normalized, "message": message, "stage": "provider_call", "retryable": retryable, "action": action, "safe_detail": safe_detail}
 
 
@@ -442,10 +463,10 @@ async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_c
     if existing and existing.item_id != item:
         raise HTTPException(409, "同一调试会话不能混用不同商品")
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="debug")
-    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{uuid.uuid4().hex}", content=payload.message.strip(), force=True, debug=True)
+    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{payload.request_id.hex}", content=payload.message.strip(), force=False, debug=True)
     trace = await _build_debug_trace(session, result)
     await session.commit()
-    return {"session_id":session_id,"run_id":result.run_id,"status":result.status,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
+    return {"session_id":session_id,"run_id":result.run_id,"status":"in_progress" if result.status == "pending" else result.status,"duplicate":result.run_id is not None and not trace,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
 
 
 @debug_router.get("/sessions/{session_id}")

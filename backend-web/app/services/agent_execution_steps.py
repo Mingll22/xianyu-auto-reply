@@ -17,8 +17,10 @@ _PHASE_TITLES = {
 _TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth", "buyer_offer_fen", "quantity", "negotiation_stage"})
 _EVENT_TITLES = {
     "request_received": "收到调试请求", "user_scope_resolved": "用户作用域已解析", "configuration_resolved": "配置解析", "context_built": "Context Builder",
-    "provider_decision_started": "Provider 决策", "provider_decision_completed": "Provider 决策", "tool_started": "工具调用", "tool_completed": "工具调用", "price_intent_detected": "价格意图检测", "quote_started": "报价决策", "quote_completed": "报价完成", "output_price_validation": "价格输出校验",
-    "provider_final_started": "Provider 最终生成", "provider_final_completed": "Provider 最终生成", "validation_completed": "输出安全校验", "final_answer_ready": "最终回答", "run_failed": "Run 失败",
+    "provider_decision_started": "Provider 决策开始", "provider_decision_completed": "Provider 决策完成", "provider_decision_failed": "Provider 决策失败",
+    "tool_started": "工具调用开始", "tool_completed": "工具调用完成", "tool_failed": "工具调用失败", "price_intent_detected": "价格意图检测", "quote_started": "报价决策", "quote_completed": "报价完成", "output_price_validation": "价格输出校验",
+    "provider_final_started": "Provider 最终生成开始", "provider_final_completed": "Provider 最终生成完成", "provider_final_failed": "Provider 最终生成失败",
+    "validation_completed": "输出安全校验", "output_validation_started": "输出安全校验开始", "output_validation_completed": "输出安全校验完成", "output_validation_failed": "输出安全校验失败", "final_answer_ready": "最终回答", "run_failed": "Run 失败",
 }
 
 
@@ -29,10 +31,10 @@ def _value(row: object, name: str, default: Any = None) -> Any:
 def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None]) -> list[dict[str, Any]]:
     """Real event projection for new runs; legacy runs keep the old projection."""
     steps: list[dict[str, Any]] = []
-    for event in events:
+    for index, event in enumerate(events):
         summary = _value(event, "safe_summary_json") if isinstance(_value(event, "safe_summary_json"), dict) else {}
         event_type = str(_value(event, "event_type") or "run_failed")
-        kind = "context_build" if event_type in {"user_scope_resolved", "configuration_resolved", "context_built"} else ("provider_call" if event_type.startswith("provider_") else ("tool_call" if event_type.startswith("tool_") else ("output_validation" if event_type == "validation_completed" else "run_result")))
+        kind = "context_build" if event_type in {"request_received", "user_scope_resolved", "configuration_resolved", "context_built"} else ("provider_call" if event_type.startswith("provider_") else ("tool_call" if event_type.startswith("tool_") else ("output_validation" if event_type in {"validation_completed", "output_validation_started", "output_validation_completed", "output_validation_failed"} else "run_result")))
         error = safe_error(_value(event, "error_code")) if _value(event, "error_code") else None
         detail = dict(summary)
         if kind == "provider_call":
@@ -46,7 +48,32 @@ def build_persisted_execution_steps(events: list[object], safe_error: Callable[[
             detail["products"] = products
             detail["grounded_product_ids"] = [row["product_id"] for row in products if row.get("product_id")]
         detail["error"] = error
-        steps.append({"id": f"event:{_value(event, 'id')}", "sequence": _value(event, "sequence"), "kind": kind, "phase": _value(event, "phase"), "phase_inferred": False, "title": _EVENT_TITLES.get(event_type, "执行事件"), "status": "success" if _value(event, "status") in {"success", "running"} else "failed", "started_at": _value(event, "started_at"), "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms"), "retryable": bool((error or {}).get("retryable", False)), "summary": "已记录安全摘要。" if not error else (error or {}).get("safe_detail", "执行未完成。"), "detail_available": True, "detail": detail, "error": error})
+        detail.update({
+            "event_type": event_type,
+            "correlation_id": summary.get("correlation_id") or f"AR-{int(_value(event, 'run_id', 0)):08X}",
+            "attempt": summary.get("attempt"),
+            "provider": summary.get("provider_name"),
+            "model": summary.get("model"),
+            "tool_name": summary.get("tool_name"),
+        })
+        persisted_status = str(_value(event, "status") or "success")
+        if persisted_status == "running" and event_type.endswith("_started"):
+            # Start events are append-only audit facts.  Once a matching
+            # terminal event exists, do not leave a completed Run looking as
+            # if it were still active after reload.
+            current_phase = _value(event, "phase")
+            current_tool = summary.get("tool_name")
+            for later in events[index + 1:]:
+                later_type = str(_value(later, "event_type") or "")
+                later_summary = _value(later, "safe_summary_json") if isinstance(_value(later, "safe_summary_json"), dict) else {}
+                if _value(later, "phase") != current_phase:
+                    continue
+                if current_tool and later_summary.get("tool_name") != current_tool:
+                    continue
+                if later_type.endswith("_completed") or later_type.endswith("_failed"):
+                    persisted_status = "success"
+                    break
+        steps.append({"id": f"event:{_value(event, 'id')}", "sequence": _value(event, "sequence"), "kind": kind, "phase": _value(event, "phase"), "phase_inferred": False, "title": _EVENT_TITLES.get(event_type, "执行事件"), "status": persisted_status if persisted_status in {"running", "success", "failed"} else "failed", "started_at": _value(event, "started_at"), "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms"), "retryable": bool(summary.get("retryable", (error or {}).get("retryable", False))), "summary": "正在执行。" if persisted_status == "running" else ("已记录安全摘要。" if not error else (error or {}).get("safe_detail", "执行未完成。")), "detail_available": True, "detail": detail, "error": error, "error_code": (error or {}).get("code")})
     return steps
 
 
