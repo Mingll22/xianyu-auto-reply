@@ -70,6 +70,11 @@ _HISTORICAL_MESSAGE_SENSITIVE = re.compile(
     r"profit|margin|成本(?:价)?|批发|最低价|毛利|利润(?:率)?|参考(?:价格|价))",
     re.IGNORECASE,
 )
+_HISTORICAL_NUMERIC_DESCRIPTION = re.compile(
+    r"(?:description|描述字段|额外描述)[^\n]{0,60}(?:^|\D)\d{3,6}(?:\D|$)",
+    re.IGNORECASE,
+)
+_NUMERIC_ONLY = re.compile(r"^\s*\d+(?:[.,]\d+)?\s*$")
 
 
 def normalize_historical_product_tool_name(name: object) -> str:
@@ -101,19 +106,40 @@ def safe_historical_debug_message_content(role: object, content: object) -> str:
     text = content if isinstance(content, str) else ""
     if role == "user":
         return text
-    if _HISTORICAL_MESSAGE_SENSITIVE.search(text):
+    if _HISTORICAL_MESSAGE_SENSITIVE.search(text) or _HISTORICAL_NUMERIC_DESCRIPTION.search(text):
         return "旧版回复包含未验证价格信息，已隐藏" if role == "assistant" else "旧版商品记录已安全隐藏内部价格信息"
     return text
 
 
-def safe_historical_product_projection(row: object, *, include_specification: bool = True) -> dict[str, Any]:
+def safe_historical_product_projection(
+    row: object,
+    *,
+    include_specification: bool = True,
+    include_description: bool = False,
+) -> dict[str, Any]:
     """Whitelist and sanitize persisted legacy product summaries without mutating them."""
     data = row if isinstance(row, dict) else {}
     keys = ("product_id", "brand", "model_or_sku", "category_path", "availability_state", "image_available", "updated_at")
     safe = {key: data.get(key) for key in keys}
     safe["title"] = sanitize_historical_product_title(data.get("title"))
     if include_specification:
-        safe["specification"] = data.get("specification")
+        specification = data.get("specification")
+        safe["specification"] = (
+            specification[:500]
+            if isinstance(specification, str)
+            and not _HISTORICAL_MESSAGE_SENSITIVE.search(specification)
+            and not _NUMERIC_ONLY.match(specification)
+            else None
+        )
+    if include_description:
+        description = data.get("description")
+        safe["description"] = (
+            description[:1000]
+            if isinstance(description, str)
+            and not _HISTORICAL_MESSAGE_SENSITIVE.search(description)
+            and not _NUMERIC_ONLY.match(description)
+            else None
+        )
     return safe
 
 
@@ -131,9 +157,16 @@ class SearchProductsInput(_ToolModel):
     query: str = Field(min_length=1, max_length=100)
     brand: str | None = Field(default=None, max_length=100)
     category_id: str | None = Field(default=None, max_length=64)
+    category_re: str | None = Field(default=None, max_length=100)
+    usercode: str | None = Field(default=None, max_length=100)
+    fullname: str | None = Field(default=None, max_length=200)
     include_children: bool = True
+    only_in_stock: bool = False
+    only_updated: bool = False
+    updated_after: str | None = Field(default=None, max_length=64)
+    sort: str | None = Field(default=None, max_length=64)
     cursor: str | None = Field(default=None, max_length=128)
-    limit: int = Field(default=5, ge=1, le=10)
+    limit: int = Field(default=3, ge=1, le=10)
 
 
 class ProductDetailInput(_ToolModel):
@@ -218,12 +251,26 @@ def _next_cursor(offset: int, returned: int, limit: int) -> str | None:
 
 
 def _safe_product(row: InternalProductFacts) -> dict[str, Any]:
-    return ModelSafeProduct(product_id=row.product_id, title=row.title, brand=row.brand, model_or_sku=row.model_or_sku, category_path=row.category_path, availability_state=row.availability_state, image_available=row.image_available, updated_at=row.updated_at).model_dump()
+    return ModelSafeProduct(
+        product_id=row.product_id,
+        title=row.title,
+        brand=row.brand,
+        model=row.model,
+        sku=row.sku,
+        model_or_sku=row.model_or_sku,
+        category_id=row.category_id,
+        category_name=row.category_name,
+        category_path=row.category_path,
+        availability_state=row.availability_state,
+        image_available=row.image_available,
+        updated_at=row.updated_at,
+    ).model_dump()
 
 
 def _safe_detail(row: InternalProductFacts) -> dict[str, Any]:
     specification = re.sub(r"[\x00-\x1f\x7f]+", "", row.specification or "").strip()[:500] or None
-    return ModelSafeProductDetail(**_safe_product(row), specification=specification).model_dump()
+    description = re.sub(r"[\x00-\x1f\x7f]+", "", row.description or "").strip()[:1000] or None
+    return ModelSafeProductDetail(**_safe_product(row), specification=specification, description=description).model_dump()
 
 
 def _safe_debug_product(row: dict[str, Any], *, detail: bool = False) -> dict[str, Any]:
@@ -254,6 +301,18 @@ def _result_summary(payload: dict[str, Any]) -> dict[str, Any]:
     items = payload.get("items")
     if isinstance(items, list) and all(isinstance(row, dict) and "product_id" in row for row in items):
         return {"result_count": len(items), "products": [_safe_debug_product(row) for row in items if isinstance(row, dict)]}
+    if isinstance(items, list) and all(isinstance(row, dict) and "category_id" in row for row in items):
+        return {
+            "result_count": len(items),
+            "categories": [
+                {
+                    key: row.get(key)
+                    for key in ("category_id", "category_name", "parent_id", "path", "child_count")
+                    if row.get(key) is not None
+                }
+                for row in items[:50]
+            ],
+        }
     item = payload.get("item")
     if isinstance(item, dict):
         return {"result_count": 1, "products": [_safe_debug_product(item, detail=True)]}
@@ -268,7 +327,7 @@ async def _list_categories(context: ProductToolContext, data: BaseModel) -> dict
     def collect(node: CategoryOut, depth: int) -> None:
         if depth > values.max_depth: return
         if not values.query or values.query.casefold() in node.name.casefold() or (node.path and values.query.casefold() in node.path.casefold()):
-            rows.append({"category_id": node.type_id or node.id, "name": node.name, "path": node.path, "parent_id": node.parent_id, "level": node.level if node.level is not None else depth, "child_count": len(node.children)})
+            rows.append({"category_id": node.type_id or node.id, "category_name": node.name, "path": node.path, "parent_id": node.parent_id, "level": node.level if node.level is not None else depth, "child_count": len(node.children)})
         for child in node.children: collect(child, depth + 1)
 
     for root in await context.product_service.category_tree(): collect(root, 1)
@@ -280,9 +339,33 @@ async def _search_products(context: ProductToolContext, data: BaseModel) -> dict
     values = SearchProductsInput.model_validate(data)
     if not context.product_configured or context.product_service is None: raise ProductIntelligenceError("product_not_configured")
     offset = _cursor_offset(values.cursor)
-    rows, relation = await context.product_service.search_page(ProductSearchInput(query=values.query, brand=values.brand, category_id=values.category_id, include_children=values.include_children, limit=values.limit, offset=offset))
-    items = [_safe_product(row) for row in rows[:values.limit]]
-    return {"items": items, "next_cursor": _next_cursor(offset, len(items), values.limit), "total_relation": relation if relation in {"exact", "estimated", "unknown"} else "unknown"}
+    safe_limit = min(values.limit, 3)
+    search_input = ProductSearchInput(
+        query=values.query,
+        brand=values.brand,
+        category_id=values.category_id,
+        category_re=values.category_re,
+        usercode=values.usercode,
+        fullname=values.fullname,
+        include_children=values.include_children,
+        only_in_stock=values.only_in_stock,
+        only_updated=values.only_updated,
+        updated_after=values.updated_after,
+        sort=values.sort,
+        limit=safe_limit,
+        offset=offset,
+    )
+    rows, relation = await context.product_service.search_page(search_input)
+    if not rows and values.brand:
+        # Some live catalogs leave their structured brand column blank while
+        # retaining the brand in fullname.  Retry once with the exact
+        # user-grounded brand as q; never invent or broaden the term.
+        fallback_query = values.query if values.brand.casefold() in values.query.casefold() else values.brand
+        rows, relation = await context.product_service.search_page(
+            search_input.model_copy(update={"query": fallback_query, "brand": None})
+        )
+    items = [_safe_product(row) for row in rows[:safe_limit]]
+    return {"items": items, "next_cursor": _next_cursor(offset, len(items), safe_limit), "total_relation": relation if relation in {"exact", "estimated", "unknown"} else "unknown"}
 
 
 async def _get_product_detail(context: ProductToolContext, data: BaseModel) -> dict[str, Any]:
@@ -315,11 +398,11 @@ class ProductToolRegistry:
 
     @classmethod
     def default(cls) -> "ProductToolRegistry":
-        product_fields = ("product_id", "title", "brand", "model_or_sku", "category_path", "availability_state", "image_available", "updated_at")
+        product_fields = ("product_id", "title", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "availability_state", "image_available", "updated_at")
         return cls((
-            ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
-            ProductToolDefinition("product.search_products", "v1", "安全搜索当前用户已配置商品库；不返回价格、库存数字或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 10, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
-            ProductToolDefinition("product.get_product_detail", "v1", "仅查询当前会话已搜索到且未过期的商品 ID。", ProductDetailInput, ModelSafeProductDetailResponse, 8, 1, _ERROR_CODES, "current_user.product_intelligence_enabled", _get_product_detail, (*product_fields, "specification"), (*product_fields, "specification")),
+            ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
+            ProductToolDefinition("product.search_products", "v1", "安全搜索当前用户已配置商品库；关键词用 query，类别文本用 category_re；最多返回 3 条，不返回价格、库存数字或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 3, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
+            ProductToolDefinition("product.get_product_detail", "v1", "仅查询当前会话已搜索到且未过期的商品 ID。", ProductDetailInput, ModelSafeProductDetailResponse, 8, 1, _ERROR_CODES, "current_user.product_intelligence_enabled", _get_product_detail, (*product_fields, "specification", "description"), (*product_fields, "specification", "description")),
             ProductToolDefinition("pricing.propose_quote", "v1", "根据当前用户策略为已验证商品生成公开报价；不得自行计算或改写价格。", ProposeQuoteInput, PublicQuoteDTO, 8, 1, PRICING_ERROR_CODES, "current_user.product_intelligence_enabled_and_pricing_enabled", _propose_quote, ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"), ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")),
         ))
 

@@ -13,7 +13,7 @@ from common.agent.product_tools import (
     ProductToolRegistry,
     assert_safe_product_payload,
 )
-from common.schemas.product_intelligence import InternalProductFacts
+from common.schemas.product_intelligence import CategoryOut, InternalProductFacts
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService
 
 
@@ -47,7 +47,7 @@ def test_registry_exposes_product_contracts_and_explicit_pricing_contract():
     for definition in definitions.values():
         assert definition.contract_version == "v1"
         assert definition.timeout_seconds == 8
-        assert definition.max_results in {1, 10, 50}
+        assert definition.max_results in {1, 3, 50}
         assert definition.error_codes
         assert definition.model_visible_fields == definition.debug_visible_fields
         schema = definition.output_schema()
@@ -80,15 +80,76 @@ async def test_search_uses_contract_limit_and_never_emits_forbidden_fields():
     service = _Service()
     result = await ProductToolRegistry.default().dispatch(
         "product.search_products",
-        {"query": "测试", "category_id": "type-1", "limit": 10},
+        {"query": "测试", "category_id": "type-1", "only_in_stock": True, "sort": "-updated_at", "limit": 10},
         allowed_tools={"product.search_products"},
         context=ProductToolContext(product_service=service, product_configured=True, known_product_ids=set()),
     )
     assert result.success is True
-    assert service.seen == {"query": "测试", "brand": None, "category_id": "type-1", "include_children": True, "limit": 10, "offset": 0}
+    assert service.seen["query"] == "测试"
+    assert service.seen["category_id"] == "type-1"
+    assert service.seen["only_in_stock"] is True
+    assert service.seen["sort"] == "-updated_at"
+    assert service.seen["limit"] == 3
     assert result.payload["items"][0]["model_or_sku"] == "SKU-1"
     assert not _contains_forbidden(result.payload)
     assert_safe_product_payload(result.payload)
+
+
+@pytest.mark.asyncio
+async def test_blank_structured_brand_falls_back_to_same_grounded_brand_query():
+    class BrandFallbackService(_Service):
+        calls: list[dict[str, Any]]
+
+        def __init__(self):
+            self.calls = []
+
+        async def search_page(self, payload):
+            self.calls.append(payload.model_dump())
+            if payload.brand:
+                return [], "exact"
+            return [InternalProductFacts(product_id="w-1", title="Wilson Clash 100")], "exact"
+
+    service = BrandFallbackService()
+    result = await ProductToolRegistry.default().dispatch(
+        "product.search_products",
+        {"query": "Wilson", "brand": "Wilson"},
+        allowed_tools={"product.search_products"},
+        context=ProductToolContext(product_service=service, product_configured=True, known_product_ids=set()),
+    )
+    assert result.success is True
+    assert result.result_summary["result_count"] == 1
+    assert [call["brand"] for call in service.calls] == ["Wilson", None]
+    assert service.calls[1]["query"] == "Wilson"
+
+
+@pytest.mark.asyncio
+async def test_category_summary_preserves_only_safe_grounding_fields():
+    class CategoryService(_Service):
+        async def category_tree(self):
+            return [CategoryOut(
+                id="root",
+                type_id="00000",
+                name="网球运动",
+                path="运动/网球运动",
+                children=[CategoryOut(id="rackets", type_id="10001", name="Wilson 网球拍", path="运动/网球运动/Wilson 网球拍")],
+            )]
+
+    result = await ProductToolRegistry.default().dispatch(
+        "product.list_categories",
+        {"max_depth": 2},
+        allowed_tools={"product.list_categories"},
+        context=ProductToolContext(product_service=CategoryService(), product_configured=True, known_product_ids=set()),
+    )
+    assert result.success is True
+    assert result.result_summary == {
+        "result_count": 2,
+        "categories": [
+            {"category_id": "00000", "category_name": "网球运动", "path": "运动/网球运动", "child_count": 1},
+            {"category_id": "10001", "category_name": "Wilson 网球拍", "path": "运动/网球运动/Wilson 网球拍", "child_count": 0},
+        ],
+    }
+    assert "children" not in str(result.result_summary)
+    assert_safe_product_payload(result.result_summary)
 
 
 @pytest.mark.asyncio
@@ -100,6 +161,7 @@ async def test_detail_requires_current_tool_grounding_and_safe_projection():
     result = await registry.dispatch("product.get_product_detail", {"product_id": "p-1"}, allowed_tools={"product.get_product_detail"}, context=ProductToolContext(product_service=service, product_configured=True, known_product_ids={"p-1"}))
     assert result.success is True
     assert result.payload["item"]["specification"] == "规格A"
+    assert result.result_summary["products"][0]["specification"] == "规格A"
     assert not _contains_forbidden(result.payload)
 
 

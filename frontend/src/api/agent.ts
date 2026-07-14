@@ -10,6 +10,7 @@ export type MetricsRange = '24h' | '7d' | '30d'
 export interface AgentSettings {
   id: number
   settings_version: number
+  prompt_version: number
   enabled: boolean
   provider_preset: 'deepseek_official'
   base_url: string
@@ -162,11 +163,12 @@ export interface AgentErrorInfo {
 }
 
 export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
+export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unknown'
 export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
   latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
   tool_name?: string | null; status?: string | null; retry_count?: number | null; arguments?: Record<string, string | number | boolean>; result_count?: number | null
-  products?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
+  products?: Array<{ product_id:string; title:string; brand:string|null; model?:string|null; sku?:string|null; model_or_sku:string|null; category_path:string|null; availability_state:ProductAvailabilityState; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
   history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
   plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number; validation_code?: string | null
   error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null; event_type?: string | null; correlation_id?: string | null
@@ -202,7 +204,7 @@ export interface DebugTraceEvent {
   error_code?: string
   error?: AgentErrorInfo | null
   query?: string
-  top_matches?: Array<{ product_id:string; title:string; brand:string|null; model_or_sku:string|null; category_path:string|null; availability_state:'recorded'|'unknown'; image_available:boolean; updated_at:string|null }>
+  top_matches?: Array<{ product_id:string; title:string; brand:string|null; model?:string|null; sku?:string|null; model_or_sku:string|null; category_path:string|null; availability_state:ProductAvailabilityState; image_available:boolean; updated_at:string|null }>
   history_message_count?: number
   item_attached?: boolean
   allowed_tool_count?: number
@@ -244,6 +246,12 @@ export interface PromptPreview { platform_prompt_version:string; effective_promp
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
 export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
+export interface ProductCatalogSourceHealth { id:number; name:string; version:number; config_hash:string; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null }
+export interface ProductCatalogHealth { status:'healthy'; source:ProductCatalogSourceHealth }
+export interface ProductCatalogCategory { category_id:string; category_name:string; parent_id:string|null; path:string|null; level:number|null; child_count:number; children:ProductCatalogCategory[] }
+export interface ProductCatalogItem { product_id:string; title:string; brand:string|null; model:string|null; sku:string|null; model_or_sku:string|null; category_id:string|null; category_name:string|null; category_path:string|null; availability_state:ProductAvailabilityState; specification:string|null; description:string|null; image_available:boolean; updated_at:string|null }
+export interface ProductCatalogPage { items:ProductCatalogItem[]; total:number; limit:number; offset:number; has_more:boolean }
+export interface ProductCatalogFilters { q?:string; category_re?:string; brand?:string; usercode?:string; fullname?:string; category_typeid?:string; include_children?:boolean; only_in_stock?:boolean; only_updated?:boolean; updated_after?:string; sort?:string; limit?:number; offset?:number }
 export interface LegacyConfigSummary {
   legacy_global_settings_exists: boolean
   legacy_credential_exists: boolean
@@ -267,7 +275,13 @@ export const activateProductSource = (id:number) => post<ProductSource>(`/api/v1
 export const enableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/enable`)
 export const disableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/disable`)
 export const deleteProductSource = (id:number) => import('@/utils/request').then(({del}) => del<void>(`/api/v1/admin/agent-product-sources/${id}`))
-export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail'|'protected_price') => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability })
+export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail'|'protected_price', probe: {query?:string;product_id?:string} = {}) => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability, ...probe })
+const PRODUCT_CATALOG_PREFIX = '/api/v1/admin/agent-product-sources/catalog'
+const catalogQuery = (filters:ProductCatalogFilters) => new URLSearchParams(Object.entries(filters).filter(([,value]) => value !== undefined && value !== null && value !== '').map(([key,value]) => [key, String(value)])).toString()
+export const getProductCatalogHealth = () => get<ProductCatalogHealth>(`${PRODUCT_CATALOG_PREFIX}/health`)
+export const getProductCatalogCategories = () => get<{items:ProductCatalogCategory[]}>(`${PRODUCT_CATALOG_PREFIX}/categories`)
+export const getProductCatalogProducts = (filters:ProductCatalogFilters) => get<ProductCatalogPage>(`${PRODUCT_CATALOG_PREFIX}/products?${catalogQuery(filters)}`)
+export const getProductCatalogProduct = (productId:string) => get<ProductCatalogItem>(`${PRODUCT_CATALOG_PREFIX}/products/${encodeURIComponent(productId)}`)
 export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY'; min_gross_margin_bps:number; min_absolute_profit_fen:number; initial_target_margin_bps:number; counter_target_margin_bps:number; final_target_margin_bps:number; quote_ttl_seconds:number; price_freshness_seconds:number; max_quantity:number; version:number; created_at:string; updated_at:string }
 export type PricingPolicyInput = Omit<PricingPolicy, 'id'|'platform_user_id'|'version'|'created_at'|'updated_at'>
 export const getPricingPolicy = () => get<PricingPolicy | null>('/api/v1/admin/agent-pricing/policy')
@@ -285,6 +299,7 @@ export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILIT
 export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
+export const getBusinessPromptTemplate = () => get<{template:string;template_version:string}>(`${ADMIN_SETTINGS_PREFIX}/business-prompt-template`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
 export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })
 export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; request_id:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)

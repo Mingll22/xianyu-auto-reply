@@ -7,6 +7,8 @@ import pytest
 from common.agent.context_builder import ContextBuilder
 from common.services.agent_execution_events import safe_event_summary
 from common.services.product_source_router import ProductSourceError, SafeProductHttpClient, validate_endpoint_path, validate_source_mapping
+from common.schemas.product_intelligence import ProductSearchInput
+from common.services.product_source_router import ProductSourceRouter
 
 
 def _mapping():
@@ -61,3 +63,112 @@ def test_context_envelope_metadata_excludes_prompt_and_secrets():
     snapshot = ContextBuilder.build(config=config, conversation_id=8, account_id="safe-ref", item_id="item", debug_session_id="debug", message_count=99, grounded_product_ids={"p1"}, source=None).snapshot()
     assert snapshot["message_window_count"] == 12
     assert "effective_prompt" not in snapshot and "credential_secret" not in snapshot and "api_key" not in snapshot
+
+
+def _live_source():
+    return SimpleNamespace(
+        parameter_mapping_json={
+            "categories": {},
+            "search": {
+                "query": "q", "category_re": "category_re", "brand": "brand",
+                "usercode": "usercode", "fullname": "fullname", "category_id": "category_typeid",
+                "include_children": "include_children", "only_in_stock": "only_in_stock",
+                "only_updated": "only_updated", "updated_after": "updated_after", "sort": "sort",
+                "limit": "limit", "offset": "offset",
+            },
+            "detail": {"product_id": "product_id"},
+        },
+        response_mapping_json={
+            "categories": {
+                "items_path": "items", "children_path": "children",
+                "fields": {"category_id": "typeid", "name": "text", "path": "path", "parent_id": "partypeid", "level": "level"},
+            },
+            "search": {
+                "items_path": "items", "total_path": "total", "limit_path": "limit",
+                "offset_path": "offset", "has_more_path": "has_next",
+                "fields": {
+                    "product_id": "id", "title": "fullname", "brand": "brandname",
+                    "sku": "usercode", "model_or_sku": "usercode", "category_id": "typeid",
+                    "category_path": "matched_category_path_display", "availability_state": "qty",
+                    "specification": "standard", "image_available": "pic_url",
+                    "updated_at": "modifiedtime_iso",
+                },
+            },
+            "detail": {
+                "items_path": "", "fields": {
+                    "product_id": "id", "title": "fullname", "sku": "usercode",
+                    "model_or_sku": "usercode", "category_id": "typeid",
+                    "category_path": "matched_category_path_display", "availability_state": "qty",
+                    "specification": "standard", "image_available": "pic_url",
+                    "updated_at": "modifiedtime_iso",
+                },
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_inventory_mapping_is_shared_price_free_and_paginated(monkeypatch):
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    router.source = _live_source()
+    raw = {
+        "total": 12, "limit": 10, "offset": 0, "has_next": True,
+        "items": [{
+            "id": "p-1", "fullname": "Wilson Clash V3 原价2180", "brandname": "",
+            "usercode": "SKU-1", "typeid": "cat-1", "matched_category_path_display": ["球拍", "网球拍"],
+            "qty": 3, "standard": "", "comment": "", "pic_url": "", "modifiedtime_iso": "2026-07-01T00:00:00Z",
+            "recprice": 100, "costprice": 80, "raw_json": "secret upstream",
+        }],
+    }
+
+    async def request(capability, values):
+        assert capability == "search"
+        assert values["only_in_stock"] is True
+        return raw, 200, 5
+
+    monkeypatch.setattr(router, "_request", request)
+    page = await router.catalog_page(ProductSearchInput(query="Clash", only_in_stock=True, limit=10))
+    assert page.total == 12 and page.has_more is True
+    assert page.items[0].title == "Wilson Clash V3"
+    assert page.items[0].sku == "SKU-1"
+    assert page.items[0].category_path == "球拍 / 网球拍"
+    assert page.items[0].availability_state == "in_stock"
+    payload = page.model_dump()
+    assert "recprice" not in str(payload) and "costprice" not in str(payload) and "raw_json" not in str(payload)
+
+
+@pytest.mark.asyncio
+async def test_catalog_brand_filter_falls_back_to_verified_full_text_for_legacy_rows(monkeypatch):
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    router.source = _live_source()
+    calls = []
+
+    async def request(capability, values):
+        calls.append(values)
+        if values.get("brand"):
+            return {"items": [], "total": 0, "limit": 10, "offset": 0, "has_next": False}, 200, 5
+        return {
+            "items": [{"id": "p-wilson", "fullname": "Wilson Clash V3", "brandname": "", "usercode": "WR-1", "typeid": "cat", "matched_category_path_display": "网球拍", "qty": 2}],
+            "total": 1, "limit": 10, "offset": 0, "has_next": False,
+        }, 200, 5
+
+    monkeypatch.setattr(router, "_request", request)
+    page = await router.catalog_page(ProductSearchInput(query="V3", brand="Wilson", limit=10))
+    assert [row.product_id for row in page.items] == ["p-wilson"]
+    assert calls[0]["brand"] == "Wilson" and calls[0]["query"] == "V3"
+    assert calls[1]["query"] == "Wilson V3" and calls[1].get("brand") is None
+
+
+@pytest.mark.asyncio
+async def test_live_category_tree_preserves_children_without_raw_fields(monkeypatch):
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    router.source = _live_source()
+
+    async def request(capability, values):
+        assert capability == "categories"
+        return {"items": [{"typeid": "root", "text": "全部分类", "path": "全部分类", "level": 1, "children": [{"typeid": "tennis", "text": "网球拍", "path": "球拍/网球拍", "partypeid": "root", "level": 2, "children": []}], "raw_json": "hidden"}]}, 200, 5
+
+    monkeypatch.setattr(router, "_request", request)
+    rows = await router.category_tree()
+    assert rows[0].children[0].name == "网球拍"
+    assert rows[0].children[0].parent_id == "root"

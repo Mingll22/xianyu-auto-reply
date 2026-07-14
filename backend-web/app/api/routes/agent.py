@@ -29,7 +29,7 @@ from common.schemas.agent import (
     AgentToolCallLogResponse,
 )
 from common.schemas.common import ApiResponse
-from common.agent.prompts import PLATFORM_SAFETY_PROMPT
+from common.agent.prompts import PLATFORM_SAFETY_PROMPT, RECOMMENDED_BUSINESS_PROMPT
 from common.agent.product_tools import safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.runtime import AgentRuntime
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
@@ -40,6 +40,7 @@ from common.services.agent_global_service import AgentObservabilityService, Agen
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
 from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash, validate_protected_price_mapping
+from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
 from common.agent.pricing import validate_policy_values
 from common.services.agent_provider_client import AgentProviderClient
@@ -174,6 +175,136 @@ async def _owned_product_source(session: AsyncSession, source_id: int, user_id: 
     if source is None:
         raise HTTPException(404, "商品数据源不存在")
     return source
+
+
+def _catalog_http_error(exc: ProductSourceError) -> HTTPException:
+    status = {
+        "product_not_found": 404,
+        "source_not_configured": 409,
+        "source_disabled": 409,
+        "source_timeout": 504,
+        "source_unavailable": 502,
+        "source_schema_invalid": 502,
+        "source_mapping_invalid": 422,
+    }.get(exc.code, 403 if exc.code in {"source_not_allowed", "source_ssrf_blocked"} else 502)
+    return HTTPException(status, exc.code)
+
+
+def _category_dict(row) -> dict:
+    return {
+        "category_id": row.type_id or row.id,
+        "category_name": row.name,
+        "parent_id": row.parent_id,
+        "path": row.path,
+        "level": row.level,
+        "child_count": len(row.children),
+        "children": [_category_dict(child) for child in row.children],
+    }
+
+
+@product_sources_router.get("/catalog/health")
+async def product_catalog_health(
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> dict:
+    router = ProductSourceRouter(session, current.id)
+    try:
+        source = await router.resolve()
+        await router.category_tree()
+    except ProductSourceError as exc:
+        raise _catalog_http_error(exc) from exc
+    return {
+        "status": "healthy",
+        "source": {
+            "id": source.id,
+            "name": source.name,
+            "version": source.version,
+            "config_hash": source_config_hash(source),
+            "last_test_status": source.last_test_status,
+            "last_test_error_code": source.last_test_error_code,
+            "last_tested_at": source.last_tested_at,
+        },
+    }
+
+
+@product_sources_router.get("/catalog/categories")
+async def product_catalog_categories(
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> dict:
+    try:
+        rows = await ProductSourceRouter(session, current.id).category_tree()
+    except ProductSourceError as exc:
+        raise _catalog_http_error(exc) from exc
+    return {"items": [_category_dict(row) for row in rows]}
+
+
+@product_sources_router.get("/catalog/products")
+async def product_catalog_products(
+    q: str = Query("", max_length=100),
+    category_re: str | None = Query(None, max_length=100),
+    brand: str | None = Query(None, max_length=100),
+    usercode: str | None = Query(None, max_length=200),
+    fullname: str | None = Query(None, max_length=500),
+    category_typeid: str | None = Query(None, max_length=64),
+    include_children: bool = True,
+    only_in_stock: bool = False,
+    only_updated: bool = False,
+    updated_after: str | None = Query(None, max_length=100),
+    sort: str | None = Query(None, max_length=64),
+    limit: int = Query(10, ge=1, le=10),
+    offset: int = Query(0, ge=0, le=100_000),
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> dict:
+    filters = ProductSearchInput(
+        query=q,
+        category_re=category_re,
+        brand=brand,
+        usercode=usercode,
+        fullname=fullname,
+        category_id=category_typeid,
+        include_children=include_children,
+        only_in_stock=only_in_stock,
+        only_updated=only_updated,
+        updated_after=updated_after,
+        sort=sort,
+        limit=limit,
+        offset=offset,
+    )
+    try:
+        page = await ProductSourceRouter(session, current.id).catalog_page(filters)
+    except ProductSourceError as exc:
+        raise _catalog_http_error(exc) from exc
+    return page.model_dump()
+
+
+@product_sources_router.get("/catalog/products/{product_id}")
+async def product_catalog_detail(
+    product_id: str,
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> dict:
+    try:
+        row = await ProductSourceRouter(session, current.id).product(product_id)
+    except ProductSourceError as exc:
+        raise _catalog_http_error(exc) from exc
+    return {
+        "product_id": row.product_id,
+        "title": row.title,
+        "brand": row.brand,
+        "model": row.model,
+        "sku": row.sku,
+        "model_or_sku": row.model_or_sku,
+        "category_id": row.category_id,
+        "category_name": row.category_name,
+        "category_path": row.category_path,
+        "availability_state": row.availability_state,
+        "specification": row.specification,
+        "description": row.description,
+        "image_available": row.image_available,
+        "updated_at": row.updated_at,
+    }
 
 
 @product_sources_router.get("", response_model=list[ProductSourceResponse])
@@ -443,7 +574,7 @@ def _debug_run_item(run: AgentRun, *, credential_id: int | None = None, credenti
         "elapsed_ms": elapsed_ms,
         "retry_count": max(0, retry_count if retry_count is not None else run.provider_call_count - 1),
         "failure_phase": (error or {}).get("stage"),
-        "final_reply": run.final_reply,
+        "final_reply": safe_historical_debug_message_content("assistant", run.final_reply),
         "error_code": (error or {}).get("code", run.error_code),
         "error": error,
         "error_message_summary": run.error_message_summary,
@@ -668,7 +799,7 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
     correlation_id = next((event.safe_summary_json.get("correlation_id") for event in events if isinstance(event.safe_summary_json, dict) and event.safe_summary_json.get("correlation_id")), f"AR-{run.id:08X}")
     retry_count = sum(1 for event in events if event.event_type.endswith("_started") and isinstance(event.safe_summary_json, dict) and int(event.safe_summary_json.get("attempt") or 1) > 1)
-    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"started_at":run.started_at,"finished_at":run.finished_at,"elapsed_ms":elapsed,"final_reply":run.final_reply,"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
+    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"started_at":run.started_at,"finished_at":run.finished_at,"elapsed_ms":elapsed,"final_reply":safe_historical_debug_message_content("assistant", run.final_reply),"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
 
 
 @debug_router.delete("/sessions/{session_id}",status_code=204)
@@ -737,7 +868,7 @@ async def _current_settings(session: AsyncSession, user: User) -> AgentUserSetti
 
 def _settings_response(setting: AgentUserSettings) -> AgentSettingsAdminResponse:
     return AgentSettingsAdminResponse(
-        id=setting.id, settings_version=setting.settings_version, enabled=setting.enabled,
+        id=setting.id, settings_version=setting.settings_version, prompt_version=setting.prompt_version, enabled=setting.enabled,
         provider_preset=setting.provider, base_url=setting.base_url,
         active_credential_id=setting.active_credential_id, active_product_source_id=setting.active_product_source_id, default_model=setting.model,
         temperature=setting.temperature, max_tokens=setting.max_tokens,
@@ -982,6 +1113,12 @@ async def prompt_preview(current: User = Depends(deps.get_current_active_user), 
     return {"platform_prompt_version": "pricing-safe-v1", "effective_prompt_hash": config.effective_prompt_hash, "settings_version": config.settings_version, "business_prompt_length": len(config.effective_prompt) - len(PLATFORM_SAFETY_PROMPT), "safe_summary": "完整 Prompt 仅在服务端运行；此接口不返回 Prompt、凭据或商品数据。"}
 
 
+@admin_settings_router.get("/business-prompt-template")
+async def business_prompt_template(current: User = Depends(deps.get_current_active_user)):
+    del current
+    return {"template": RECOMMENDED_BUSINESS_PROMPT, "template_version": "customer-ready-v1"}
+
+
 @admin_settings_router.put("", response_model=AgentSettingsAdminResponse)
 async def update_agent_settings(
     payload: AgentSettingsUpdate,
@@ -995,6 +1132,7 @@ async def update_agent_settings(
     mapping = {"provider_preset": "provider", "default_model": "model", "system_prompt": "business_prompt"}
     ignored = {"thinking_enabled", "reasoning_effort", "reply_mode"}
     changed = False
+    prompt_changed = False
     for key, value in update_data.items():
         if key in ignored:
             continue
@@ -1004,8 +1142,11 @@ async def update_agent_settings(
         if getattr(setting, field) != value:
             setattr(setting, field, value)
             changed = True
+            prompt_changed = prompt_changed or field == "business_prompt"
     if changed:
         setting.settings_version += 1
+        if prompt_changed:
+            setting.prompt_version += 1
         setting.updated_by = current_admin.id
     await session.flush()
     await session.commit()

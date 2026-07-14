@@ -38,7 +38,9 @@ services:
       PRODUCT_INTELLIGENCE_API_KEY: ""
       # Development/test-only exact host:port exceptions for the managed
       # product-source SSRF policy.  Empty by default and never exposed to UI.
-      PRODUCT_SOURCE_DEV_ALLOWLIST: ${PRODUCT_SOURCE_DEV_ALLOWLIST:-}
+      # Exact development-only exception for the user-run inventory service.
+      # Production compose has no equivalent fallback and remains fail-closed.
+      PRODUCT_SOURCE_DEV_ALLOWLIST: ${PRODUCT_SOURCE_DEV_ALLOWLIST:-host.docker.internal:18080}
       PYTHONDONTWRITEBYTECODE: "1"
       WATCHFILES_FORCE_POLLING: "true"
       BROWSER_HEADLESS: "true"

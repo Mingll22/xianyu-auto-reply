@@ -23,18 +23,23 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models import AgentDebugFixture, AgentProductSource, AgentUserSettings
-from common.schemas.product_intelligence import CategoryOut, InternalProductFacts, ProductSearchInput
+from common.schemas.product_intelligence import AdminSafeProductPage, CategoryOut, InternalProductFacts, ProductSearchInput
 from common.services.product_intelligence_service import ProductIntelligenceError
 
 
 SAFE_PRODUCT_FIELDS = frozenset({
-    "product_id", "title", "brand", "model_or_sku", "category_id", "category_path",
-    "specification", "image_available", "availability_state", "updated_at",
+    "product_id", "title", "brand", "model", "sku", "model_or_sku", "category_id",
+    "category_name", "category_path", "specification", "description", "image_available",
+    "availability_state", "updated_at",
 })
 SAFE_CATEGORY_FIELDS = frozenset({"category_id", "name", "path", "parent_id", "level"})
 PROTECTED_PRICE_FIELDS = frozenset({"cost_price", "wholesale_price", "recommended_retail_price", "minimum_sale_price"})
 FORBIDDEN_FIELD_MARKERS = ("price", "cost", "profit", "margin", "supplier", "raw", "cookie", "token", "secret", "remark")
-INPUT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "offset", "product_id"})
+INPUT_KEYS = frozenset({
+    "query", "category_re", "brand", "usercode", "fullname", "category_id",
+    "include_children", "only_in_stock", "only_updated", "updated_after", "sort",
+    "limit", "offset", "product_id",
+})
 AUTH_TYPES = frozenset({"none", "bearer_token_reference", "api_key_header_reference"})
 _PARAM = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _PATH_TOKEN = re.compile(r"\{product_id\}")
@@ -103,7 +108,22 @@ def validate_source_mapping(parameter_mapping: object, response_mapping: object)
         items_path = raw_response.get("items_path", "items")
         if not isinstance(items_path, str) or _contains_forbidden(items_path):
             raise ProductSourceError("source_mapping_invalid")
-        normalized_responses[capability] = {"items_path": items_path, "fields": safe_fields}
+        paging: dict[str, str] = {}
+        for key in ("total_path", "limit_path", "offset_path", "has_more_path"):
+            path = raw_response.get(key)
+            if path is not None:
+                if not isinstance(path, str) or not path.strip() or _contains_forbidden(path):
+                    raise ProductSourceError("source_mapping_invalid")
+                paging[key] = path.strip()
+        children_path = raw_response.get("children_path", "children")
+        if capability == "categories" and (not isinstance(children_path, str) or not children_path.strip() or _contains_forbidden(children_path)):
+            raise ProductSourceError("source_mapping_invalid")
+        normalized_responses[capability] = {
+            "items_path": items_path,
+            "fields": safe_fields,
+            **paging,
+            **({"children_path": children_path} if capability == "categories" else {}),
+        }
     return normalized_parameters, normalized_responses
 
 
@@ -212,11 +232,18 @@ class SafeProductHttpClient:
                             continue
                         if response.status in {401, 403}:
                             raise ProductSourceError("source_auth_failed")
+                        if response.status == 404:
+                            raise ProductSourceError("product_not_found")
                         if response.status >= 400:
                             raise ProductSourceError("source_unavailable")
-                        body = await response.content.read(self.MAX_BODY_BYTES + 1)
-                        if len(body) > self.MAX_BODY_BYTES:
-                            raise ProductSourceError("source_response_too_large")
+                        chunks: list[bytes] = []
+                        body_size = 0
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            body_size += len(chunk)
+                            if body_size > self.MAX_BODY_BYTES:
+                                raise ProductSourceError("source_response_too_large")
+                            chunks.append(chunk)
+                        body = b"".join(chunks)
                         try:
                             return json.loads(body), response.status, round((time.perf_counter() - started) * 1000)
                         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -250,6 +277,35 @@ def _walk_path(value: Any, path: str) -> Any:
         else:
             return None
     return node
+
+
+_PUBLIC_TITLE_SENSITIVE = re.compile(
+    r"(?:\u00a5|\uffe5|(?:\u539f|\u552e|\u53c2\u8003|\u6279\u53d1|\u6210\u672c|\u6700\u4f4e)?\u4ef7(?:\u683c)?|\u6279\u53d1|\u6210\u672c|\u6bdb\u5229|\u5229\u6da6(?:\u7387)?|"
+    r"recprice|preprice|costprice|wholesale|minimum[ _-]?price|reference[ _-]?price|profit|margin)",
+    re.IGNORECASE,
+)
+_PUBLIC_TITLE_SUFFIX = re.compile(r"\s*[-—_](?:\d{3,6}|推荐.*|严禁.*)\s*$", re.IGNORECASE)
+
+
+def _safe_text(value: Any, *, limit: int) -> str | None:
+    if isinstance(value, list):
+        value = " / ".join(str(part).strip() for part in value if str(part).strip())
+    if value is None:
+        return None
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value)).strip()
+    marker = _PUBLIC_TITLE_SENSITIVE.search(text)
+    if marker:
+        text = text[:marker.start()].rstrip(" \t-\u2014_:：,，;；")
+    text = _PUBLIC_TITLE_SUFFIX.sub("", text).rstrip(" \t-\u2014_:：,，;；")
+    return text[:limit] or None
+
+
+def _availability(value: Any) -> str:
+    if isinstance(value, bool):
+        return "in_stock" if value else "out_of_stock"
+    if isinstance(value, (int, float)):
+        return "in_stock" if value > 0 else "out_of_stock"
+    return "unknown"
 
 
 class ProductSourceRouter:
@@ -345,20 +401,89 @@ class ProductSourceRouter:
         if not isinstance(entries, list):
             raise ProductSourceError("source_schema_invalid")
         fields = mappings["categories"]["fields"]
-        result: list[CategoryOut] = []
-        for entry in entries[:200]:
-            if not isinstance(entry, dict):
-                continue
+        children_path = mappings["categories"].get("children_path", "children")
+        seen = 0
+
+        def convert(entry: Any, depth: int) -> CategoryOut | None:
+            nonlocal seen
+            if not isinstance(entry, dict) or seen >= 2000:
+                return None
+            seen += 1
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
+            category_id = _safe_text(data.get("category_id"), limit=64)
+            name = _safe_text(data.get("name"), limit=200)
+            if not category_id or not name:
+                raise ProductSourceError("source_schema_invalid")
+            children = [child for raw_child in (_walk_path(entry, children_path) or []) if (child := convert(raw_child, depth + 1)) is not None]
             try:
-                result.append(CategoryOut(id=str(data["category_id"]), type_id=str(data["category_id"]), name=str(data["name"]), path=data.get("path"), parent_id=data.get("parent_id"), level=int(data["level"]) if data.get("level") is not None else 1, children=[]))
+                return CategoryOut(
+                    id=category_id,
+                    type_id=category_id,
+                    name=name,
+                    path=_safe_text(data.get("path"), limit=500),
+                    parent_id=_safe_text(data.get("parent_id"), limit=64),
+                    level=int(data["level"]) if data.get("level") is not None else depth,
+                    children=children,
+                )
             except (TypeError, ValueError):
                 raise ProductSourceError("source_schema_invalid")
-        return result
+
+        return [row for entry in entries if (row := convert(entry, 1)) is not None]
 
     async def search_page(self, payload: ProductSearchInput) -> tuple[list[InternalProductFacts], str]:
         raw, _, _ = await self._request("search", payload.model_dump())
-        return await self._products_from("search", raw, payload.limit), "unknown"
+        rows = await self._products_from("search", raw, payload.limit)
+        _, mappings = validate_source_mapping((self.source or await self.resolve()).parameter_mapping_json, (self.source or await self.resolve()).response_mapping_json)
+        total = _walk_path(raw, mappings["search"].get("total_path", "total"))
+        return rows, "exact" if isinstance(total, int) else "unknown"
+
+    async def catalog_page(self, payload: ProductSearchInput) -> AdminSafeProductPage:
+        raw, _, _ = await self._request("search", payload.model_dump())
+        rows = await self._products_from("search", raw, payload.limit)
+        # The live inventory API exposes a ``brand`` filter, but legacy rows
+        # often leave ``brandname`` empty while retaining the brand in
+        # ``fullname``.  Preserve the declared filter first, then use the
+        # service's verified full-text ``q`` semantics as a bounded fallback.
+        if payload.brand and not rows:
+            fallback_query = " ".join(part for part in (payload.brand, payload.query) if part)
+            fallback = payload.model_copy(update={"query": fallback_query, "brand": None})
+            raw, _, _ = await self._request("search", fallback.model_dump())
+            rows = await self._products_from("search", raw, payload.limit)
+        _, mappings = validate_source_mapping((self.source or await self.resolve()).parameter_mapping_json, (self.source or await self.resolve()).response_mapping_json)
+        mapping = mappings["search"]
+        total = _walk_path(raw, mapping.get("total_path", "total"))
+        returned_limit = _walk_path(raw, mapping.get("limit_path", "limit"))
+        returned_offset = _walk_path(raw, mapping.get("offset_path", "offset"))
+        has_more = _walk_path(raw, mapping.get("has_more_path", "has_next"))
+        safe_items = [
+            {
+                "product_id": row.product_id,
+                "title": row.title,
+                "brand": row.brand,
+                "model": row.model,
+                "sku": row.sku,
+                "model_or_sku": row.model_or_sku,
+                "category_id": row.category_id,
+                "category_name": row.category_name,
+                "category_path": row.category_path,
+                "availability_state": row.availability_state,
+                "image_available": row.image_available,
+                "updated_at": row.updated_at,
+                "specification": row.specification,
+                "description": row.description,
+            }
+            for row in rows
+        ]
+        safe_total = int(total) if isinstance(total, (int, float)) and total >= 0 else payload.offset + len(rows)
+        safe_limit = int(returned_limit) if isinstance(returned_limit, (int, float)) else payload.limit
+        safe_offset = int(returned_offset) if isinstance(returned_offset, (int, float)) else payload.offset
+        return AdminSafeProductPage(
+            items=safe_items,
+            total=safe_total,
+            limit=min(max(safe_limit, 1), 100),
+            offset=max(safe_offset, 0),
+            has_more=bool(has_more) if isinstance(has_more, bool) else safe_offset + len(rows) < safe_total,
+        )
 
     async def product(self, product_id: str) -> InternalProductFacts:
         raw, _, _ = await self._request("detail", {"product_id": product_id})
@@ -405,8 +530,17 @@ class ProductSourceRouter:
             if not isinstance(entry, dict):
                 continue
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
+            data["title"] = _safe_text(data.get("title"), limit=500)
+            for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("updated_at", 100)):
+                data[key] = _safe_text(data.get(key), limit=size)
+            if not data.get("sku") and data.get("model_or_sku"):
+                data["sku"] = data["model_or_sku"]
+            if not data.get("model_or_sku") and data.get("sku"):
+                data["model_or_sku"] = data["sku"]
+            if not data.get("category_name") and data.get("category_path"):
+                data["category_name"] = str(data["category_path"]).split(" / ")[-1]
             data["image_available"] = bool(data.get("image_available"))
-            data["availability_state"] = "recorded" if data.get("availability_state") else "unknown"
+            data["availability_state"] = _availability(data.get("availability_state"))
             try:
                 result.append(InternalProductFacts.model_validate(data))
             except Exception:
