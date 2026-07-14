@@ -76,6 +76,46 @@ def test_grounded_model_or_sku_is_allowed_in_customer_reply():
     assert validate_final_chat_reply(reply, confirmed_user_messages=["搜索网球拍"], tool_summaries=[grounded]) == reply
 
 
+def test_safe_detail_specification_and_description_ground_final_reply():
+    grounded = _summary({
+        "product_id": "detail-1",
+        "title": "Wilson Clash 100",
+        "brand": "Wilson",
+        "model_or_sku": "WR-100",
+        "category_path": "网球拍/Wilson",
+        "availability_state": "in_stock",
+        "specification": "STRING-BED 16x19",
+        "description": "奶油白配色",
+    })
+    reply = "Wilson Clash 100 的规格记录为 STRING-BED 16x19，奶油白配色，库存状态为 in_stock。"
+    assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
+
+
+def test_category_names_are_grounded_by_safe_category_tool_summary():
+    summary = {
+        "result_count": 2,
+        "categories": [
+            {"category_id": "10001", "category_name": "Wilson 网球拍", "path": "运动/Wilson 网球拍"},
+            {"category_id": "10002", "category_name": "Babolat 网球拍", "path": "运动/Babolat 网球拍"},
+        ],
+    }
+    reply = "店里有 Wilson 网球拍和 Babolat 网球拍等分类，你想先了解哪个品牌？"
+    assert validate_final_chat_reply(reply, confirmed_user_messages=["你们主要卖什么？"], tool_summaries=[summary]) == reply
+
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNGROUNDED_ENTITY"):
+        validate_final_chat_reply("店里还有 Yonex 网球拍。", confirmed_user_messages=["你们主要卖什么？"], tool_summaries=[summary])
+
+
+@pytest.mark.parametrize("unsafe_reply", [
+    "这款轻量好上手。",
+    "这款适合打旋转。",
+    "目前确认有库存的就是这三款。",
+])
+def test_search_results_cannot_be_extended_into_unsupported_sales_claims(unsafe_reply):
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"):
+        validate_final_chat_reply(unsafe_reply, confirmed_user_messages=["有哪些网球拍？"], tool_summaries=[_summary()])
+
+
 def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting_text():
     products = [
         {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}
@@ -95,6 +135,59 @@ def test_historical_tool_evidence_can_ground_follow_up_without_repeating_brand()
         tool_summaries=[],
         grounded_tool_summaries=[grounded],
     ) == reply
+
+
+def test_current_search_result_cannot_borrow_extra_brand_from_historical_categories():
+    current = _summary({"product_id": "wilson-1", "title": "Wilson 网球拍", "brand": "Wilson"}, query="网球拍")
+    historical = {
+        "result_count": 2,
+        "categories": [
+            {"category_id": "wilson", "category_name": "Wilson 网球拍"},
+            {"category_id": "yonex", "category_name": "YONEX 网球拍"},
+        ],
+    }
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNGROUNDED_ENTITY"):
+        validate_final_chat_reply(
+            "本次查到 Wilson 网球拍，YONEX 也有库存。",
+            confirmed_user_messages=["现在有哪些网球拍？"],
+            tool_summaries=[current],
+            grounded_tool_summaries=[historical, current],
+        )
+
+
+def test_detail_may_reuse_stock_status_only_for_same_grounded_product_id():
+    current = _summary({
+        "product_id": "same-1",
+        "title": "Wilson Clash 100",
+        "brand": "Wilson",
+        "availability_state": "unknown",
+    })
+    matching_history = _summary({
+        "product_id": "same-1",
+        "title": "Wilson Clash 100",
+        "brand": "Wilson",
+        "availability_state": "in_stock",
+    })
+    other_history = _summary({
+        "product_id": "other-1",
+        "title": "Wilson Blade 100",
+        "brand": "Wilson",
+        "availability_state": "in_stock",
+    })
+    reply = "Wilson Clash 100 的搜索记录显示有货。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["查询 Wilson Clash 100 详情"],
+        tool_summaries=[current],
+        grounded_tool_summaries=[matching_history, current],
+    ) == reply
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSUPPORTED_AVAILABILITY"):
+        validate_final_chat_reply(
+            reply,
+            confirmed_user_messages=["查询 Wilson Clash 100 详情"],
+            tool_summaries=[current],
+            grounded_tool_summaries=[other_history, current],
+        )
 
 
 def test_internal_content_filter_does_not_reject_regular_words_by_themselves():

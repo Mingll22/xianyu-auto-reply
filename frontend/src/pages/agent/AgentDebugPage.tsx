@@ -8,7 +8,7 @@ import {
 import {
   archiveAgentDebugSession, cleanupAgentDebugFixture, cleanupOrphanedAgentDebugTraces,
   getAgentCredentials, getAgentDebugFixture, getAgentDebugRuns, getAgentDebugSession,
-  getAgentDebugTrace, getAgentSettings, initializeAgentDebugFixture,
+  getAgentDebugTrace, getAgentSettings, getProductCatalogHealth, initializeAgentDebugFixture,
   listAgentDebugSessions, renameAgentDebugSession, rerunAgentDebugRun, runAgentDebug,
   setAgentDebugFixtureMode,
   type AgentCredential, type AgentSettings, type DebugFixtureMode,
@@ -112,6 +112,7 @@ export function AgentDebugPage() {
   const fixtureAvailable = isAgentDebugFixtureAvailable(import.meta.env.MODE)
   const initial = useRef(getInitialDebugSession(window.location.search, localStorage.getItem(AGENT_DEBUG_SESSION_STORAGE_KEY)))
   const [settings, setSettings] = useState<AgentSettings | null>(null)
+  const [productSourceName, setProductSourceName] = useState<string | null>(null)
   const [credentials, setCredentials] = useState<AgentCredential[]>([])
   const [sessions, setSessions] = useState<DebugSessionListItem[]>([])
   const [sessionTotal, setSessionTotal] = useState(0)
@@ -139,7 +140,7 @@ export function AgentDebugPage() {
   const [traceVisible, setTraceVisible] = useState(120)
   const [fixture, setFixture] = useState<DebugFixtureStatus | null>(null)
   const [fixtureBusy, setFixtureBusy] = useState(false)
-  const [input, setInput] = useState('')
+  const [input, setInput] = useState(() => (new URLSearchParams(window.location.search).get('question') || '').slice(0, 1000))
   const [running, setRunning] = useState(false)
   const [rerunBusy, setRerunBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -170,8 +171,8 @@ export function AgentDebugPage() {
   useEffect(() => { localStorage.setItem(`${TRACE_FILTER_STORAGE_KEY}:query`, traceSearch) }, [traceSearch])
 
   const refreshScope = useCallback(async () => {
-    const [nextSettings, nextCredentials] = await Promise.all([getAgentSettings(), getAgentCredentials()])
-    setSettings(nextSettings); setCredentials(nextCredentials)
+    const [nextSettings, nextCredentials, catalogHealth] = await Promise.all([getAgentSettings(), getAgentCredentials(), getProductCatalogHealth().catch(() => null)])
+    setSettings(nextSettings); setCredentials(nextCredentials); setProductSourceName(catalogHealth?.source.name || null)
   }, [])
 
   const resetNewSession = useCallback(() => {
@@ -405,7 +406,7 @@ export function AgentDebugPage() {
       </header>
 
       <section className="flex min-h-9 shrink-0 items-center gap-x-5 overflow-x-auto border-b border-slate-200 px-1 pb-2 dark:border-slate-800" aria-label="调试运行状态">
-        <HeaderFact label="自动触发" value={settings?.enabled ? '已开启' : '已关闭'} tone={settings?.enabled ? 'warning' : 'normal'}/><HeaderFact label="调试运行" value="可用" tone="success"/><HeaderFact label="模型" value={`${settings?.provider_preset === 'deepseek_official' ? 'DeepSeek' : settings?.provider_preset || '未配置'} / ${settings?.default_model || '未配置'}`}/><HeaderFact label="凭据" value={activeCredential ? (activeCredential.last_test_status === 'healthy' ? '健康' : '已激活') : '未配置'} tone={activeCredential ? 'success' : 'warning'}/><HeaderFact label="商品源" value={fixture?.product_source?.name || (settings?.active_product_source_id ? '已配置' : '未配置')}/><HeaderFact label="工具" value={String(settings?.allowed_tools?.length || 0)}/><HeaderFact label="价格策略" value="服务端校验"/><HeaderFact label="Session" value={selectedSession ? selectedSession.slice(0, 8) : '新会话'}/><HeaderFact label="Run" value={current ? `#${current.run_id} ${statusLabel(current.status)}` : '未选择'}/>
+        <HeaderFact label="自动触发" value={settings?.enabled ? '已开启' : '已关闭'} tone={settings?.enabled ? 'warning' : 'normal'}/><HeaderFact label="调试运行" value="可用" tone="success"/><HeaderFact label="模型" value={`${settings?.provider_preset === 'deepseek_official' ? 'DeepSeek' : settings?.provider_preset || '未配置'} / ${settings?.default_model || '未配置'}`}/><HeaderFact label="凭据" value={activeCredential ? (activeCredential.last_test_status === 'healthy' ? '健康' : '已激活') : '未配置'} tone={activeCredential ? 'success' : 'warning'}/><HeaderFact label="商品源" value={fixture?.product_source?.name || productSourceName || (settings?.active_product_source_id ? '已配置' : '未配置')}/><HeaderFact label="工具" value={String(settings?.allowed_tools?.length || 0)}/><HeaderFact label="价格策略" value="服务端校验"/><HeaderFact label="Session" value={selectedSession ? selectedSession.slice(0, 8) : '新会话'}/><HeaderFact label="Run" value={current ? `#${current.run_id} ${statusLabel(current.status)}` : '未选择'}/>
       </section>
 
       <div className="shrink-0" aria-live="polite">{error ? <SafeErrorPanel title="操作未完成" detail={error} code="agent_debug_request_failed"/> : notice ? <p className="flex items-center gap-2 border-l-2 border-emerald-500 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-100"><Check size={14}/>{notice}</p> : null}</div>

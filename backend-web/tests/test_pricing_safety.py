@@ -53,6 +53,17 @@ def test_output_requires_quote_and_exact_amount():
         QuoteBoundOutputValidator.validate("可以，19元。", price_intent=True, quote=_quote())
 
 
+@pytest.mark.parametrize("text", [
+    "价格需要进一步确认。",
+    "这款价格需要人工确认，我确认后再回复您。",
+])
+def test_unconfigured_pricing_allows_only_amount_free_manual_deferral(text):
+    assert QuoteBoundOutputValidator.validate(text, price_intent=True, quote=None) == text
+
+    with pytest.raises(PricingError, match="quote_required"):
+        QuoteBoundOutputValidator.validate("我稍后再看看。", price_intent=True, quote=None)
+
+
 @pytest.mark.parametrize("text", ["20元到30元", "约20元，也可以21元", "2 0元", "￥20和20元"])
 def test_ambiguous_or_multiple_amounts_fail_closed(text):
     with pytest.raises(PricingError):

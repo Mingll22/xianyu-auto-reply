@@ -29,13 +29,17 @@ interface TabsStore {
 export const routeTitles: Record<string, string> = {
   '/admin/agent/overview': 'Agent 概览',
   '/admin/agent/config': 'Agent 配置',
+  '/admin/agent/model': '模型与凭据',
+  '/admin/agent/reply-policy': '回复策略',
+  '/admin/agent/product-sources': '商品数据源',
+  '/admin/agent/pricing': '价格策略',
   '/admin/agent/debug': 'Agent 调试',
   '/admin/agent/runs': '运行记录',
   '/admin/agent/key': 'Agent 配置',
   '/admin/agent/prompt': 'Agent 配置',
   '/admin/agent/status': 'Agent 概览',
   '/admin/agent/logs': '运行记录',
-  '/admin/agent/products': 'Agent 配置',
+  '/admin/agent/products': '商品查询',
   '/admin/agent/config?section=product': 'Agent 配置',
   '/dashboard': '仪表盘',
   '/accounts': '账号管理',
@@ -103,9 +107,8 @@ export const routeTitles: Record<string, string> = {
 }
 
 const legacyAgentTabTargets: Record<string, string> = {
-  '/admin/agent/key': '/admin/agent/config',
-  '/admin/agent/prompt': '/admin/agent/config',
-  '/admin/agent/products': '/admin/agent/config?section=product',
+  '/admin/agent/key': '/admin/agent/model',
+  '/admin/agent/prompt': '/admin/agent/reply-policy',
   '/admin/agent/status': '/admin/agent/overview',
   '/admin/agent/logs': '/admin/agent/runs',
 }

@@ -215,7 +215,15 @@ class QuoteBoundOutputValidator:
         amounts = extract_price_amounts(text)
         if not amounts:
             if price_intent and quote is None:
-                raise PricingError("quote_required")
+                safe_deferral = any(phrase in text for phrase in (
+                    "价格需要进一步确认",
+                    "价格需要确认",
+                    "价格需进一步确认",
+                    "价格需人工确认",
+                    "价格需要人工确认",
+                ))
+                if not safe_deferral:
+                    raise PricingError("quote_required")
             return text
         if len(amounts) != 1 or quote is None:
             raise PricingError("price_manual_review_required" if quote is not None else "quote_required")

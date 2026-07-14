@@ -45,6 +45,10 @@ _UNSAFE_PROMISES = (
     "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格", "发货时间",
     "保证发货", "退款结果", "售后结果",
 )
+_UNSUPPORTED_PRODUCT_CLAIMS = (
+    "轻量好上手", "控球更稳", "控球更精准", "追求旋转", "适合打旋转",
+    "适合喜欢", "适合追求", "力量感的打法", "就是这三款", "只有这三款",
+)
 
 
 def normalize_chat_plain_text(value: Any, *, max_length: int = MAX_CHAT_REPLY_LENGTH) -> str:
@@ -133,6 +137,7 @@ def final_reply_instruction(
     return (
         "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
+        "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
         "可用性、成交价和发货均需人工确认。"
         + evidence_rule
     )
@@ -162,24 +167,68 @@ def validate_final_chat_reply(
         raise ChatReplyValidationError("CHAT_REPLY_INTERNAL_CONTENT")
     if any(promise in text for promise in _UNSAFE_PROMISES):
         raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE")
+    if any(claim in text for claim in _UNSUPPORTED_PRODUCT_CLAIMS):
+        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
+    # A fresh tool result is the fact boundary for the current answer.  Older
+    # categories/products may help the Provider choose arguments, but cannot
+    # ground extra brands, models or availability claims omitted by this run.
+    current_has_facts = any(
+        _tool_matches([summary]) or isinstance(summary.get("categories"), list)
+        for summary in summaries
+    )
+    fact_summaries = list(summaries if current_has_facts else grounded_summaries)
+    if current_has_facts:
+        current_product_ids = {
+            str(row.get("product_id"))
+            for row in _tool_matches(summaries)
+            if row.get("product_id")
+        }
+        if current_product_ids:
+            for historical in grounded_summaries:
+                matching = [
+                    row for row in _tool_matches([historical])
+                    if str(row.get("product_id")) in current_product_ids
+                ]
+                if matching:
+                    fact_summaries.append({"products": matching})
     evidence = "\n".join(str(item or "") for item in confirmed_user_messages)
-    for match in _tool_matches(grounded_summaries):
+    for match in _tool_matches(fact_summaries):
         evidence += "\n" + " ".join(
             str(match.get(key) or "")
-            for key in ("title", "brand", "model_or_sku", "category_path")
+            for key in (
+                "title", "brand", "model_or_sku", "category_path",
+                "availability_state", "specification", "description",
+            )
         )
+    for summary in fact_summaries:
+        categories = summary.get("categories")
+        if not isinstance(categories, list):
+            continue
+        for category in categories:
+            if isinstance(category, dict):
+                evidence += "\n" + " ".join(
+                    str(category.get(key) or "")
+                    for key in ("category_name", "path")
+                )
     known_ascii = {token.casefold() for token in _ASCII_ENTITY_RE.findall(evidence)}
     for token in _ASCII_ENTITY_RE.findall(text):
         normalized = token.casefold()
-        if _WEAK_ENTITY_RE.match(token) or normalized in {"html", "json"}:
+        if _WEAK_ENTITY_RE.match(token) or normalized in {"html", "json", "sku", "id", "model"}:
             continue
         if normalized not in known_ascii:
             raise ChatReplyValidationError("CHAT_REPLY_UNGROUNDED_ENTITY")
 
-    if _displayed_grounded_product_count(text, grounded_summaries) > MAX_DISPLAYED_PRODUCTS:
+    availability_states = {
+        str(match.get("availability_state") or "")
+        for match in _tool_matches(fact_summaries)
+    }
+    if any(claim in text for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
+        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_AVAILABILITY")
+
+    if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:
         raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PRODUCTS")
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]

@@ -121,6 +121,11 @@ def test_historical_debug_message_projection_preserves_buyer_input_but_hides_leg
     assert safe_historical_debug_message_content("assistant", legacy_reply) == "旧版回复包含未验证价格信息，已隐藏"
 
 
+def test_historical_debug_message_projection_hides_unconfirmed_numeric_description():
+    legacy_reply = "商品名称：安全标题\n描述字段；无；2179（商品库描述）"
+    assert safe_historical_debug_message_content("assistant", legacy_reply) == "旧版回复包含未验证价格信息，已隐藏"
+
+
 def test_historical_debug_message_projection_fails_closed_for_legacy_tool_and_unknown_price_content_without_removing_model_numbers():
     assert safe_historical_debug_message_content("tool", "reference_price=1999; preprice=1800") == "旧版商品记录已安全隐藏内部价格信息"
     assert safe_historical_debug_message_content("legacy", "recprice 1999") == "旧版商品记录已安全隐藏内部价格信息"

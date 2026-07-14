@@ -65,6 +65,7 @@ class AgentSettingsAdminResponse(BaseModel):
 
     id: int
     settings_version: int
+    prompt_version: int
     enabled: bool
     provider_preset: str
     base_url: str

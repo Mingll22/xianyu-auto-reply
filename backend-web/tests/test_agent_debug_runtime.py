@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent import runtime as runtime_module
-from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key
+from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key, required_product_tool_for_message, search_query_is_grounded
 from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
@@ -53,6 +53,26 @@ def _legacy_test_config_adapter(monkeypatch):
         )
 
     monkeypatch.setattr(runtime_module.AgentUserConfigResolver, "resolve", resolve)
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("商品库里有哪些分类？", "product.list_categories"),
+    ("现在有哪些网球拍？", "product.search_products"),
+    ("商品库里有 Clash 100 型号的网球拍吗？", "product.search_products"),
+    ("推荐三款网球拍给我。", "product.search_products"),
+    ("请查询这款商品的详细信息", "product.get_product_detail"),
+    ("你好，可以介绍一下店里吗？", None),
+    ("这款最低多少钱？", None),
+])
+def test_explicit_catalog_questions_require_fresh_tool_evidence(question, expected):
+    assert required_product_tool_for_message(question) == expected
+
+
+def test_search_query_must_be_grounded_in_latest_user_message():
+    assert search_query_is_grounded("Clash 100 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
+    assert search_query_is_grounded("Wilson 网球拍", "商品库里有 Wilson 品牌的网球拍吗？")
+    assert search_query_is_grounded("V3", "V3的拍子有哪些？")
+    assert not search_query_is_grounded("Wilson 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
 
 
 class _Result:
@@ -309,7 +329,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     monkeypatch.setattr(runtime, "_conversation", conversation)
     monkeypatch.setattr(runtime, "_call_provider", provider)
     monkeypatch.setattr(runtime, "_tool", tool)
-    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:cap", content="查询", force=True, debug=True)
+    result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:cap", content="查询 Wilson", force=True, debug=True)
     assert result.status == "generated"
     assert result.provider_call_count == 2
     assert tool_calls == 1
@@ -326,6 +346,7 @@ async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(m
         "result_count": 1,
         "query": "Clash",
         "products": [{"product_id": "verified-clash-v3", "title": "Wilson Clash V3", "brand": "Wilson", "category_path": "球拍", "availability_state": "recorded", "image_available": False}],
+        "categories": [{"category_id": "rackets", "category_name": "Wilson 网球拍", "path": "球拍/Wilson 网球拍"}],
     }
     provider_messages = []
 
@@ -350,6 +371,7 @@ async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(m
     grounding_context = [message["content"] for message in provider_messages if message["role"] == "system" and "已验证的商品依据" in message["content"]]
     assert len(grounding_context) == 1
     assert "verified-clash-v3" in grounding_context[0]
+    assert "Wilson 网球拍" in grounding_context[0]
     assert "raw_json" not in grounding_context[0]
 
 

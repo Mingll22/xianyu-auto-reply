@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio, hashlib, json, time, uuid
+import asyncio, hashlib, json, re, time, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -30,6 +30,38 @@ def stable_source_message_id(*, cookie_id: str, chat_id: str, item_id: str | Non
     """没有平台消息 ID 时的稳定兜底键，绝不使用当前时间制造重复 Run。"""
     raw = "\x1f".join((cookie_id, chat_id, item_id or "", sender_id, message_time or "", content.strip()))
     return f"fallback:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:48]}"
+
+
+def required_product_tool_for_message(content: str) -> str | None:
+    """Return the fresh evidence source required by an explicit catalog ask."""
+    text = str(content or "").strip().casefold()
+    if not text:
+        return None
+    if any(word in text for word in ("多少钱", "最低多少", "最低价", "成本价", "报价", "优惠", "砍价")):
+        return None
+    if any(word in text for word in ("详情", "详细信息", "规格参数")):
+        return "product.get_product_detail"
+    if ("分类" in text or "品类" in text) and any(
+        word in text for word in ("哪些", "什么", "列出", "查询", "看看")
+    ):
+        return "product.list_categories"
+    if any(word in text for word in (
+        "有哪些", "有库存", "现货", "在售", "推荐", "比较", "对比",
+        "搜索", "查找", "商品库里有", "商品库中有", "有没有",
+    )):
+        return "product.search_products"
+    return None
+
+
+def search_query_is_grounded(query: object, current_user_message: str) -> bool:
+    """Fail closed when a Provider backfills a prior search into this turn."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    message = str(current_user_message or "").casefold()
+    tokens = re.findall(r"[a-z][a-z0-9-]{1,}|\d{2,}|[\u4e00-\u9fff]{2,}", query.casefold())
+    if not tokens:
+        return False
+    return all(token in message for token in tokens)
 
 class AgentConversationLock:
     def __init__(self, cookie_id:str, chat_id:str, item_id:str|None): self.key=f"agent:conversation-lock:{cookie_id}:{chat_id}:{item_id or ''}"; self.token=str(uuid.uuid4()); self.locked=False
@@ -108,8 +140,19 @@ class AgentRuntime:
         matches = summary.get("products", summary.get("top_matches"))
         if isinstance(matches, list):
             safe["products"] = [
-                safe_historical_product_projection(row, include_specification=False)
+                safe_historical_product_projection(row, include_specification=True, include_description=True)
                 for row in matches[:5] if isinstance(row, dict)
+            ]
+        categories = summary.get("categories")
+        if isinstance(categories, list):
+            safe["categories"] = [
+                {
+                    key: row.get(key)
+                    for key in ("category_id", "category_name", "parent_id", "path", "child_count")
+                    if row.get(key) is not None
+                }
+                for row in categories[:50]
+                if isinstance(row, dict)
             ]
         if summary.get("quote_id"):
             return {key: summary.get(key) for key in ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code") if summary.get(key) is not None}
@@ -138,12 +181,33 @@ class AgentRuntime:
                     break
             if len(products) >= 20:
                 break
-        if not products:
+        categories: list[dict[str, Any]] = []
+        known_categories: set[str] = set()
+        for summary in summaries:
+            for category in summary.get("categories", []):
+                if not isinstance(category, dict):
+                    continue
+                category_id = str(category.get("category_id") or "").strip()
+                if not category_id or category_id in known_categories:
+                    continue
+                known_categories.add(category_id)
+                categories.append({
+                    key: category.get(key)
+                    for key in ("category_id", "category_name", "parent_id", "path", "child_count")
+                    if category.get(key) is not None
+                })
+                if len(categories) >= 50:
+                    break
+            if len(categories) >= 50:
+                break
+        if not products and not categories:
             return None
+        context = {"products": products, "categories": categories}
         return (
-            "以下是当前会话中已验证的商品依据，仅用于本轮事实核验和工具参数选择："
-            + json.dumps(products, ensure_ascii=False, separators=(",", ":"))
-            + "。如需调用 get_product_detail，product_id 必须逐字使用上述 product_id；标题、型号或猜测文本都不是有效 product_id。"
+            "以下是当前会话中已验证的商品依据（安全摘要），仅用于本轮事实核验和工具参数选择："
+            + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+            + "。列出、搜索、推荐、筛选或确认当前商品时仍须在当前轮调用搜索工具。"
+            + "如需调用 get_product_detail，product_id 必须逐字使用上述 products 中的 product_id；标题、型号或猜测文本都不是有效 product_id。"
         )
     async def _conversation_grounding(self, conversation_id: int, *, limit: int = 12) -> tuple[list[dict[str, Any]], set[str]]:
         rows = (await self.session.execute(
@@ -152,7 +216,7 @@ class AgentRuntime:
             .where(
                 AgentRun.conversation_id == conversation_id,
                 AgentToolCall.success.is_(True),
-                AgentToolCall.tool_name.in_(("product.search_products", "product.get_product_detail", "search_products", "search_products_by_category", "get_product_detail")),
+                AgentToolCall.tool_name.in_(("product.list_categories", "product.search_products", "product.get_product_detail", "list_categories", "list_product_categories", "search_products", "search_products_by_category", "get_product_detail")),
             )
             .order_by(AgentToolCall.id.desc())
             .limit(limit)
@@ -280,9 +344,19 @@ class AgentRuntime:
             grounding_context = self._grounding_context_instruction(historical_tool_summaries)
             if grounding_context:
                 messages.append({"role": "system", "content": grounding_context})
+            messages.append({
+                "role": "system",
+                "content": (
+                    "只回答对话中最后一条 user 消息。历史问题仅用于理解指代和选择已验证商品，"
+                    "不得补答、合并或重复之前失败的问题。"
+                ),
+            })
             max_tool_rounds = config.max_tool_rounds
             final_reply_retry = False
             tool_round_completed = False
+            required_product_tool = required_product_tool_for_message(content)
+            forced_tool_decision = False
+            forced_argument_decision = False
             # 预留一次禁工具的输出纠正机会；模型候选不合规时不应靠放宽
             # 校验来“修复”，也不应再次执行商品工具。
             for round_no in range(max_tool_rounds + 2):
@@ -306,7 +380,66 @@ class AgentRuntime:
                         break
                 if error: run.status="provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
+                called_stable_tools = {
+                    self.tool_registry.stable_name_from_provider((call.get("function") or {}).get("name", ""))
+                    for call in calls
+                    if isinstance(call, dict)
+                }
+                if (
+                    calls
+                    and required_product_tool in {"product.list_categories", "product.search_products"}
+                    and required_product_tool not in called_stable_tools
+                    and not forced_tool_decision
+                ):
+                    forced_tool_decision = True
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "当前工具选择不能为本轮问题提供所需的新证据。"
+                            f"请改为调用 {required_product_tool}；不要复述历史回答，也不要调用其他商品工具。"
+                        ),
+                    })
+                    continue
+                ungrounded_search = False
+                for call in calls:
+                    function = call.get("function") if isinstance(call, dict) else None
+                    stable_name = self.tool_registry.stable_name_from_provider(
+                        (function or {}).get("name", "")
+                    )
+                    if stable_name != "product.search_products":
+                        continue
+                    raw_arguments = (function or {}).get("arguments", "")
+                    try:
+                        parsed_arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+                    except (TypeError, ValueError):
+                        parsed_arguments = {}
+                    if not isinstance(parsed_arguments, dict) or not search_query_is_grounded(
+                        parsed_arguments.get("query"),
+                        content,
+                    ):
+                        ungrounded_search = True
+                        break
+                if ungrounded_search and not forced_argument_decision:
+                    forced_argument_decision = True
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "搜索参数包含当前最后一条 user 消息没有提供的品牌、型号或关键词。"
+                            "不要补答历史问题；请只用当前最后一条 user 消息中的核心商品词重新调用 product.search_products。"
+                        ),
+                    })
+                    continue
                 if not calls:
+                    if request_tools and required_product_tool in allowed and not forced_tool_decision:
+                        forced_tool_decision = True
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                "当前问题明确要求新的商品事实，但本轮尚无对应工具证据。"
+                                f"请调用 {required_product_tool} 获取当前安全结果后再回答；不要直接复述历史回答。"
+                            ),
+                        })
+                        continue
                     await self._event_writer.emit("output_validation_started", phase="output_validation", status="running", summary={"attempt": 2 if final_reply_retry else 1})
                     try:
                         text = validate_final_chat_reply(
@@ -326,10 +459,28 @@ class AgentRuntime:
                         if final_reply_retry:
                             run.status="validation_failed";run.error_code="output_validation_failed";break
                         final_reply_retry = True
+                        correction_focus = {
+                            "CHAT_REPLY_INTERNAL_CONTENT": (
+                                "不要出现商品 ID、英文技术字段名、工具、接口、系统或实现，也不要解释哪些价格、成本、原始数据或内部字段没有提供；"
+                                "只陈述安全结果中非空的商品名称、型号或 SKU、分类、规格和库存状态。"
+                            ),
+                            "CHAT_REPLY_UNGROUNDED_ENTITY": (
+                                "所有英文品牌、系列、型号、SKU 和规格片段必须逐字来自本轮安全工具结果；不要补充历史分类中的其他品牌。"
+                            ),
+                            "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": (
+                                "删除手感、打法、旋转、力量、控球、适用人群和推荐理由等推断；只比较可逐字核对的字段。"
+                            ),
+                            "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": (
+                                "当前安全结果没有 in_stock 依据时，不得说有货、现货或在售；请改为库存状态需要人工确认。"
+                            ),
+                        }.get(exc.code, "")
                         messages.append({"role": "system", "content": (
                             "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
                             "不得承诺实时库存、一定有货、保证有货、未由报价工具产生的价格、库存数字或发货；不得提及商品 ID、内部字段或实现说明；"
-                            "可用性和发货均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。不得调用工具。"
+                            "不得从名称、重量、线床或规格推断手感、旋转、力量、控球、适用人群或推荐理由；"
+                            "查询结果有上限时不得声称只有这些商品；可用性和发货均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。"
+                            + correction_focus
+                            + "不得调用工具。"
                         )})
                         continue
                     quote_summary = next((item for item in reversed(current_tool_summaries) if item.get("quote_id")), None)

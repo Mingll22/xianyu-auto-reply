@@ -97,8 +97,13 @@ const CloseNoticeBatches = React.lazy(() => import('@/pages/closeNoticeLogs/Clos
 const CloseNoticeBatchDetailPage = React.lazy(() => import('@/pages/closeNoticeLogs/CloseNoticeBatchDetail').then(m => ({ default: m.CloseNoticeBatchDetailPage })))
 const RedFlowerBatches = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatches').then(m => ({ default: m.RedFlowerBatches })))
 const RedFlowerBatchDetailPage = React.lazy(() => import('@/pages/redFlowerLogs/RedFlowerBatchDetail').then(m => ({ default: m.RedFlowerBatchDetailPage })))
-const AgentOverviewPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentOverviewPage })))
-const AgentConfigPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentConfigPage })))
+const AgentOverviewPage = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.CustomerReadinessOverviewPage })))
+const AgentConfigRedirect = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.AgentConfigRedirect })))
+const AgentModelPage = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.AgentModelPage })))
+const AgentReplyPolicyPage = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.AgentReplyPolicyPage })))
+const AgentProductSourcesPage = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.AgentProductSourcesPage })))
+const AgentPricingPage = React.lazy(() => import('@/pages/agent/AgentConfigurationPages').then(m => ({ default: m.AgentPricingPage })))
+const ProductCatalogPage = React.lazy(() => import('@/pages/agent/ProductCatalogPage').then(m => ({ default: m.ProductCatalogPage })))
 const AgentRunsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentRunsPage })))
 const AgentDebugPage = React.lazy(() => import('@/pages/agent/AgentDebugPage').then(m => ({ default: m.AgentDebugPage })))
 
@@ -417,12 +422,16 @@ function App() {
             <Route path="admin/popup-announcements" element={<PopupAnnouncements />} />
             <Route path="admin/agent" element={<Navigate to="/admin/agent/overview" replace />} />
             <Route path="admin/agent/overview" element={<AgentOverviewPage />} />
-            <Route path="admin/agent/config" element={<AgentConfigPage />} />
+            <Route path="admin/agent/config" element={<AgentConfigRedirect />} />
+            <Route path="admin/agent/model" element={<AgentModelPage />} />
+            <Route path="admin/agent/reply-policy" element={<AgentReplyPolicyPage />} />
+            <Route path="admin/agent/product-sources" element={<AgentProductSourcesPage />} />
+            <Route path="admin/agent/products" element={<ProductCatalogPage />} />
+            <Route path="admin/agent/pricing" element={<AgentPricingPage />} />
             <Route path="admin/agent/debug" element={<AgentDebugPage />} />
             <Route path="admin/agent/runs" element={<AgentRunsPage />} />
-            <Route path="admin/agent/key" element={<Navigate to="/admin/agent/config?section=credentials" replace />} />
-            <Route path="admin/agent/prompt" element={<Navigate to="/admin/agent/config?section=prompt" replace />} />
-            <Route path="admin/agent/products" element={<Navigate to={{ pathname: '/admin/agent/config', search: '?section=product' }} replace />} />
+            <Route path="admin/agent/key" element={<Navigate to="/admin/agent/model" replace />} />
+            <Route path="admin/agent/prompt" element={<Navigate to="/admin/agent/reply-policy" replace />} />
             <Route path="admin/agent/status" element={<Navigate to="/admin/agent/overview" replace />} />
             <Route path="admin/agent/logs" element={<Navigate to="/admin/agent/runs" replace />} />
             <Route path="admin/agent/*" element={<Navigate to="/admin/agent/overview" replace />} />
