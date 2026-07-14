@@ -7,7 +7,7 @@
  * 3. 响应式设计（移动端抽屉模式）
  * 4. 侧边栏收缩/展开
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import {
@@ -35,6 +35,10 @@ import { cn } from '@/utils/cn'
 
 interface SidebarProps {
   systemName?: string
+}
+
+export function getCollapsedNavAccessibility(label: string, showLabel: boolean) {
+  return showLabel ? {} : { title: label, 'aria-label': label }
 }
 
 export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
@@ -134,18 +138,19 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
   const NavItemComponent = ({ item, indent = false }: { item: NavItem; indent?: boolean }) => {
     const Icon = item.icon
     const successAccent = item.accent === 'success'
+    const accessibility = getCollapsedNavAccessibility(item.label, showLabel)
     return (
       <NavLink
         to={item.path}
         onClick={handleNavLinkClick}
-        title={!showLabel ? item.label : undefined}
+        {...accessibility}
         className={({ isActive }) =>
           cn(
             'flex items-center gap-3 px-3 py-2.5 rounded-md text-sm transition-all duration-150',
             !showLabel && 'justify-center px-2',
-            indent && showLabel && 'pl-9',
+            indent && showLabel && 'border-l-2 border-transparent pl-9',
             isActive
-              ? successAccent ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-950/70 shadow-sm' : 'bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
+              ? successAccent ? 'border-l-emerald-500 bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-950/70 shadow-sm' : 'border-l-blue-300 bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
               : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )
         }
@@ -171,6 +176,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
           <button
             onClick={() => toggleGroup(group.key)}
             title={group.label}
+            aria-label={`${group.label}导航`}
+            aria-expanded={isExpanded}
             className={cn(
               'flex items-center justify-center w-full px-2 py-2.5 rounded-md text-sm transition-all duration-150',
               isChildActive
@@ -181,29 +188,29 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
             <Icon className="w-4 h-4 flex-shrink-0" />
           </button>
           {/* 悬浮子菜单 */}
-          <div className="absolute left-full top-0 ml-2 hidden group-hover:block z-50">
+          <div className="absolute left-full top-0 z-50 ml-2 hidden group-hover:block group-focus-within:block">
             <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg shadow-lg py-1 min-w-[140px]">
               <div className="px-3 py-2 text-xs font-medium text-slate-400 border-b border-slate-100 dark:border-slate-700">
                 {group.label}
               </div>
-              {group.children.map((child) => (
+              {group.children.map((child, index) => <Fragment key={child.path}>
+                {child.section && child.section !== group.children[index - 1]?.section && (
+                  <div className="px-3 pb-1 pt-2 text-[10px] font-semibold tracking-[.14em] text-slate-500 uppercase dark:text-slate-300" role="presentation">{child.section}</div>
+                )}
                 <NavLink
-                  key={child.path}
                   to={child.path}
                   onClick={handleNavLinkClick}
-                  className={({ isActive }) =>
-                    cn(
-                      'flex items-center gap-2 px-3 py-2 text-sm transition-colors',
-                      isActive
-                        ? successAccent ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/20 dark:text-emerald-300' : 'bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400'
-                        : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700'
-                    )
-                  }
+                  className={({ isActive }) => cn(
+                    'flex items-center gap-2 border-l-2 px-3 py-2 text-sm transition-colors',
+                    isActive
+                      ? successAccent ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300' : 'border-blue-500 bg-blue-50 text-blue-600 dark:bg-blue-900/20 dark:text-blue-400'
+                      : successAccent ? 'border-transparent text-slate-600 hover:bg-emerald-50 hover:text-emerald-700 dark:text-slate-300 dark:hover:bg-emerald-950/30 dark:hover:text-emerald-300' : 'border-transparent text-slate-600 hover:bg-slate-50 dark:text-slate-400 dark:hover:bg-slate-700'
+                  )}
                 >
-                  <child.icon className="w-4 h-4" />
+                  <child.icon className="h-4 w-4" aria-hidden="true"/>
                   {child.label}
                 </NavLink>
-              ))}
+              </Fragment>)}
             </div>
           </div>
         </div>
@@ -214,6 +221,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
       <div>
         <button
           onClick={() => toggleGroup(group.key)}
+          aria-expanded={isExpanded}
           className={cn(
             'flex items-center gap-3 w-full px-3 py-2.5 rounded-md text-sm transition-all duration-150',
             isChildActive
@@ -236,10 +244,16 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
           transition={{ duration: 0.25, ease: 'easeInOut' }}
           className="overflow-hidden"
         >
-          <div className="py-1 space-y-0.5">
-            {group.children.map((child) => (
-              <NavItemComponent key={child.path} item={child} indent />
-            ))}
+          <div className="space-y-0.5 pb-1">
+            {group.children.map((child, index) => <Fragment key={child.path}>
+              {child.section && child.section !== group.children[index - 1]?.section && (
+                <div className="flex items-center gap-2 px-3 pb-1 pt-3" role="presentation">
+                  <span className="text-[10px] font-semibold tracking-[.14em] text-slate-500 uppercase dark:text-slate-300">{child.section}</span>
+                  <span className="h-px flex-1 bg-slate-200/80 dark:bg-slate-700" aria-hidden="true"/>
+                </div>
+              )}
+              <NavItemComponent item={child} indent />
+            </Fragment>)}
           </div>
         </motion.div>
       </div>

@@ -51,6 +51,7 @@ export interface NavItem {
   icon: React.ElementType
   label: string
   path: string
+  section?: string
   adminOnly?: boolean
   accent?: 'success'
 }
@@ -151,10 +152,10 @@ export const adminNavItems: NavEntry[] = [
   {
     key: 'agent-management', icon: Bot, label: 'Agent 管理', adminOnly: true, accent: 'success',
     children: [
-      { key: 'agent-overview', icon: Activity, label: 'Agent 概览', path: '/admin/agent/overview', adminOnly: true, accent: 'success' },
-      { key: 'agent-config', icon: KeyRound, label: 'Agent 配置', path: '/admin/agent/config', adminOnly: true, accent: 'success' },
-      { key: 'agent-debug', icon: Bot, label: 'Agent 调试', path: '/admin/agent/debug', adminOnly: true, accent: 'success' },
-      { key: 'agent-runs', icon: ListTree, label: '运行记录', path: '/admin/agent/runs', adminOnly: true, accent: 'success' },
+      { key: 'agent-overview', icon: Activity, label: 'Agent 概览', path: '/admin/agent/overview', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-config', icon: KeyRound, label: 'Agent 配置', path: '/admin/agent/config', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-debug', icon: Bot, label: 'Agent 调试', path: '/admin/agent/debug', section: '运行', adminOnly: true, accent: 'success' },
+      { key: 'agent-runs', icon: ListTree, label: '运行记录', path: '/admin/agent/runs', section: '运行', adminOnly: true, accent: 'success' },
     ],
   },
   {

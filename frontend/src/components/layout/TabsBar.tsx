@@ -26,7 +26,7 @@ interface TabsStore {
 }
 
 // 路由标题映射
-const routeTitles: Record<string, string> = {
+export const routeTitles: Record<string, string> = {
   '/admin/agent/overview': 'Agent 概览',
   '/admin/agent/config': 'Agent 配置',
   '/admin/agent/debug': 'Agent 调试',
@@ -193,7 +193,7 @@ interface ContextMenuState {
   targetPath: string
 }
 
-export function TabsBar() {
+export function TabsBar({ systemName = '闲鱼管理系统' }: { systemName?: string }) {
   const location = useLocation()
   const navigate = useNavigate()
   const { user } = useAuthStore()
@@ -238,6 +238,11 @@ export function TabsBar() {
       })
     }
   }, [location.pathname])
+
+  useEffect(() => {
+    const title = routeTitles[location.pathname]
+    if (title) document.title = `${title} · ${systemName}`
+  }, [location.pathname, systemName])
 
   useEffect(() => {
     const blockedTabs = tabs.filter((tab) => tab.path !== '/dashboard' && (hiddenAliasPaths.has(tab.path) || isPathBlockedForUser(tab.path, hiddenMenuKeys, isAdmin, isExeMode)))

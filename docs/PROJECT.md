@@ -13,6 +13,7 @@
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session/Run、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠与轨迹筛选等 UI 偏好，不保存 Session、Run 或运行事实。
+- Agent 导航按“配置”（Agent 概览、Agent 配置）和“运行”（Agent 调试、运行记录）组织，沿用既有路由并统一 Sidebar、标题、面包屑和浏览器页签术语。
 
 ## 3. 当前范围与非目标
 
@@ -30,6 +31,8 @@
 - 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
 - development/test 可初始化当前用户隔离的轻量 Debug Fixture，覆盖安全商品成功、timeout、schema-invalid 和 upstream-500 场景；production 服务端硬拒绝，清理只恢复该用户先前的 source/tool 设置。
 - Agent 配置、商品源、Pricing、状态/日志和 Debug 子页统一采用全宽管理布局；Debug 使用三栏独立滚动的桌面工作台。
+- Debug Session 与 Run 保持服务端分页；Timeline 先渲染 120 个事件并按需继续显示。后台标签页使用低频恢复策略，回到前台后刷新，已完成 Run 不维持高频轮询；大数据切换使用非紧急 React transition，避免阻塞 Composer 与导航交互。
+- 最大化桌面调试台已完成 50 Sessions、100 Runs、300 Events、后台恢复、暗色模式和可访问性验收。Screenshot MCP 的卡死仅记录为工具限制，产品验收以 DOM、布局、Performance、Console、Network 和 Lighthouse 等独立证据收口。
 - 上游商品适配分离为 raw adapter、内部事实、模型安全 DTO 和 Debug 安全 DTO；价格/成本/利润/库存数字/URL/原始响应不进入模型、摘要或 Debug。
 - `common/services/product_source_router.py` 的受保护价格映射仅允许固定内部语义（第一版必须有 `cost_price`），价格值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径；普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
@@ -38,7 +41,7 @@
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与已稳定化的 Debug workspace。DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成；本次 Debug 稳定化不代表阶段关闭。
+当前阶段仍为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与商业产品级稳定入口的 Debug workspace。Debug 继续保持不创建 Draft、不进入发送路径；DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成，本次调试台收尾不代表发送闭环或阶段关闭。
 
 ## 6. 关键工程约束
 

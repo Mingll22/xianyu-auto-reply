@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Activity, Archive, Check, ChevronDown, ChevronLeft, ChevronRight, Clipboard,
@@ -26,6 +26,8 @@ import { AgentPageShell, AgentStatusTag, CompactEmpty, SafeErrorPanel, agentFiel
 import { AGENT_DEBUG_SESSION_STORAGE_KEY, getInitialDebugSession, isDebugSessionNotFound } from './agentDebugSessionState'
 import { runAfterAuthHydration } from './agentDebugHydrationPolicy'
 import { shouldSubmitDebugComposer } from './agentDebugComposer'
+import { appendUniquePage, mergeLatestPage, visibleSegment } from './agentDebugCollections'
+import { getDebugPollDelay, isAgentDebugFixtureAvailable } from './agentDebugPolling'
 import {
   AGENT_DEBUG_LAYOUT_STORAGE_KEY, DEFAULT_AGENT_DEBUG_LAYOUT, clampPanelWidth,
   parseAgentDebugLayout, saveAgentDebugLayout, type AgentDebugLayoutPreference,
@@ -107,7 +109,7 @@ export function AgentDebugPage() {
   const navigate = useNavigate()
   const { user, _hasHydrated: authReady } = useAuthStore()
   const fixtureNamespace = `debug-${user?.user_id || 'current'}`
-  const fixtureAvailable = import.meta.env.MODE !== 'production'
+  const fixtureAvailable = isAgentDebugFixtureAvailable(import.meta.env.MODE)
   const initial = useRef(getInitialDebugSession(window.location.search, localStorage.getItem(AGENT_DEBUG_SESSION_STORAGE_KEY)))
   const [settings, setSettings] = useState<AgentSettings | null>(null)
   const [credentials, setCredentials] = useState<AgentCredential[]>([])
@@ -184,8 +186,10 @@ export function AgentDebugPage() {
     sessionRequest.current += 1; traceRequest.current += 1
     localStorage.setItem(AGENT_DEBUG_SESSION_STORAGE_KEY, sessionId)
     selectedSessionRef.current = sessionId; selectedRunRef.current = runId
-    setSelectedSession(sessionId); setSelectedRun(runId); setSelectedStep(null); setHistory(null); setRuns([]); setTrace(null)
-    setHistoryState('loading'); setTraceState('initial')
+    startTransition(() => {
+      setSelectedSession(sessionId); setSelectedRun(runId); setSelectedStep(null); setHistory(null); setRuns([]); setTrace(null)
+      setHistoryState('loading'); setTraceState('initial')
+    })
     window.history.replaceState(null, '', `/admin/agent/debug?session_id=${encodeURIComponent(sessionId)}${runId ? `&run_id=${runId}` : ''}`)
   }, [])
 
@@ -195,7 +199,7 @@ export function AgentDebugPage() {
     try {
       const result = await listAgentDebugSessions({ page: nextPage, page_size: 30, query: search, archived: showArchived })
       if (identity !== sessionsRequest.current) return
-      setSessions(current => append ? [...current, ...result.items.filter(item => !current.some(row => row.session_id === item.session_id))] : result.items)
+      setSessions(current => append ? appendUniquePage(current, result.items, item => item.session_id) : result.items)
       setSessionTotal(result.total); setSessionPage(result.page); setSessionState(result.items.length || append ? 'ready' : 'empty'); setError(null)
       if (!selectedSessionRef.current && result.items[0] && !showArchived) selectSession(result.items[0].session_id)
     } catch (cause) {
@@ -249,7 +253,9 @@ export function AgentDebugPage() {
 
   const selectRun = useCallback((runId: number) => {
     selectedRunRef.current = runId; traceRequest.current += 1
-    setSelectedRun(runId); setSelectedStep(null); setTrace(null); setTraceState('loading'); setTraceVisible(120)
+    startTransition(() => {
+      setSelectedRun(runId); setSelectedStep(null); setTrace(null); setTraceState('loading'); setTraceVisible(120)
+    })
     if (selectedSessionRef.current) window.history.replaceState(null, '', `/admin/agent/debug?session_id=${encodeURIComponent(selectedSessionRef.current)}&run_id=${runId}`)
     void loadTrace(runId)
   }, [loadTrace])
@@ -267,20 +273,30 @@ export function AgentDebugPage() {
     const schedule = (delay: number) => { if (active) timer = window.setTimeout(() => void poll(), delay) }
     const poll = async () => {
       if (!active || selectedSessionRef.current !== selectedSession) return
-      if (document.hidden) return schedule(10_000)
+      const hiddenDelay = getDebugPollDelay({ hidden: document.hidden, inProgress: true, attempt })
+      if (document.hidden && hiddenDelay != null) return schedule(hiddenDelay)
       try {
         const page = await getAgentDebugRuns(selectedSession, { page: 1, page_size: 50 })
         if (!active || selectedSessionRef.current !== selectedSession) return
-        setRuns(page.items); setRunTotal(page.total); setHistoryState('ready')
+        setRuns(currentRuns => mergeLatestPage(currentRuns, page.items, item => item.run_id)); setRunTotal(page.total); setHistoryState('ready')
         const currentRun = page.items.find(item => item.run_id === selectedRunRef.current)
         const inProgress = page.items.some(item => isRunningStatus(item.status))
         if (currentRun && selectedRunRef.current) void loadTrace(selectedRunRef.current, true)
-        if (inProgress) { attempt += 1; schedule(Math.min(8_000, 1_500 * (2 ** Math.min(attempt, 3)))) }
+        if (inProgress) {
+          const delay = getDebugPollDelay({ hidden: false, inProgress, attempt })
+          attempt += 1
+          if (delay != null) schedule(delay)
+        } else attempt = 0
       } catch {
-        if (active) { setHistoryState('stale'); attempt += 1; schedule(Math.min(15_000, 2_000 * (2 ** Math.min(attempt, 3)))) }
+        if (active) {
+          setHistoryState('stale')
+          const delay = getDebugPollDelay({ hidden: false, inProgress: true, attempt, failed: true })
+          attempt += 1
+          if (delay != null) schedule(delay)
+        }
       }
     }
-    const onVisibility = () => { if (!document.hidden) { if (timer) window.clearTimeout(timer); schedule(400) } }
+    const onVisibility = () => { if (!document.hidden) { attempt = 0; if (timer) window.clearTimeout(timer); schedule(400) } }
     document.addEventListener('visibilitychange', onVisibility)
     schedule(1_500)
     return () => { active = false; if (timer) window.clearTimeout(timer); document.removeEventListener('visibilitychange', onVisibility) }
@@ -333,14 +349,14 @@ export function AgentDebugPage() {
 
   const loadMoreRuns = async () => {
     if (!selectedSession) return
-    try { const next = await getAgentDebugRuns(selectedSession, { page: runPage + 1, page_size: 50 }); setRuns(current => [...current, ...next.items.filter(item => !current.some(row => row.run_id === item.run_id))]); setRunPage(next.page); setRunTotal(next.total) }
+    try { const next = await getAgentDebugRuns(selectedSession, { page: runPage + 1, page_size: 50 }); setRuns(current => appendUniquePage(current, next.items, item => item.run_id)); setRunPage(next.page); setRunTotal(next.total) }
     catch (cause) { setError(getApiErrorMessage(cause, '更多运行记录暂时无法加载')) }
   }
 
   const current = useMemo(() => runs.find(item => item.run_id === selectedRun) || null, [runs, selectedRun])
   const filteredRuns = useMemo(() => runs.filter(run => runFilter === 'all' || runFilter === 'failed' ? runFilter === 'all' || isFailedStatus(run.status) : run.status === runFilter || (runFilter === 'running' && isRunningStatus(run.status))), [runFilter, runs])
   const filteredTrace = useMemo(() => filterExecutionSteps(trace?.trace || [], traceFilter, traceSearch), [trace?.trace, traceFilter, traceSearch])
-  const visibleTrace = filteredTrace.slice(0, traceVisible)
+  const visibleTrace = useMemo(() => visibleSegment(filteredTrace, traceVisible), [filteredTrace, traceVisible])
   const activeCredential = credentials.find(item => item.active)
   const currentError = current ? presentAgentError(current.error_code, current.error) : null
   const updateLayout = (next: Partial<AgentDebugLayoutPreference>) => setLayout(currentLayout => ({ ...currentLayout, ...next }))
@@ -377,7 +393,7 @@ export function AgentDebugPage() {
   return <AgentPageShell workspace>
     <div className="flex h-full min-h-0 flex-col gap-2 p-2">
       <header className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 px-1 pb-2 dark:border-slate-800">
-        <div className="min-w-0"><div className="flex items-center gap-2"><span className="rounded-[6px] bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white dark:bg-slate-100 dark:text-slate-900">DEBUG</span><h1 className="truncate text-xl font-semibold tracking-tight">Agent 调试</h1></div><p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">隔离问答与结构化执行追踪 · 不创建 Draft · 不发送消息</p></div>
+        <div className="min-w-0"><nav className="mb-0.5 flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400" aria-label="面包屑"><span>Agent 管理</span><ChevronRight size={11} aria-hidden="true"/><span className="text-emerald-700 dark:text-emerald-300" aria-current="page">Agent 调试</span></nav><div className="flex items-center gap-2"><span className="rounded-[6px] bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white dark:bg-slate-100 dark:text-slate-900">DEBUG</span><h1 className="truncate text-xl font-semibold tracking-tight">Agent 调试</h1></div><p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">隔离问答与结构化执行追踪 · 不创建 Draft · 不发送消息</p></div>
         <div className="flex shrink-0 items-center gap-1.5">
           <button type="button" className={agentSecondaryButtonClass} onClick={() => updateLayout({ leftCollapsed: !layout.leftCollapsed })} aria-label={layout.leftCollapsed ? '展开会话导航' : '折叠会话导航'} title={layout.leftCollapsed ? '展开会话导航' : '折叠会话导航'}>{layout.leftCollapsed ? <ChevronRight size={15}/> : <PanelLeftClose size={15}/>}<span className="hidden 2xl:inline">会话</span></button>
           <button type="button" className={agentSecondaryButtonClass} onClick={() => updateLayout({ rightCollapsed: !layout.rightCollapsed })} aria-label={layout.rightCollapsed ? '展开执行追踪' : '折叠执行追踪'} title={layout.rightCollapsed ? '展开执行追踪' : '折叠执行追踪'}>{layout.rightCollapsed ? <ChevronLeft size={15}/> : <PanelRightClose size={15}/>}<span className="hidden 2xl:inline">追踪</span></button>

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { AlertCircle, CheckCircle2, CircleDashed, ShieldAlert } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronRight, CircleDashed, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
 import './agentDesignTokens.css'
 
@@ -12,10 +12,12 @@ export function AgentPageShell({ children, workspace = false }: { children: Reac
   return <div className={`agent-surface ${workspace ? 'h-[calc(100vh-150px)] min-h-[620px] overflow-hidden' : 'min-h-[calc(100vh-150px)]'} w-full min-w-0 max-w-none space-y-4 rounded-[9px]`}>{children}</div>
 }
 
-export function AgentPageHeader({ title, description, eyebrow, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
+export function AgentPageHeader({ title, description, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
   return <header className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200/80 pb-4 dark:border-slate-700/80">
     <div className="max-w-3xl">
-      {eyebrow && <p className="mb-1 text-xs font-semibold tracking-[0.16em] text-emerald-700 uppercase dark:text-emerald-300">{eyebrow}</p>}
+      <nav className="mb-1 flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400" aria-label="面包屑">
+        <span>Agent 管理</span><ChevronRight size={12} aria-hidden="true"/><span className="text-emerald-700 dark:text-emerald-300" aria-current="page">{title}</span>
+      </nav>
       <h1 className="text-2xl font-semibold tracking-tight text-slate-950 dark:text-white">{title}</h1>
       <p className="mt-1.5 text-sm leading-6 text-slate-600 dark:text-slate-300">{description}</p>
     </div>

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { DebugTraceEvent } from '@/api/agent'
 import { AgentExecutionStepDrawer } from './AgentExecutionStepDrawer'
 import { AgentExecutionStepTimeline } from './AgentExecutionStepTimeline'
-import { AgentPageShell } from './AgentPageLayout'
+import { AgentPageHeader, AgentPageShell } from './AgentPageLayout'
 import { presentAgentError } from './agentErrorPresentation'
 
 describe('Agent debug workspace contracts', () => {
@@ -15,6 +15,14 @@ describe('Agent debug workspace contracts', () => {
     expect(ordinary).not.toContain('max-w-[1440px]')
     expect(workspace).toContain('min-w-0')
     expect(workspace).toContain('h-[calc(100vh-150px)]')
+  })
+
+  it('uses Agent management breadcrumbs and the canonical page title', () => {
+    const markup = renderToStaticMarkup(<AgentPageHeader eyebrow="Agent 管理" title="Agent 调试" description="隔离调试"/>)
+    expect(markup).toContain('aria-label="面包屑"')
+    expect(markup).toContain('Agent 管理')
+    expect(markup).toContain('aria-current="page"')
+    expect(markup).toContain('Agent 调试')
   })
 
   it('distinguishes running, success and failed persisted events', () => {
