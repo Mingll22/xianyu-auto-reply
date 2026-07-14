@@ -164,6 +164,7 @@ export interface AgentErrorInfo {
 
 export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
 export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unknown'
+export interface DebugLinkedItem { catalog_id:number; item_id:string; title:string; status:string; image_url?:string|null; category?:string|null; linked_product_id?:string|null; detail_path:string; snapshot_hash:string }
 export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
   latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
@@ -175,6 +176,11 @@ export interface DebugStepDetail {
   user_message?: string; safe_history?: Array<{role:string;content:string}>; tool_names?: string[]; tool_schema_summary?: string; system_prompt_hash?: string; temperature?: number; max_tokens?: number; tool_choice?: string; timeout_seconds?: number
   assistant_content?: string; tool_calls?: Array<{name:string;arguments:Record<string, string|number|boolean>}>; candidate_answer?: string; validation_rules?: Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';error_code?:string}>; correction_reason?: string; owner_isolation?: string; debug_mode?: boolean; price_intent?: boolean; quote_requested?: boolean
   validation?: string; context_hash?: string; event_sequence_start?: number; event_sequence_end?: number; raw_event_sequences?: number[]
+  why?: string; data_flow?: {input?:string;process?:string;output?:string}; linked_item?:DebugLinkedItem|null; linked_item_snapshot_hash?:string|null; session_id?:string|null; request_id?:string|null; run_id?:number|null; received_at?:string|null
+  business_prompt?:string; prompt_version?:number; platform_prompt_version?:string; credential_health?:string; max_tool_rounds?:number; pricing_status?:string
+  history_messages?:Array<{role:string;content:string;created_at?:string|null}>; role_counts?:Record<string,number>; intent_details?:Record<string, string|number|boolean|null>; decision_type?:'CALL_TOOL'|'ANSWER'|'CONTINUE'|'CORRECT_ANSWER'
+  validation_checks?:Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';check_object?:string;grounded_evidence?:string[];failure_fragment?:string|null;error_code?:string|null;allow_correction?:boolean}>; failure_fragment?:string|null; failure_evidence?:string|null; allow_correction?:boolean
+  correction_instruction?:string|null; previous_candidate?:string|null; corrected_candidate?:string|null; operation_kind?:string; operation_index?:number; span_id?:string; parent_span_id?:string
 }
 export interface DebugTraceEvent {
   id?: string
@@ -217,11 +223,11 @@ export interface DebugTraceEvent {
   item_attached?: boolean
   allowed_tool_count?: number
 }
-export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
+export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; linked_item?:DebugLinkedItem|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
 export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
 export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; source_run_id:number|null; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; retry_count:number; failure_phase:string|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
 export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
-export interface DebugHistoricalTrace { run:{ id:number; status:string; source_run_id:number|null; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; retry_count:number; correlation_id:string; started_at:string|null; finished_at:string|null; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
+export interface DebugHistoricalTrace { run:{ id:number; status:string; source_run_id:number|null; model:string; provider?:string|null; product_source?:string|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; retry_count:number; correlation_id:string; failure_step?:number|null; failure_step_title?:string|null; linked_item?:DebugLinkedItem|null; started_at:string|null; finished_at:string|null; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
 export interface DebugRunResult {
   session_id: string
   run_id: number | null
@@ -235,6 +241,7 @@ export interface DebugSession {
   session_id: string
   archived: boolean
   item_id: string | null
+  linked_item?: DebugLinkedItem | null
   messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string }>
   page:number
   page_size:number
@@ -317,6 +324,8 @@ export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').t
 export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string;archived?:boolean}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)
+export const searchAgentDebugItems = (query = '', limit = 20) => get<{items:DebugLinkedItem[]}>(`/api/v1/admin/agent-debug/items?${new URLSearchParams({query,limit:String(limit)})}`)
+export const updateAgentDebugSessionLinkedItem = (sessionId:string, itemId:string|null) => put<{session_id:string;item_id:string|null;linked_item:DebugLinkedItem|null}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/linked-item`, { item_id:itemId })
 export const renameAgentDebugSession = (sessionId:string, title:string) => put<{session_id:string;title:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/name`, { title })
 export const archiveAgentDebugSession = (sessionId:string) => post<{session_id:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/archive`, {})
 export const rerunAgentDebugRun = (runId:number, requestId:string) => post<DebugRunResult & {source_run_id:number}>(`/api/v1/admin/agent-debug/runs/${runId}/rerun`, { request_id: requestId })

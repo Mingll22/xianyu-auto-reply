@@ -2,18 +2,18 @@ import { startTransition, useCallback, useEffect, useMemo, useRef, useState, typ
 import { useNavigate } from 'react-router-dom'
 import {
   Activity, Archive, Check, ChevronDown, ChevronLeft, ChevronRight, Clipboard,
-  Database, Filter, HelpCircle, Loader2, MoreHorizontal, PanelLeftClose, PanelRightClose,
+  Database, HelpCircle, Loader2, MoreHorizontal, PackageSearch, PanelLeftClose, PanelRightClose,
   Pencil, Plus, RefreshCw, Search, SendHorizontal, Sparkles,
 } from 'lucide-react'
 import {
   archiveAgentDebugSession, cleanupAgentDebugFixture, cleanupOrphanedAgentDebugTraces,
   getAgentCredentials, getAgentDebugFixture, getAgentDebugRuns, getAgentDebugSession,
   getAgentDebugTrace, getAgentSettings, getProductCatalogHealth, initializeAgentDebugFixture,
-  listAgentDebugSessions, renameAgentDebugSession, rerunAgentDebugRun, runAgentDebug,
+  listAgentDebugSessions, renameAgentDebugSession, rerunAgentDebugRun, runAgentDebug, searchAgentDebugItems,
   setAgentDebugFixtureMode,
   type AgentCredential, type AgentSettings, type DebugFixtureMode,
   type DebugFixtureStatus, type DebugHistoricalTrace, type DebugRunHistory, type DebugSession,
-  type DebugSessionListItem, type DebugTraceEvent,
+  type DebugLinkedItem, type DebugSessionListItem, type DebugTraceEvent, updateAgentDebugSessionLinkedItem,
 } from '@/api/agent'
 import { useAuthStore } from '@/store/authStore'
 import { getApiErrorMessage } from '@/utils/apiError'
@@ -32,7 +32,6 @@ import {
   AGENT_DEBUG_LAYOUT_STORAGE_KEY, DEFAULT_AGENT_DEBUG_LAYOUT, clampPanelWidth,
   parseAgentDebugLayout, saveAgentDebugLayout, type AgentDebugLayoutPreference,
 } from './agentDebugLayout'
-import { filterExecutionSteps, TRACE_FILTER_STORAGE_KEY, type TraceFilter } from './agentExecutionTimeline'
 
 type ResourceState = 'initial' | 'loading' | 'refreshing' | 'empty' | 'ready' | 'running' | 'stale' | 'partial' | 'failed'
 
@@ -48,7 +47,6 @@ const duration = (value?: number | null) => value == null ? '—' : value < 1000
 const isRunningStatus = (status?: string | null) => status === 'queued' || status === 'running' || status === 'in_progress'
 const isFailedStatus = (status?: string | null) => Boolean(status && !['queued', 'running', 'in_progress', 'generated'].includes(status))
 const statusLabel = (value?: string | null) => value === 'generated' ? '已生成' : isRunningStatus(value) ? '运行中' : value ? '失败' : '未运行'
-const traceFilterValues: TraceFilter[] = ['all', 'request', 'provider', 'tool', 'validation', 'failed']
 
 function PanelSeparator({ side, value, onChange, onReset }: { side: 'left' | 'right'; value: number; onChange: (value: number) => void; onReset: () => void }) {
   const drag = useRef<{ startX: number; startWidth: number } | null>(null)
@@ -88,7 +86,7 @@ function HeaderFact({ label, value, tone = 'normal' }: { label: string; value: s
   return <span className="flex items-center gap-1 whitespace-nowrap text-xs"><span className="text-slate-500 dark:text-slate-400">{label}</span><strong className={tone === 'success' ? 'text-emerald-700 dark:text-emerald-300' : tone === 'warning' ? 'text-amber-700 dark:text-amber-300' : 'text-slate-800 dark:text-slate-100'}>{value}</strong></span>
 }
 
-function RunFailure({ run, busy, onRerun, onNavigate }: { run: DebugRunHistory; busy: boolean; onRerun: () => void; onNavigate: (path: string) => void }) {
+function RunFailure({ run, busy, onRerun, onNavigate, onOpenFailure }: { run: DebugRunHistory; busy: boolean; onRerun: () => void; onNavigate: (path: string) => void; onOpenFailure?: () => void }) {
   const error = presentAgentError(run.error_code, run.error)
   const configTarget = error?.code === 'source_not_configured' || error?.code === 'source_schema_invalid'
     ? '/admin/agent/config?section=product'
@@ -98,6 +96,7 @@ function RunFailure({ run, busy, onRerun, onNavigate }: { run: DebugRunHistory; 
     <p className="mt-1 leading-6 opacity-90">{error?.safe_detail || '运行在生成最终回答前结束。'}</p>
     <p className="mt-1 text-xs opacity-75">{error?.action} · <span className="font-mono">{error?.code || run.error_code || 'agent_run_failed'}</span></p>
     <div className="mt-3 flex flex-wrap gap-2">
+      {onOpenFailure && <button type="button" className={agentSecondaryButtonClass} onClick={onOpenFailure}>查看失败 Step</button>}
       {error?.retryable && <button type="button" className={agentSecondaryButtonClass} disabled={busy} onClick={onRerun}>{busy ? <Loader2 className="animate-spin" size={14}/> : <RefreshCw size={14}/>}重新运行</button>}
       {configTarget && <button type="button" className={agentSecondaryButtonClass} onClick={() => onNavigate(configTarget)}>前往相关配置</button>}
     </div>
@@ -130,12 +129,11 @@ export function AgentDebugPage() {
   const [trace, setTrace] = useState<DebugHistoricalTrace | null>(null)
   const [traceState, setTraceState] = useState<ResourceState>('initial')
   const [selectedStep, setSelectedStep] = useState<DebugTraceEvent | null>(null)
-  const [traceFilter, setTraceFilter] = useState<TraceFilter>(() => {
-    const stored = localStorage.getItem(TRACE_FILTER_STORAGE_KEY) as TraceFilter | null
-    return stored && traceFilterValues.includes(stored) ? stored : 'all'
-  })
-  const [traceSearch, setTraceSearch] = useState(() => localStorage.getItem(`${TRACE_FILTER_STORAGE_KEY}:query`) || '')
   const [traceVisible, setTraceVisible] = useState(120)
+  const [itemQuery, setItemQuery] = useState('')
+  const [itemOptions, setItemOptions] = useState<DebugLinkedItem[]>([])
+  const [selectedLinkedItem, setSelectedLinkedItem] = useState<DebugLinkedItem | null>(null)
+  const [itemBusy, setItemBusy] = useState(false)
   const [fixture, setFixture] = useState<DebugFixtureStatus | null>(null)
   const [fixtureBusy, setFixtureBusy] = useState(false)
   const [input, setInput] = useState(() => (new URLSearchParams(window.location.search).get('question') || '').slice(0, 1000))
@@ -165,8 +163,6 @@ export function AgentDebugPage() {
   useEffect(() => { historyRef.current = history }, [history])
   useEffect(() => { traceRef.current = trace }, [trace])
   useEffect(() => { saveAgentDebugLayout(layout) }, [layout])
-  useEffect(() => { localStorage.setItem(TRACE_FILTER_STORAGE_KEY, traceFilter) }, [traceFilter])
-  useEffect(() => { localStorage.setItem(`${TRACE_FILTER_STORAGE_KEY}:query`, traceSearch) }, [traceSearch])
 
   const refreshScope = useCallback(async () => {
     const [nextSettings, nextCredentials, catalogHealth] = await Promise.all([getAgentSettings(), getAgentCredentials(), getProductCatalogHealth().catch(() => null)])
@@ -177,7 +173,7 @@ export function AgentDebugPage() {
     sessionRequest.current += 1; traceRequest.current += 1
     localStorage.removeItem(AGENT_DEBUG_SESSION_STORAGE_KEY)
     selectedSessionRef.current = null; selectedRunRef.current = null
-    setSelectedSession(null); setSelectedRun(null); setHistory(null); setRuns([]); setTrace(null); setSelectedStep(null); setInput('')
+    setSelectedSession(null); setSelectedRun(null); setHistory(null); setRuns([]); setTrace(null); setSelectedStep(null); setRunSummaryOpen(false); setInput(''); setSelectedLinkedItem(null); setItemQuery(''); setItemOptions([])
     window.history.replaceState(null, '', '/admin/agent/debug')
   }, [])
 
@@ -186,7 +182,7 @@ export function AgentDebugPage() {
     localStorage.setItem(AGENT_DEBUG_SESSION_STORAGE_KEY, sessionId)
     selectedSessionRef.current = sessionId; selectedRunRef.current = runId
     startTransition(() => {
-      setSelectedSession(sessionId); setSelectedRun(runId); setSelectedStep(null); setHistory(null); setRuns([]); setTrace(null)
+      setSelectedSession(sessionId); setSelectedRun(runId); setSelectedStep(null); setRunSummaryOpen(false); setHistory(null); setRuns([]); setTrace(null)
       setHistoryState('loading'); setTraceState('initial')
     })
     window.history.replaceState(null, '', `/admin/agent/debug?session_id=${encodeURIComponent(sessionId)}${runId ? `&run_id=${runId}` : ''}`)
@@ -230,7 +226,7 @@ export function AgentDebugPage() {
     try {
       const [nextHistory, nextRuns] = await Promise.all([getAgentDebugSession(sessionId), getAgentDebugRuns(sessionId, { page: 1, page_size: 50 })])
       if (identity !== sessionRequest.current || selectedSessionRef.current !== sessionId) return
-      setHistory(nextHistory); setRuns(nextRuns.items); setRunTotal(nextRuns.total)
+      setHistory(nextHistory); setRuns(nextRuns.items); setRunTotal(nextRuns.total); setSelectedLinkedItem(nextHistory.linked_item || null)
       setHistoryState(nextHistory.messages.length || nextRuns.items.length ? 'ready' : 'empty'); setError(null)
       const requested = selectedRunRef.current
       const nextRunId = requested || nextRuns.items[0]?.run_id || null
@@ -308,7 +304,7 @@ export function AgentDebugPage() {
     if (!content || running || submittingRef.current) return
     submittingRef.current = true; setRunning(true); setHistoryState('running'); setError(null); setNotice('问题已提交，正在生成回答。')
     try {
-      const result = await runAgentDebug({ session_id: selectedSession || undefined, message: content, request_id: crypto.randomUUID() })
+      const result = await runAgentDebug({ session_id: selectedSession || undefined, message: content, item_id: selectedLinkedItem?.item_id, request_id: crypto.randomUUID() })
       if (!result.run_id) throw new Error(result.status === 'in_progress' ? '当前会话已有运行中的任务' : '调试运行未创建')
       const reloadCurrentSession = result.session_id === selectedSession
       setInput(''); selectSession(result.session_id, result.run_id)
@@ -317,7 +313,7 @@ export function AgentDebugPage() {
     } catch (cause) {
       setHistoryState(history ? 'partial' : 'failed'); setError(getApiErrorMessage(cause, '本次问题未能完成，输入内容已保留'))
     } finally { submittingRef.current = false; setRunning(false) }
-  }, [history, input, loadSession, refreshSessions, running, selectSession, selectedSession])
+  }, [history, input, loadSession, refreshSessions, running, selectSession, selectedLinkedItem?.item_id, selectedSession])
 
   const rerun = useCallback(async (run: DebugRunHistory) => {
     if (rerunBusyRef.current || !presentAgentError(run.error_code, run.error)?.retryable) return
@@ -346,9 +342,27 @@ export function AgentDebugPage() {
     catch (cause) { setError(getApiErrorMessage(cause, '会话归档失败')) }
   }
 
+  const searchLinkedItems = async () => {
+    if (itemBusy) return
+    setItemBusy(true); setError(null)
+    try { const result = await searchAgentDebugItems(itemQuery.trim(), 20); setItemOptions(result.items) }
+    catch (cause) { setError(getApiErrorMessage(cause, '闲鱼商品搜索失败')) }
+    finally { setItemBusy(false) }
+  }
+
+  const chooseLinkedItem = async (item: DebugLinkedItem | null) => {
+    if (!selectedSession) { setSelectedLinkedItem(item); return }
+    setItemBusy(true); setError(null)
+    try {
+      const result = await updateAgentDebugSessionLinkedItem(selectedSession, item?.item_id || null)
+      setSelectedLinkedItem(result.linked_item); await loadSession(selectedSession, true); await refreshSessions(1, appliedQuery)
+      setNotice(result.linked_item ? 'Session 已关联闲鱼商品；历史 Run 快照保持不变。' : 'Session 已改为无关联商品。')
+    } catch (cause) { setError(getApiErrorMessage(cause, 'Session 商品关联更新失败')) }
+    finally { setItemBusy(false) }
+  }
+
   const current = useMemo(() => runs.find(item => item.run_id === selectedRun) || null, [runs, selectedRun])
-  const filteredTrace = useMemo(() => filterExecutionSteps(trace?.trace || [], traceFilter, traceSearch), [trace?.trace, traceFilter, traceSearch])
-  const visibleTrace = useMemo(() => visibleSegment(filteredTrace, traceVisible), [filteredTrace, traceVisible])
+  const visibleTrace = useMemo(() => visibleSegment(trace?.trace || [], traceVisible), [trace?.trace, traceVisible])
   const activeCredential = credentials.find(item => item.active)
   const currentError = current ? presentAgentError(current.error_code, current.error) : null
   const updateLayout = (next: Partial<AgentDebugLayoutPreference>) => setLayout(currentLayout => ({ ...currentLayout, ...next }))
@@ -418,8 +432,8 @@ export function AgentDebugPage() {
         )}
 
         <main className="agent-panel flex min-h-0 flex-col" aria-label="对话工作区">
-          <div className="agent-panel-header flex shrink-0 items-center justify-between px-4 py-2"><div className="min-w-0"><h2 className="truncate text-[15px] font-semibold">{sessions.find(item => item.session_id === selectedSession)?.title || '新调试会话'}</h2><p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{selectedSession ? `Session ${selectedSession.slice(0, 8)}…` : '问题仅进入隔离 Debug，不进入真实买家聊天'}</p></div>{current && <AgentStatusTag value={current.status}/>}</div>
-          <div ref={messageViewport} onScroll={event => { const element = event.currentTarget; nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 72 }} className="min-h-0 flex-1 overflow-y-auto bg-[var(--agent-page)] px-5 py-4" aria-label="会话消息区域">{history?.messages.map(message => <article key={message.id} className={`group mb-5 flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[78%] ${message.role === 'user' ? 'border-r-2 border-emerald-500 pr-3 text-right' : 'border-l-2 border-slate-300 pl-3 dark:border-slate-600'}`}><div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400"><span className="font-semibold">{message.role === 'user' ? '你' : 'Agent'}</span><span>{date(message.created_at)}</span>{message.agent_run_id && <span>Run #{message.agent_run_id}</span>}</div><p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-slate-900 dark:text-slate-100">{normalizeChatPlainText(message.content)}</p><div className={`mt-1 flex gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 ${message.role === 'user' ? 'justify-end' : ''}`}><button type="button" className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-emerald-700 dark:text-slate-400 dark:hover:text-emerald-300" onClick={() => void copyToClipboard(normalizeChatPlainText(message.content))} aria-label={`复制${message.role === 'user' ? '问题' : '回答'}`}><Clipboard size={12}/>复制</button>{message.agent_run_id && <button type="button" className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300" onClick={() => selectRun(message.agent_run_id!)}>查看执行追踪</button>}</div></div></article>)}{current && isRunningStatus(current.status) && <div className="flex items-center gap-3 border-l-2 border-sky-500 px-3 py-4 text-sm text-sky-800 dark:text-sky-200"><Loader2 className="animate-spin" size={16}/><div><p className="font-semibold">正在生成回答</p><p className="mt-1 text-xs opacity-80">已保留当前内容，完成后会自动更新。</p></div></div>}{current && isFailedStatus(current.status) && !current.final_reply && <RunFailure run={current} busy={rerunBusy} onRerun={() => void rerun(current)} onNavigate={navigate}/>} {!history && historyState !== 'loading' && <div className="flex h-full min-h-[200px] items-center justify-center"><div className="max-w-md text-center"><Sparkles className="mx-auto text-emerald-600" size={24}/><h3 className="mt-3 font-semibold">开始一次隔离问答</h3><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">新建或选择 Session，在下方输入问题。最终回答显示在这里，模型、工具与校验显示在右侧。</p></div></div>}{historyState === 'loading' && <div className="space-y-4" aria-hidden="true"><div className="h-16 w-2/3 animate-pulse rounded-[7px] bg-slate-200 dark:bg-slate-800"/><div className="ml-auto h-12 w-1/2 animate-pulse rounded-[7px] bg-slate-200 dark:bg-slate-800"/></div>}</div>
+          <div className="agent-panel-header flex shrink-0 items-start justify-between gap-3 px-4 py-2"><div className="min-w-0"><h2 className="truncate text-[15px] font-semibold">{sessions.find(item => item.session_id === selectedSession)?.title || '新调试会话'}</h2><p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">{selectedLinkedItem ? `${selectedLinkedItem.title} · Item ${selectedLinkedItem.item_id}` : selectedSession ? `Session ${selectedSession.slice(0, 8)}… · 无关联商品` : '可先关联一个真实闲鱼商品；不会创建买家会话'}</p></div><div className="flex shrink-0 items-center gap-2">{current && <AgentStatusTag value={current.status}/>}<details className="relative"><summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-slate-700 dark:hover:bg-slate-800"><PackageSearch size={14}/>{selectedLinkedItem ? '更换商品' : '关联商品'}</summary><div className="absolute right-0 z-30 mt-2 w-[360px] rounded-lg border border-slate-200 bg-white p-3 shadow-xl dark:border-slate-700 dark:bg-slate-900"><p className="text-xs font-semibold">当前用户的闲鱼商品</p><div className="mt-2 flex gap-2"><label className="sr-only" htmlFor="agent-debug-item-search">按标题或 Item ID 搜索</label><input id="agent-debug-item-search" className={`${agentFieldClass} mt-0 py-2 text-xs`} value={itemQuery} placeholder="标题或 Item ID" onChange={event => setItemQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void searchLinkedItems() }}/><button type="button" className={agentSecondaryButtonClass} disabled={itemBusy} onClick={() => void searchLinkedItems()}>{itemBusy ? <Loader2 className="animate-spin" size={14}/> : <Search size={14}/>}搜索</button></div><div className="mt-2 max-h-64 space-y-1 overflow-y-auto"><button type="button" className="w-full rounded-md px-2 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800" onClick={() => void chooseLinkedItem(null)}>无关联商品<span className="mt-0.5 block text-slate-500">适合通用问答 Session</span></button>{itemOptions.map(item => <button type="button" key={`${item.catalog_id}-${item.item_id}`} className={`w-full rounded-md px-2 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800 ${selectedLinkedItem?.item_id === item.item_id ? 'bg-emerald-50 dark:bg-emerald-950/20' : ''}`} onClick={() => void chooseLinkedItem(item)}><strong className="line-clamp-1">{item.title}</strong><span className="mt-0.5 block text-slate-500">{item.item_id} · {item.status === 'cataloged' ? '商品管理中' : item.status}</span></button>)}</div>{!itemOptions.length ? <button type="button" className="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300" onClick={() => void searchLinkedItems()}>加载最近商品</button> : null}</div></details></div></div>
+          <div ref={messageViewport} onScroll={event => { const element = event.currentTarget; nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 72 }} className="min-h-0 flex-1 overflow-y-auto bg-[var(--agent-page)] px-5 py-4" aria-label="会话消息区域">{history?.messages.map(message => <article key={message.id} className={`group mb-5 flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[78%] ${message.role === 'user' ? 'border-r-2 border-emerald-500 pr-3 text-right' : 'border-l-2 border-slate-300 pl-3 dark:border-slate-600'}`}><div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400"><span className="font-semibold">{message.role === 'user' ? '你' : 'Agent'}</span><span>{date(message.created_at)}</span>{message.agent_run_id && <span>Run #{message.agent_run_id}</span>}</div><p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-slate-900 dark:text-slate-100">{normalizeChatPlainText(message.content)}</p><div className={`mt-1 flex gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 ${message.role === 'user' ? 'justify-end' : ''}`}><button type="button" className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-emerald-700 dark:text-slate-400 dark:hover:text-emerald-300" onClick={() => void copyToClipboard(normalizeChatPlainText(message.content))} aria-label={`复制${message.role === 'user' ? '问题' : '回答'}`}><Clipboard size={12}/>复制</button>{message.agent_run_id && <button type="button" className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300" onClick={() => selectRun(message.agent_run_id!)}>查看执行追踪</button>}</div></div></article>)}{current && isRunningStatus(current.status) && <div className="flex items-center gap-3 border-l-2 border-sky-500 px-3 py-4 text-sm text-sky-800 dark:text-sky-200"><Loader2 className="animate-spin" size={16}/><div><p className="font-semibold">正在生成回答</p><p className="mt-1 text-xs opacity-80">已保留当前内容，完成后会自动更新。</p></div></div>}{current && isFailedStatus(current.status) && !current.final_reply && <RunFailure run={current} busy={rerunBusy} onRerun={() => void rerun(current)} onNavigate={navigate} onOpenFailure={trace?.trace.some(step => step.status === 'failed') ? () => setSelectedStep([...trace.trace].reverse().find(step => step.status === 'failed') || null) : undefined}/>} {!history && historyState !== 'loading' && <div className="flex h-full min-h-[200px] items-center justify-center"><div className="max-w-md text-center"><Sparkles className="mx-auto text-emerald-600" size={24}/><h3 className="mt-3 font-semibold">开始一次隔离问答</h3><p className="mt-1 text-sm leading-6 text-slate-500 dark:text-slate-400">新建或选择 Session，在下方输入问题。最终回答显示在这里，模型、工具与校验显示在右侧。</p></div></div>}{historyState === 'loading' && <div className="space-y-4" aria-hidden="true"><div className="h-16 w-2/3 animate-pulse rounded-[7px] bg-slate-200 dark:bg-slate-800"/><div className="ml-auto h-12 w-1/2 animate-pulse rounded-[7px] bg-slate-200 dark:bg-slate-800"/></div>}</div>
           <div className="shrink-0 border-t border-slate-200 bg-[var(--agent-raised)] p-3 dark:border-slate-800"><div className="mb-2 flex items-center justify-between"><details className="relative"><summary className="cursor-pointer list-none text-xs font-semibold text-slate-600 hover:text-emerald-700 dark:text-slate-300 dark:hover:text-emerald-300">测试用例 <ChevronDown className="inline" size={13}/></summary><div className="absolute bottom-6 left-0 z-10 w-64 rounded-[7px] border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">{quickQuestions.map(([label, question]) => <button type="button" key={label} className="block w-full rounded px-2 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800" title={question} onClick={() => setInput(question)}>{label}<span className="mt-0.5 line-clamp-1 text-slate-500 dark:text-slate-400">{question}</span></button>)}</div></details><span className={`text-[11px] tabular-nums ${input.length > 900 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-400'}`}>{input.length}/1000</span></div>{!activeCredential && <div className="mb-2 flex items-center justify-between border-l-2 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-100"><span>当前用户没有已激活凭据，无法调用 DeepSeek。</span><button type="button" className="font-semibold underline" onClick={() => navigate('/admin/agent/config?section=credentials')}>前往配置</button></div>}<div className="flex items-end gap-2"><label className="sr-only" htmlFor="agent-debug-composer">输入调试问题</label><textarea ref={textareaRef} id="agent-debug-composer" name="agent-debug-composer" className={`${agentFieldClass} mt-0 max-h-40 min-h-[46px] resize-none py-3`} rows={1} maxLength={1000} value={input} disabled={history?.archived} placeholder={history?.archived ? '已归档 Session 为只读状态' : selectedSession ? '继续提问；Enter 发送，Shift+Enter 换行' : '输入问题以创建新的 Session'} onCompositionStart={() => { composingRef.current = true }} onCompositionEnd={() => { composingRef.current = false }} onChange={event => { setInput(event.target.value); event.currentTarget.style.height = 'auto'; event.currentTarget.style.height = `${Math.min(160, event.currentTarget.scrollHeight)}px` }} onKeyDown={event => { if (shouldSubmitDebugComposer({ key: event.key, shiftKey: event.shiftKey, isComposing: event.nativeEvent.isComposing, composingRef: composingRef.current, running: running || submittingRef.current, value: input })) { event.preventDefault(); void send() } }}/><button type="button" className="inline-flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-[7px] bg-emerald-600 text-white hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50" disabled={!input.trim() || running || history?.archived || !activeCredential} onClick={() => void send()} aria-label="发送调试问题">{running ? <Loader2 className="animate-spin" size={18}/> : <SendHorizontal size={18}/>}</button></div></div>
         </main>
 
@@ -433,10 +447,9 @@ export function AgentDebugPage() {
         )}
 
         <aside className={`agent-panel flex min-h-0 flex-col ${layout.rightCollapsed ? 'invisible' : ''}`} aria-label="执行追踪">
-          <div className="agent-panel-header shrink-0 px-4 py-2"><div className="flex items-center justify-between"><div><h2 className="flex items-center gap-2 text-[15px] font-semibold"><Activity size={16}/>执行追踪</h2><p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">仅展示服务端持久化安全事件</p></div>{traceState === 'refreshing' && <span className="flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-300"><Loader2 className="animate-spin" size={12}/>更新中</span>}</div></div>
-          {trace?.run && <section className="shrink-0 border-b border-slate-200 px-4 py-2 dark:border-slate-800" aria-label="Run 摘要"><div className="flex items-center justify-between gap-2"><button type="button" className="min-w-0 text-left text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500" aria-expanded={runSummaryOpen} onClick={() => setRunSummaryOpen(value => !value)}>Run #{trace.run.id} · {statusLabel(trace.run.status)} · {duration(trace.run.elapsed_ms)} · {trace.run.total_tokens} Tokens · {trace.run.provider_call_count} 次模型调用 · {trace.run.tool_call_count} 次工具调用</button><button type="button" className="shrink-0 text-xs font-semibold text-emerald-700 dark:text-emerald-300" aria-label={runSummaryOpen ? '收起 Run 摘要' : '展开 Run 摘要'} onClick={() => setRunSummaryOpen(value => !value)}>{runSummaryOpen ? '收起' : '展开'}</button></div>{runSummaryOpen && <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs"><div><dt>Correlation ID</dt><dd className="font-mono">{trace.run.correlation_id}</dd></div><div><dt>重试</dt><dd>{trace.run.retry_count}</dd></div><div><dt>开始</dt><dd>{date(trace.run.started_at)}</dd></div><div><dt>完成</dt><dd>{date(trace.run.finished_at)}</dd></div></dl>}</section>}
-          <div className="shrink-0 border-b border-slate-200 px-3 py-2 dark:border-slate-800"><div className="relative"><Search className="absolute left-2.5 top-2 text-slate-400" size={14}/><label className="sr-only" htmlFor="agent-debug-trace-search">搜索执行步骤</label><input id="agent-debug-trace-search" name="agent-debug-trace-search" className="w-full rounded-[6px] border border-slate-300 bg-white py-1.5 pl-8 pr-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-slate-600 dark:bg-slate-900" placeholder="错误码、工具名、Correlation ID" value={traceSearch} onChange={event => { setTraceSearch(event.target.value); setTraceVisible(120) }}/></div><div className="mt-2 flex flex-wrap gap-1" aria-label="执行步骤筛选"><Filter className="mr-1 mt-1 text-slate-400" size={13}/>{([['all','全部'],['request','请求'],['provider','模型'],['tool','工具'],['validation','校验'],['failed','失败']] as const).map(([value, label]) => <button type="button" key={value} className={`rounded-[6px] px-2 py-1 text-[11px] font-semibold ${traceFilter === value ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`} aria-pressed={traceFilter === value} onClick={() => { setTraceFilter(value); setTraceVisible(120) }}>{label}</button>)}</div></div>
-          <div className="min-h-0 flex-1 overflow-y-auto" aria-label="执行 Timeline">{traceState === 'loading' && <div className="space-y-2 p-4" aria-hidden="true">{[1,2,3,4].map(row => <div key={row} className="h-14 animate-pulse rounded-[7px] bg-slate-100 dark:bg-slate-800"/>)}</div>}<AgentExecutionStepTimeline steps={visibleTrace} onSelect={setSelectedStep}/>{filteredTrace.length > visibleTrace.length && <button type="button" className="w-full border-t border-slate-200 p-3 text-xs font-semibold text-emerald-700 dark:border-slate-800 dark:text-emerald-300" onClick={() => setTraceVisible(value => value + 120)}>继续显示 {Math.min(120, filteredTrace.length - visibleTrace.length)} 个事件</button>}{!trace && traceState !== 'loading' && <div className="p-4"><CompactEmpty title="尚未选择 Run" description="从左侧 Run 或中间消息选择一次运行。"/></div>}{traceState === 'stale' && <p className="border-l-2 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-100">刷新失败，继续显示上次成功的执行轨迹。</p>}</div>
+          <div className="agent-panel-header shrink-0 px-4 py-3"><div className="flex items-center justify-between"><h2 className="flex items-center gap-2 text-[15px] font-semibold"><Activity size={16}/>执行追踪</h2>{traceState === 'refreshing' && <span className="flex items-center gap-1 text-[11px] text-sky-600 dark:text-sky-300"><Loader2 className="animate-spin" size={12}/>更新中</span>}</div></div>
+          {trace?.run && <section className="shrink-0 border-b border-slate-200 px-4 py-3 dark:border-slate-800" aria-label="执行摘要"><div className="flex items-center justify-between gap-3"><h3 className="text-xs font-bold tracking-[.06em] text-slate-700 uppercase dark:text-slate-200">执行摘要</h3><button type="button" className="shrink-0 text-xs font-semibold text-emerald-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:text-emerald-300" aria-expanded={runSummaryOpen} onClick={() => setRunSummaryOpen(value => !value)}>{runSummaryOpen ? '收起' : '展开'}</button></div>{!runSummaryOpen && trace.run.failure_step ? <p className="mt-2 border-l-2 border-rose-500 pl-2 text-xs font-medium text-rose-700 dark:text-rose-300">失败于 Step {trace.run.failure_step}：{trace.run.failure_step_title}</p> : null}{runSummaryOpen && <><dl className="mt-3 grid grid-cols-2 gap-2 text-xs 2xl:grid-cols-3">{[["Run",`#${trace.run.id}`],["状态",statusLabel(trace.run.status)],["总耗时",duration(trace.run.elapsed_ms)],["Token",trace.run.total_tokens],["Provider 调用",trace.run.provider_call_count],["Tool 调用",trace.run.tool_call_count],["Retry",trace.run.retry_count],["Provider",trace.run.provider],["Model",trace.run.model],["Product Source",trace.run.product_source],["Source Run",trace.run.source_run_id ? `#${trace.run.source_run_id}` : null]].filter(([,value]) => value !== null && value !== undefined && value !== '').map(([label,value]) => <div key={String(label)} className="min-w-0 border-l-2 border-slate-200 pl-2 dark:border-slate-700"><dt className="text-[10px] text-slate-500 dark:text-slate-400">{label}</dt><dd className="mt-1 truncate font-semibold text-slate-900 dark:text-white">{value}</dd></div>)}</dl><div className="mt-3 grid gap-2 text-xs"><button type="button" className="flex items-center justify-between gap-2 rounded-md bg-slate-50 px-2 py-2 text-left dark:bg-slate-900" onClick={() => void copyToClipboard(trace.run.correlation_id)}><span className="text-slate-500">Correlation ID</span><span className="truncate font-mono">{trace.run.correlation_id}</span></button><div className="grid grid-cols-2 gap-2 text-slate-500"><span>开始 · {date(trace.run.started_at)}</span><span>完成 · {date(trace.run.finished_at)}</span></div></div></>}</section>}
+          <div className="min-h-0 flex-1 overflow-y-auto" aria-label="执行 Timeline">{traceState === 'loading' && <div className="space-y-2 p-4" aria-hidden="true">{[1,2,3,4].map(row => <div key={row} className="h-14 animate-pulse rounded-[7px] bg-slate-100 dark:bg-slate-800"/>)}</div>}<AgentExecutionStepTimeline steps={visibleTrace} onSelect={setSelectedStep}/>{(trace?.trace.length || 0) > visibleTrace.length && <button type="button" className="w-full border-t border-slate-200 p-3 text-xs font-semibold text-emerald-700 dark:border-slate-800 dark:text-emerald-300" onClick={() => setTraceVisible(value => value + 120)}>继续显示 {Math.min(120, (trace?.trace.length || 0) - visibleTrace.length)} 个步骤</button>}{!trace && traceState !== 'loading' && <div className="p-4"><CompactEmpty title="尚未选择 Run" description="从中间对话轮次选择一次运行。"/></div>}{traceState === 'stale' && <p className="border-l-2 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-100">刷新失败，继续显示上次成功的执行轨迹。</p>}</div>
         </aside>
       </div>
       <div className="sr-only" aria-live="polite">{running ? '调试运行进行中' : current?.status === 'generated' ? '调试运行已完成' : currentError?.message || ''}</div>

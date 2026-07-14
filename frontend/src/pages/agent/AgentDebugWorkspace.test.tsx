@@ -25,7 +25,7 @@ describe('Agent debug workspace contracts', () => {
     expect(markup).toContain('Agent 调试')
   })
 
-  it('distinguishes running, success and failed persisted events', () => {
+  it('uses status-coloured Step labels without duplicate status prose or icons', () => {
     const steps: DebugTraceEvent[] = [
       { id: 'zero', sequence: 0, kind: 'context_build', status: 'success', title: 'scope', summary: '已记录安全摘要。', detail: { event_type: 'user_scope_resolved' } },
       { id: 'one', sequence: 1, kind: 'provider_call', phase: 'decision', status: 'running', title: 'start', summary: '正在执行。', detail: { attempt: 1, event_type: 'provider_decision_started' } },
@@ -34,29 +34,41 @@ describe('Agent debug workspace contracts', () => {
     ]
     const markup = renderToStaticMarkup(<AgentExecutionStepTimeline steps={steps} onSelect={() => undefined}/>)
 
-    expect(markup).toContain('进行中')
-    expect(markup).toContain('已完成')
-    expect(markup).toContain('失败')
-    expect(markup).toContain('用户作用域已确认')
+    expect(markup).toContain('border-slate-300')
+    expect(markup).toContain('border-emerald-200')
+    expect(markup).toContain('border-rose-200')
+    expect(markup).not.toContain('进行中')
+    expect(markup).not.toContain('已完成')
+    expect(markup).not.toContain('用户作用域已确认')
+    expect(markup).toContain('运行环境已加载')
     expect(markup).toContain('模型决策')
     expect(markup).not.toContain('Provider 决策')
-    expect(markup).toContain('第 2 次尝试')
+    expect(markup).toContain('Attempt 2')
     expect(markup).toContain('provider_timeout')
+    expect(markup).not.toContain('lucide-circle-check')
+    expect(markup).not.toContain('lucide-circle-x')
   })
 
-  it('shows phase, attempt, remediation and correlation without secret fields', () => {
+  it('shows failure evidence, remediation and correlation without generic empty fields', () => {
     const step: DebugTraceEvent = {
       sequence: 3, kind: 'provider_call', phase: 'decision', status: 'failed', title: '模型决策请求超时',
       summary: 'Provider 未在限定时间内完成响应。', error_code: 'provider_timeout', retryable: true,
-      detail: { attempt: 1, correlation_id: 'AR-0000002A', error: presentAgentError('provider_timeout') },
+      detail: {
+        attempt: 2,
+        correlation_id: 'AR-0000002A',
+        why: '判断是否需要调用商品工具。',
+        error: presentAgentError('provider_timeout'),
+      },
     }
     const markup = renderToStaticMarkup(<AgentExecutionStepDrawer step={step} onClose={() => undefined}/>)
 
-    expect(markup).toContain('失败阶段')
+    expect(markup).toContain('失败与处置')
     expect(markup).toContain('Attempt')
-    expect(markup).toContain('Correlation ID')
+    expect(markup).toContain('Attempt 2')
     expect(markup).toContain('AR-0000002A')
+    expect(markup).toContain('判断是否需要调用商品工具')
     expect(markup).toContain('检查网络、模型服务状态或稍后重试')
+    expect(markup).not.toContain('未记录')
     expect(markup).not.toContain('reasoning_content')
     expect(markup).not.toContain('Authorization')
   })

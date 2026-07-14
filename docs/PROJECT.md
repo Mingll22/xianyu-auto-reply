@@ -12,7 +12,7 @@
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
-- Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠与轨迹筛选等 UI 偏好，不保存 Session、Run 或运行事实。
+- Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为独立路由，旧配置 URL 保留兼容重定向。
 
 ## 3. 当前范围与非目标
@@ -30,6 +30,7 @@
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
 - Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Provider decision、工具执行、final generation、输出校验及失败事件分别记录 phase、attempt、耗时、Token、安全错误码、retryable 与 correlation ID，reload 后可恢复。
 - Debug Session 支持 owner-scoped 重命名、稳定分页和逻辑归档；归档不删除审计历史。可重试失败支持创建独立新 Run，使用新 request ID 并保存 `source_run_id`，原 Run 与原始事件保持不可覆盖。
+- Debug Session 可选关联当前 owner 的真实闲鱼商品，支持标题或 item ID 搜索；Session 更换关联后，历史 Run 仍使用创建时保存的安全商品快照，不创建真实 Buyer、不调用闲鱼接口。
 - 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
 - development/test 可初始化当前用户隔离的轻量 Debug Fixture，覆盖安全商品成功、timeout、schema-invalid 和 upstream-500 场景；production 服务端硬拒绝，清理只恢复该用户先前的 source/tool 设置。
 - Agent 配置、商品源、Pricing、状态/日志和 Debug 子页统一采用全宽管理布局；Debug 使用三栏独立滚动的桌面工作台。
@@ -40,8 +41,8 @@
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
-- `AgentExecutionTraceProjector` 将 append-only Event 的 started/completed/failed 配对投影为连续逻辑 Step；原始 `sequence` 仅在技术信息保留，`attempt` 与 Step 语义分离。三个稳定主分组为请求与上下文、模型决策与工具执行、最终回复；失败直接附着发生处，不单列失败根因组。
-- 新 Debug Event 允许受控保存已解析的模型/工具输入输出观察投影（assistant content、稳定 tool name、白名单参数、token/latency、校验规则），但禁止 reasoning_content、完整系统 Prompt、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
+- `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。scope/config/context/intent 合并为“运行环境已加载”；三个主分组为请求与运行环境、模型决策与工具执行、最终回复；失败只附着实际失败 Step，不单列失败根因组。
+- 新 Debug Event 受控保存各 Step 专属的安全数据流快照：模型安全消息与解析输出、稳定工具名与白名单参数/结果、候选回复、token/latency、逐条校验规则及修正证据。平台安全 Prompt 只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
 - Agent 商品配置已拆为模型与凭据、回复策略、商品数据源、商品查询、价格策略五个独立页面；Agent 概览作为监督式问答就绪中心展示 Credential、Prompt、商品源测试、工具授权、价格和 Debug 状态。
 

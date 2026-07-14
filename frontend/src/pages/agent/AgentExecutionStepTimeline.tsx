@@ -1,50 +1,42 @@
 import { memo, useMemo } from 'react'
-import { CheckCircle2, Circle, Loader2, XCircle } from 'lucide-react'
 import type { DebugTraceEvent } from '@/api/agent'
 import { presentAgentError } from './agentErrorPresentation'
 import { executionStepDuration, executionStepTitle } from './agentExecutionSteps'
 import { groupExecutionSteps, type TraceGroup } from './agentExecutionTimeline'
 
 const GROUP_LABELS: Record<TraceGroup, string> = {
-  request: '请求与上下文',
+  request: '请求与运行环境',
   execution: '模型决策与工具执行',
   final: '最终回复',
 }
 
 const GROUP_ORDER: TraceGroup[] = ['request', 'execution', 'final']
 
-function StatusIcon({ status }: { status: DebugTraceEvent['status'] }) {
-  if (status === 'success') return <CheckCircle2 aria-hidden="true" className="text-emerald-600 dark:text-emerald-400" size={16}/>
-  if (status === 'running') return <Loader2 aria-hidden="true" className="animate-spin text-sky-600 dark:text-sky-400" size={16}/>
-  if (status === 'failed') return <XCircle aria-hidden="true" className="text-rose-600 dark:text-rose-400" size={16}/>
-  return <Circle aria-hidden="true" className="text-slate-400" size={16}/>
-}
-
 function ExecutionStepItem({ step, onSelect }: { step: DebugTraceEvent; onSelect: (step: DebugTraceEvent) => void }) {
   const error = presentAgentError(step.error_code, step.detail?.error || step.error)
-  const statusLabel = step.status === 'success' ? '已完成' : step.status === 'running' ? '进行中' : '失败'
+  const stepTone = step.status === 'failed'
+    ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
+    : step.status === 'success'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+      : 'border-slate-300 bg-slate-100 text-slate-600 motion-safe:animate-pulse dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+  const secondary = step.kind === 'tool_call'
+    ? [step.detail?.tool_name, step.detail?.result_count != null ? `${step.detail.result_count} 条结果` : null, step.status === 'failed' ? error?.code : null]
+    : step.kind === 'provider_call'
+      ? [step.detail?.model, step.detail?.decision_type, step.status === 'failed' ? error?.code : null]
+      : [error?.code || (step.status === 'failed' ? step.detail?.validation_code : null)]
   return <li>
     <button
       type="button"
-      className={`grid w-full grid-cols-[20px_minmax(0,1fr)_auto] gap-2 border-l-2 px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500 dark:hover:bg-slate-800/60 ${step.status === 'failed' ? 'border-l-rose-500 bg-rose-50/70 dark:bg-rose-950/20' : 'border-l-transparent'}`}
+      className={`grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-3 border-l-2 px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500 dark:hover:bg-slate-800/60 ${step.status === 'failed' ? 'border-l-rose-500 bg-rose-50/45 dark:bg-rose-950/15' : 'border-l-transparent'}`}
       onClick={() => onSelect(step)}
     >
-      <StatusIcon status={step.status}/>
+      <span className={`mt-0.5 rounded-md border px-2 py-1 text-[10px] font-bold tabular-nums ${stepTone}`}>Step {step.display_order || step.sequence}</span>
       <span className="min-w-0">
-        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="truncate text-[13px] font-semibold text-slate-900 dark:text-slate-100">{executionStepTitle(step)}</span>
-          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Step {step.display_order || step.sequence}</span>
-        </span>
-        <span className="mt-0.5 line-clamp-2 block text-xs leading-5 text-slate-600 dark:text-slate-300">{error?.message || step.summary}</span>
-        <span className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-slate-500 dark:text-slate-400">
-          <span>{statusLabel}</span>
-          {step.detail?.attempt != null && <span>第 {step.detail.attempt} 次尝试</span>}
-          {step.detail?.tool_name && <span className="font-mono">{step.detail.tool_name}</span>}
-          {error?.code && <span className="font-mono">{error.code}</span>}
-          {step.retryable && <span>可重新运行</span>}
-        </span>
+        <span className="block truncate text-[13px] font-semibold text-slate-900 dark:text-slate-100">{executionStepTitle(step)}</span>
+        {secondary.some(Boolean) ? <span className="mt-1 block truncate text-[11px] text-slate-500 dark:text-slate-400">{secondary.filter(Boolean).join(' · ')}</span> : null}
+        {Number(step.detail?.attempt || 1) > 1 ? <span className="mt-1 block text-[11px] font-medium text-amber-700 dark:text-amber-300">Attempt {step.detail?.attempt}</span> : null}
       </span>
-      <span className="whitespace-nowrap text-[11px] tabular-nums text-slate-500 dark:text-slate-400">{executionStepDuration(step)}</span>
+      <span className="whitespace-nowrap pt-1 text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400">{executionStepDuration(step)}</span>
     </button>
   </li>
 }
@@ -53,7 +45,7 @@ const MemoExecutionStepItem = memo(ExecutionStepItem)
 
 export function AgentExecutionStepTimeline({ steps, onSelect }: { steps: DebugTraceEvent[]; onSelect: (step: DebugTraceEvent) => void }) {
   const grouped = useMemo(() => groupExecutionSteps(steps), [steps])
-  if (!steps.length) return <p className="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">当前筛选没有执行步骤。</p>
+  if (!steps.length) return <p className="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">暂无执行步骤。</p>
   return <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
     {GROUP_ORDER.map(group => {
       const items = grouped.get(group) || []
