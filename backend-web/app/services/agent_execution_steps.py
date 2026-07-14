@@ -16,19 +16,18 @@ _PHASE_TITLES = {
 }
 _TOOL_ARGUMENT_KEYS = frozenset({"query", "brand", "category_id", "include_children", "limit", "cursor", "product_id", "max_depth", "buyer_offer_fen", "quantity", "negotiation_stage"})
 _EVENT_TITLES = {
-    "request_received": "收到调试请求", "user_scope_resolved": "用户作用域已解析", "configuration_resolved": "配置解析", "context_built": "Context Builder",
+    "request_received": "收到咨询请求", "user_scope_resolved": "运行环境加载", "configuration_resolved": "运行环境加载", "context_built": "上下文封装",
     "provider_decision_started": "Provider 决策开始", "provider_decision_completed": "Provider 决策完成", "provider_decision_failed": "Provider 决策失败",
-    "tool_started": "工具调用开始", "tool_completed": "工具调用完成", "tool_failed": "工具调用失败", "price_intent_detected": "价格意图检测", "quote_started": "报价决策", "quote_completed": "报价完成", "output_price_validation": "价格输出校验",
+    "tool_started": "工具调用", "tool_completed": "工具调用", "tool_failed": "工具调用", "tool_group_started": "工具调用", "tool_group_completed": "工具调用", "tool_group_failed": "工具调用", "price_intent_detected": "上下文封装", "quote_started": "工具调用", "quote_completed": "工具调用", "output_price_validation": "回复安全校验",
     "provider_final_started": "Provider 最终生成开始", "provider_final_completed": "Provider 最终生成完成", "provider_final_failed": "Provider 最终生成失败",
-    "validation_completed": "输出安全校验", "output_validation_started": "输出安全校验开始", "output_validation_completed": "输出安全校验完成", "output_validation_failed": "输出安全校验失败", "final_answer_ready": "最终回答", "run_failed": "Run 失败",
+    "validation_completed": "回复安全校验", "output_validation_started": "回复安全校验", "output_validation_completed": "回复安全校验", "output_validation_failed": "回复安全校验", "final_answer_ready": "最终回答就绪", "run_failed": "最终回答就绪",
 }
 
 
-_REQUEST_EVENTS = frozenset({
-    "request_received", "user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected",
-})
-_ENVIRONMENT_EVENTS = frozenset({"user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected"})
-_TERMINAL_EVENTS = {"provider_decision_completed", "provider_decision_failed", "provider_final_completed", "provider_final_failed", "tool_completed", "tool_failed", "output_validation_completed", "output_validation_failed"}
+_REQUEST_EVENTS = frozenset({"request_received"})
+_ENVIRONMENT_EVENTS = frozenset({"user_scope_resolved", "configuration_resolved"})
+_CONTEXT_EVENTS = frozenset({"context_built", "price_intent_detected"})
+_TERMINAL_EVENTS = {"provider_decision_completed", "provider_decision_failed", "provider_final_completed", "provider_final_failed", "tool_completed", "tool_failed", "tool_group_completed", "tool_group_failed", "output_validation_completed", "output_validation_failed"}
 
 
 class AgentExecutionTraceProjector:
@@ -49,7 +48,7 @@ class AgentExecutionTraceProjector:
 
     @staticmethod
     def _kind(event_type: str) -> str:
-        if event_type in _REQUEST_EVENTS:
+        if event_type in _REQUEST_EVENTS or event_type in _ENVIRONMENT_EVENTS or event_type in _CONTEXT_EVENTS or event_type in {"environment_loaded", "context_packaged"}:
             return "context_build"
         if event_type.startswith("provider_"):
             return "provider_call"
@@ -70,23 +69,13 @@ class AgentExecutionTraceProjector:
     @staticmethod
     def _title(event_type: str, phase: str | None, summary: dict[str, Any]) -> str:
         if event_type == "request_received": return "收到咨询请求"
-        if event_type == "user_scope_resolved": return "用户作用域确认"
-        if event_type == "configuration_resolved": return "运行配置已解析"
-        if event_type == "context_built": return "会话上下文已构建"
-        if event_type == "price_intent_detected": return "价格意图检测"
+        if event_type in _ENVIRONMENT_EVENTS or event_type == "environment_loaded": return "运行环境加载"
+        if event_type in _CONTEXT_EVENTS or event_type == "context_packaged": return "上下文封装"
         if event_type.startswith("tool_"):
-            return {
-                "product.list_categories": "商品分类查询",
-                "product.search_products": "商品搜索",
-                "product.get_product_detail": "商品详情查询",
-            }.get(str(summary.get("tool_name") or ""), "商品工具调用")
+            return "工具调用"
         if event_type.startswith("output_validation") or event_type == "validation_completed": return "回复安全复验" if phase == "output_revalidation" or int(summary.get("attempt") or 1) > 1 else "回复安全校验"
         if event_type == "final_answer_ready": return "最终回答就绪"
-        if phase == "output_correction": return "回答修正生成"
-        if phase == "final_generation": return "最终回答生成"
-        if phase == "decision":
-            if int(summary.get("attempt") or 1) > 1: return "模型决策重试"
-            return "工具结果评估" if int(summary.get("provider_call_index") or 1) > 1 else "模型决策"
+        if event_type.startswith("provider_"): return "模型调用"
         return _EVENT_TITLES.get(event_type, "执行事件")
 
     def _step(self, start: object, terminal: object | None = None) -> dict[str, Any]:
@@ -101,7 +90,7 @@ class AgentExecutionTraceProjector:
         end_sequence = _value(event, "sequence")
         status = str(_value(event, "status") or "success")
         if terminal is None and str(_value(start, "status")) == "running": status = "running"
-        if status not in {"running", "success", "failed"}: status = "failed"
+        if status not in {"running", "success", "partial", "failed"}: status = "failed"
         detail = dict(summary)
         if kind == "tool_call":
             detail["arguments"] = _safe_tool_arguments(summary.get("arguments"))
@@ -120,16 +109,28 @@ class AgentExecutionTraceProjector:
             if event_type == "request_received":
                 question = str(summary.get("user_message") or "")
                 text = f"收到 {len(question)} 个字符的咨询问题。" if question else "收到本轮咨询请求。"
-            elif event_type == "context_built" or summary.get("operation_kind") == "environment_load":
+            elif event_type == "environment_loaded" or summary.get("operation_kind") == "environment_load":
                 text = f"{summary.get('model') or '模型'} · {int(summary.get('allowed_tool_count') or 0)} 个授权工具"
+            elif event_type == "context_packaged" or summary.get("operation_kind") == "context_build":
+                text = f"封装 {int(summary.get('message_window_count') or 0)} 条消息 · 商品意图{'是' if (summary.get('intent_details') or {}).get('product_intent') else '否'}"
             elif status == "running": text = "操作仍在执行。"
             elif kind == "provider_call" and summary.get("tool_calls") and not summary.get("assistant_content"):
-                tool_name = summary["tool_calls"][0].get("name") if isinstance(summary["tool_calls"][0], dict) else None
-                text = f"请求 {tool_name or '工具'}。"
-            elif kind == "provider_call" and summary.get("decision_type"):
-                text = str(summary.get("decision_type"))
+                tool_names = [str(call.get("name")) for call in summary["tool_calls"] if isinstance(call, dict) and call.get("name")]
+                text = f"决定并行调用 {len(tool_names)} 个工具" if len(tool_names) > 1 else f"决定调用 {tool_names[0] if tool_names else '工具'}"
+            elif kind == "provider_call" and phase == "output_correction":
+                text = "根据校验结果修正回复"
+            elif kind == "provider_call" and summary.get("assistant_content"):
+                text = "生成用户回复"
+            elif kind == "provider_call" and summary.get("decision_type") == "CONTINUE":
+                text = "评估当前结果并继续"
             elif kind == "tool_call":
-                text = f"{int(detail.get('result_count') or 0)} 条安全结果"
+                child_calls = summary.get("child_calls") if isinstance(summary.get("child_calls"), list) else []
+                tool_names = [str(child.get("tool_name")) for child in child_calls if isinstance(child, dict) and child.get("tool_name")]
+                if child_calls:
+                    common_name = tool_names[0] if tool_names and len(set(tool_names)) == 1 else "工具"
+                    text = f"并行执行 {len(child_calls)} 个 {common_name}"
+                else:
+                    text = f"执行 {summary.get('tool_name') or '工具'} · 返回 {int(detail.get('result_count') or 0)} 条"
             elif kind == "output_validation" and summary.get("validation_code"):
                 text = str(summary["validation_code"])
             elif kind == "output_validation":
@@ -139,7 +140,8 @@ class AgentExecutionTraceProjector:
             else: text = "操作成功。" if status == "success" else "操作失败。"
         why = {
             "request_received": "记录本轮调试实际收到的咨询问题，以及问题所针对的闲鱼商品。",
-            "environment_loaded": "在调用模型前，加载当前用户、商品、业务规则、会话历史和可用工具，形成该 Run 的实际执行环境。",
+            "environment_loaded": "在调用模型前加载当前用户稳定配置、执行边界和授权能力。",
+            "context_packaged": "封装本轮问题、关联商品快照、对话窗口、意图与输入预算。",
             "tool_call": "模型需要查询真实库存商品，避免根据语言模型记忆猜测品牌、型号和库存。",
             "output_validation": "在回复展示给用户前，验证商品事实、价格、内部信息和 Prompt 安全约束。",
             "final_answer_ready": "服务端确认候选回复满足安全约束，允许在 Debug 中展示。",
@@ -157,7 +159,9 @@ class AgentExecutionTraceProjector:
         if event_type == "request_received":
             flow_input = str(summary.get("user_message") or "咨询问题")
         elif event_type == "environment_loaded":
-            flow_input = "当前用户、关联商品、配置、会话历史与授权能力"
+            flow_input = "当前用户、稳定配置与授权能力"
+        elif event_type == "context_packaged":
+            flow_input = "本轮问题、关联商品快照与会话窗口"
         elif kind == "provider_call":
             flow_input = f"{len(summary.get('safe_history') or [])} 条安全消息 · {len(summary.get('tool_names') or [])} 个工具 schema"
         elif kind == "tool_call":
@@ -171,6 +175,8 @@ class AgentExecutionTraceProjector:
             "output": text,
         }
         duration_ms = _value(event, "latency_ms") or _value(start, "latency_ms")
+        if event_type == "final_answer_ready" and summary.get("total_duration_ms") is not None:
+            duration_ms = summary.get("total_duration_ms")
         if duration_ms is None and terminal is not None:
             measured = _duration_ms(
                 _value(start, "started_at") or _value(start, "completed_at"),
@@ -214,7 +220,7 @@ class AgentExecutionTraceProjector:
         step.update({
             "id": f"logical:{_value(first, 'sequence')}:{_value(last, 'sequence')}",
             "step_id": f"logical-step-{_value(first, 'sequence')}",
-            "title": "运行环境已加载",
+            "title": "运行环境加载",
             "kind": "context_build",
             "group": "request_context",
             "event_sequence_start": _value(first, "sequence"),
@@ -225,7 +231,43 @@ class AgentExecutionTraceProjector:
             "event_sequence_start": _value(first, "sequence"),
             "event_sequence_end": _value(last, "sequence"),
             "raw_event_sequences": [_value(event, "sequence") for event in events],
-            "why": "在调用模型前，加载当前用户、商品、业务规则、会话历史和可用工具，形成该 Run 的实际执行环境。",
+            "why": "在调用模型前加载当前用户稳定配置、执行边界和授权能力。",
+        })
+        return step
+
+    def _context_step(self, events: list[object]) -> dict[str, Any]:
+        first, last = events[0], events[-1]
+        merged: dict[str, Any] = {}
+        for event in events:
+            merged.update(self._summary(event))
+        synthetic = type("ContextEvent", (), {
+            "run_id": _value(first, "run_id"),
+            "sequence": _value(last, "sequence"),
+            "event_type": "context_packaged",
+            "phase": "context_build",
+            "status": "success",
+            "safe_summary_json": {**merged, "operation_kind": "context_build"},
+            "started_at": _value(first, "started_at") or _value(first, "completed_at"),
+            "completed_at": _value(last, "completed_at"),
+            "latency_ms": _duration_ms(_value(first, "started_at") or _value(first, "completed_at"), _value(last, "completed_at")),
+            "error_code": None,
+        })()
+        step = self._step(synthetic)
+        step.update({
+            "id": f"logical:{_value(first, 'sequence')}:{_value(last, 'sequence')}",
+            "step_id": f"logical-step-{_value(first, 'sequence')}",
+            "title": "上下文封装",
+            "kind": "context_build",
+            "group": "request_context",
+            "event_sequence_start": _value(first, "sequence"),
+            "event_sequence_end": _value(last, "sequence"),
+        })
+        step["detail"].update({
+            "event_type": "context_packaged",
+            "event_sequence_start": _value(first, "sequence"),
+            "event_sequence_end": _value(last, "sequence"),
+            "raw_event_sequences": [_value(event, "sequence") for event in events],
+            "why": "封装本轮问题、关联商品快照、会话窗口、意图与输入预算。",
         })
         return step
 
@@ -233,11 +275,15 @@ class AgentExecutionTraceProjector:
         pending: dict[tuple[str, str, str, str, str], list[object]] = {}
         steps: list[dict[str, Any]] = []
         environment_events: list[object] = []
+        context_events: list[object] = []
         for event in events:
             event_type = str(_value(event, "event_type") or "run_failed")
             summary = self._summary(event)
             if event_type in _ENVIRONMENT_EVENTS:
                 environment_events.append(event)
+                continue
+            if event_type in _CONTEXT_EVENTS:
+                context_events.append(event)
                 continue
             if event_type.endswith("_started"):
                 pending.setdefault(self._pair_key(event_type, _value(event, "phase"), summary), []).append(event)
@@ -264,6 +310,8 @@ class AgentExecutionTraceProjector:
             steps.append(self._step(event))
         if environment_events:
             steps.append(self._environment_step(environment_events))
+        if context_events:
+            steps.append(self._context_step(context_events))
         for values in pending.values():
             steps.extend(self._step(event) for event in values)
         context_snapshot = _value(run, "context_snapshot_json", {}) if run is not None else {}
@@ -281,7 +329,7 @@ class AgentExecutionTraceProjector:
                     step["summary"] = f"收到 {len(str(request_text))} 个字符的咨询问题。"
                 if linked_item and not step["detail"].get("linked_item"):
                     step["detail"]["linked_item"] = linked_item
-            if step["detail"].get("event_type") == "environment_loaded" and linked_item and not step["detail"].get("linked_item"):
+            if step["detail"].get("event_type") == "context_packaged" and linked_item and not step["detail"].get("linked_item"):
                 step["detail"]["linked_item"] = linked_item
         steps.sort(key=lambda step: (step["event_sequence_start"] or 0, step["event_sequence_end"] or 0))
         for display_order, step in enumerate(steps, 1):

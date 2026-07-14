@@ -170,11 +170,20 @@ class AgentRunLogResponse(BaseModel):
     tool_call_count: int
     prompt_tokens: int
     completion_tokens: int
+    cached_prompt_tokens: int = 0
     total_tokens: int
     error_code: str | None
     error_message_summary: str | None
     started_at: datetime | None
     finished_at: datetime | None
+    client_submitted_at: datetime | None = None
+    server_received_at: datetime | None = None
+    processing_started_at: datetime | None = None
+    completed_at: datetime | None = None
+    client_to_server_latency_ms: int | None = None
+    queue_duration_ms: int | None = None
+    processing_duration_ms: int | None = None
+    total_duration_ms: int | None = None
     created_at: datetime
 
 
@@ -193,6 +202,7 @@ class AgentProviderCallLogResponse(BaseModel):
     latency_ms: int | None
     prompt_tokens: int | None
     completion_tokens: int | None
+    cached_prompt_tokens: int | None = None
     total_tokens: int | None
     tool_call_count: int
     credential_version: int

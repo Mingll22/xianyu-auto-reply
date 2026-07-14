@@ -15,6 +15,7 @@ from app.api.routes.agent import (
     _historical_trace_event,
     _normalize_debug_session_title,
     _rerun_source_run_id,
+    _run_has_terminal_failure,
     _safe_error,
     _safe_product_grounding,
 )
@@ -38,6 +39,14 @@ def test_rerun_source_linkage_is_strict_and_positive():
     assert _rerun_source_run_id("debug:rerun:42:request") == 42
     assert _rerun_source_run_id("debug:rerun:0:request") is None
     assert _rerun_source_run_id("debug:request") is None
+
+
+def test_run_failure_summary_ignores_corrected_validation_attempts():
+    assert not _run_has_terminal_failure("generated")
+    assert not _run_has_terminal_failure("running")
+    assert _run_has_terminal_failure("provider_failed")
+    assert _run_has_terminal_failure("tool_failed")
+    assert _run_has_terminal_failure("validation_failed")
 
 
 def test_debug_run_summary_exposes_actionable_safe_fields_only():

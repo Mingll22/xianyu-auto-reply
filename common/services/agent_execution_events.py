@@ -11,7 +11,7 @@ _SAFE_KEYS = frozenset({
     "message_window_count", "settings_version", "credential_version", "allowed_tool_count",
     "source_id", "source_version", "source_hash", "result_count", "tool_name", "arguments",
     "products", "provider_call_index", "attempt", "provider_name", "model", "request_schema",
-    "response_schema", "token_budget", "prompt_tokens", "completion_tokens", "total_tokens",
+    "response_schema", "token_budget", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "total_tokens",
     "validation", "validation_code", "final_answer_length", "error", "run_source", "quote_id",
     "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code",
     "correlation_id", "retryable",
@@ -34,6 +34,10 @@ _SAFE_KEYS = frozenset({
     "truncation_reason", "intent_details", "decision_type", "provider_request_id",
     "validation_checks", "failure_fragment", "failure_evidence", "allow_correction",
     "correction_instruction", "product_source_name", "source_version_hash",
+    "client_submitted_at", "server_received_at", "processing_started_at", "completed_at",
+    "client_timestamp_valid", "client_to_server_latency_ms", "queue_duration_ms",
+    "processing_duration_ms", "total_duration_ms", "parallel_group_id", "parallel",
+    "parallel_call_count", "child_calls", "tool_call_id", "parent_operation",
 })
 
 _SPAN_TOKEN = re.compile(r"[^a-z0-9_.:-]+")
@@ -47,8 +51,10 @@ def _span_token(value: object, fallback: str) -> str:
 def _operation_kind(event_type: str, phase: str | None) -> str:
     if event_type == "request_received":
         return "request"
-    if event_type in {"user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected"}:
+    if event_type in {"user_scope_resolved", "configuration_resolved"}:
         return "environment_load"
+    if event_type in {"context_built", "price_intent_detected"}:
+        return "context_build"
     if event_type.startswith("tool_"):
         return "tool_execution"
     if event_type.startswith("output_validation"):

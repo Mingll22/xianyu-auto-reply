@@ -242,10 +242,11 @@ def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() ->
 
     steps = build_persisted_execution_steps(events, _safe_error)
 
-    assert [step["display_order"] for step in steps] == list(range(1, 10))
+    assert [step["display_order"] for step in steps] == list(range(1, 11))
+    assert [step["title"] for step in steps[:3]] == ["收到咨询请求", "运行环境加载", "上下文封装"]
     assert [step["title"] for step in steps] == [
-        "收到咨询请求", "运行环境已加载", "模型决策", "工具结果评估",
-        "商品搜索", "最终回答生成", "回复安全校验", "回答修正生成", "回复安全复验",
+        "收到咨询请求", "运行环境加载", "上下文封装", "模型调用", "模型调用",
+        "工具调用", "模型调用", "回复安全校验", "模型调用", "回复安全复验",
     ]
     assert [step["status"] for step in steps].count("running") == 0
     assert [step["status"] for step in steps].count("failed") == 2

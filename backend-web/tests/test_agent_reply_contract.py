@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, normalize_chat_plain_text, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, grounded_comparison_fallback, normalize_chat_plain_text, validate_final_chat_reply
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
 from common.services import product_intelligence_service as product_module
@@ -28,7 +28,7 @@ def test_plain_text_normalization_is_idempotent_and_preserves_models_prices_and_
 
 def test_plain_text_normalization_bounds_length_without_breaking_unicode():
     result = normalize_chat_plain_text("Wilson Clash 100 V3 ¥1,299 " + "拍" * 600)
-    assert len(result) == 500
+    assert len(result) == 220
     assert result.startswith("Wilson Clash 100 V3 ¥1,299")
 
 
@@ -67,6 +67,62 @@ def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
         validate_final_chat_reply("Wilson Clash V3 需要人工确认。", confirmed_user_messages=["V3"], tool_summaries=[])
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="V3")
     assert validate_final_chat_reply("Wilson Clash V3 的具体情况请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
+
+
+def test_owner_scoped_linked_item_title_is_safe_grounding_context():
+    reply = "这款 Python 软件开发服务是否适合新手，需要结合你的具体需求确认。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["这款适合新手吗？"],
+        grounded_context_texts=["Python软件开发服务"],
+        tool_summaries=[],
+    ) == reply
+
+
+@pytest.mark.parametrize("claim", ["轻量版", "轻量款", "潮流限定配色"])
+def test_model_cannot_infer_marketing_traits_from_product_title(claim):
+    grounded = _summary(
+        {"product_id": "linked-1", "title": "Wilson Clash V3 100L", "model_or_sku": "WR100L"},
+        query="Wilson Clash V3",
+    )
+    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+        validate_final_chat_reply(
+            f"这款是{claim}，具体情况请以人工确认为准。",
+            confirmed_user_messages=["这两款有什么区别？"],
+            tool_summaries=[grounded],
+        )
+
+
+@pytest.mark.parametrize(
+    "claim",
+    ["这款是较轻的L版。", "这款是常规Clash V3拍型。", "这款配色是限定款。", "这款拍面是100平方英寸。"],
+)
+def test_model_cannot_expand_model_name_into_unsupported_specs(claim):
+    grounded = _summary(
+        {"product_id": "linked-1", "title": "Wilson Clash V3 100L", "model_or_sku": "WR100L"},
+        query="Wilson Clash V3",
+    )
+    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+        validate_final_chat_reply(
+            claim,
+            confirmed_user_messages=["这两款有什么区别？"],
+            tool_summaries=[grounded],
+        )
+
+
+def test_grounded_comparison_fallback_uses_only_safe_dto_fields():
+    summary = _summary(
+        {"product_id": "p1", "title": "Wilson Clash V3 100L", "model_or_sku": "WR100L"},
+        {"product_id": "p2", "title": "Wilson Clash V3 三里屯限定", "model_or_sku": "WR215211U1"},
+    )
+    fallback = grounded_comparison_fallback("这两款有什么区别？", [summary])
+    assert fallback is not None
+    assert "轻量" not in fallback and "拍面" not in fallback and "配色" not in fallback
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["这两款有什么区别？"],
+        tool_summaries=[summary],
+    ) == fallback
 
 
 def test_grounded_model_or_sku_is_allowed_in_customer_reply():
@@ -190,9 +246,9 @@ def test_detail_may_reuse_stock_status_only_for_same_grounded_product_id():
         )
 
 
-def test_internal_content_filter_does_not_reject_regular_words_by_themselves():
-    reply = "数据库里暂时没这款记录，方便发下图片吗？"
-    assert validate_final_chat_reply(reply, confirmed_user_messages=["数据库版有吗？"], tool_summaries=[_summary()]) == reply
+def test_internal_content_filter_rejects_customer_facing_database_identity():
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_INTERNAL_CONTENT"):
+        validate_final_chat_reply("数据库里暂时没这款记录，方便发下图片吗？", confirmed_user_messages=["数据库版有吗？"], tool_summaries=[_summary()])
 
 
 class _ToolSession:

@@ -7,7 +7,8 @@ from typing import Any
 from common.agent.pricing import PricingError, QuoteBoundOutputValidator
 
 
-MAX_CHAT_REPLY_LENGTH = 500
+MAX_CHAT_REPLY_LENGTH = 220
+DEFAULT_CHAT_REPLY_LENGTH = 160
 MAX_DISPLAYED_PRODUCTS = 3
 
 
@@ -33,6 +34,7 @@ _SINGLE_EMPHASIS_RE = re.compile(r"(?<!\w)([*_])([^\n*_]+?)\1(?!\w)")
 _TRAILING_SPACE_RE = re.compile(r"[ \t]+$", re.MULTILINE)
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 _JSON_RE = re.compile(r"^\s*(?:\{[\s\S]*\}|\[[\s\S]*\])\s*$")
+_NUMBERED_LIST_RE = re.compile(r"^\s*\d+[.)、]\s+", re.MULTILINE)
 _ASCII_ENTITY_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9-]{2,}(?![A-Za-z0-9])")
 _WEAK_ENTITY_RE = re.compile(r"^(?:v\d+|\d+[a-z]{0,3})$", re.IGNORECASE)
 
@@ -42,6 +44,7 @@ _FORBIDDEN_MARKERS = (
     "product.list_categories", "deepseek", "authorization", "device id", "device_id", "api_key",
     "reference_price", "reported_quantity", "preprice", "recprice", "costprice", "grossprofit",
     "host.docker.internal", "/api/products", "成本", "批发价", "硬底价", "毛利", "利润率", "计算公式", "系统 prompt",
+    "调试台", "调试助手", "模型调用", "工具调用", "数据库", "内部接口", "错误码",
 )
 _UNSAFE_PROMISES = (
     "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格", "发货时间",
@@ -49,8 +52,39 @@ _UNSAFE_PROMISES = (
 )
 _UNSUPPORTED_PRODUCT_CLAIMS = (
     "轻量好上手", "控球更稳", "控球更精准", "追求旋转", "适合打旋转",
+    "轻量版", "轻量款", "潮流限定", "限定配色",
     "适合喜欢", "适合追求", "力量感的打法", "就是这三款", "只有这三款",
 )
+
+_UNAUTHORIZED_POLICY_PROMISES = (
+    re.compile(r"(?:支持|可以|可)\s*(?:七天无理由|无理由退货|退货|退款)"),
+    re.compile(r"(?:默认|全国|全场|这款|本商品)?\s*包邮"),
+    re.compile(r"(?:今天|明天|当天|24小时内|马上|立即)\s*(?:可以|会|安排)?\s*发货"),
+    re.compile(r"(?:保证|一定)\s*(?:售后|退款|退货|发货)"),
+)
+
+_UNSUPPORTED_PRODUCT_PATTERNS = (
+    re.compile(r"(?:较轻|偏轻|轻量)(?:的)?(?:L版|版本|款)?", re.IGNORECASE),
+    re.compile(r"(?:常规|标准)(?:的)?(?:Clash\s*V3\s*)?拍型", re.IGNORECASE),
+    re.compile(r"配色.{0,6}(?:限定|限量)", re.IGNORECASE),
+)
+_PRODUCT_SPEC_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:平方英寸|英寸|克|公斤|kg|mm|毫米|cm|厘米|g)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _contains_markdown(value: str) -> bool:
+    return bool(
+        _FENCE_RE.search(value)
+        or _HEADING_RE.search(value)
+        or _QUOTE_RE.search(value)
+        or _BULLET_RE.search(value)
+        or _NUMBERED_LIST_RE.search(value)
+        or _TABLE_SEPARATOR_RE.search(value)
+        or _LINK_RE.search(value)
+        or _INLINE_CODE_RE.search(value)
+    )
 
 
 def normalize_chat_plain_text(value: Any, *, max_length: int = MAX_CHAT_REPLY_LENGTH) -> str:
@@ -137,11 +171,50 @@ def final_reply_instruction(
     if grounded_matches and not summaries:
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
-        "现在是最终回复轮，不再调用工具。只输出可直接发送给客户的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
+        "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
-        "可用性、成交价和发货均需人工确认。"
+        "先回答问题，再补充必要说明；默认 1–3 个短段落、40–160 个中文字符，复杂对比最多 220 个中文字符。"
+        "不要重复‘您好’‘亲’等套话，不得承诺包邮、退货、售后、可用性、成交价或发货。"
         + evidence_rule
+    )
+
+
+def grounded_comparison_fallback(
+    question: str,
+    tool_summaries: Iterable[dict[str, Any]],
+) -> str | None:
+    """Build a last-resort comparison from safe DTO fields only.
+
+    This is used only after bounded Provider corrections still fail. It never
+    interprets model names or fills absent specifications.
+    """
+    if not any(word in str(question or "") for word in ("区别", "对比", "比较", "两款", "哪款")):
+        return None
+    products: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for product in _tool_matches(tool_summaries):
+        product_id = str(product.get("product_id") or "")
+        title = str(product.get("title") or "").strip()
+        identity = product_id or title.casefold()
+        if not title or not identity or identity in seen:
+            continue
+        seen.add(identity)
+        products.append(product)
+        if len(products) == 2:
+            break
+    if len(products) < 2:
+        return None
+    facts: list[str] = []
+    for product in products:
+        title = str(product.get("title") or "").strip()[:48]
+        model = str(product.get("model_or_sku") or product.get("sku") or "").strip()[:36]
+        facts.append(f"{title} 的型号是 {model}" if model else title)
+    return normalize_chat_plain_text(
+        "目前能核实的是，"
+        + "；".join(facts)
+        + "。两款的详细规格暂未提供，暂时不能进一步比较。你更关注哪项参数？我再帮你确认。",
+        max_length=MAX_CHAT_REPLY_LENGTH,
     )
 
 
@@ -149,6 +222,7 @@ def validate_final_chat_reply(
     value: Any,
     *,
     confirmed_user_messages: Iterable[str],
+    grounded_context_texts: Iterable[str] = (),
     tool_summaries: Iterable[dict[str, Any]],
     grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
     price_intent: bool = False,
@@ -161,6 +235,16 @@ def validate_final_chat_reply(
         raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
     if _JSON_RE.match(raw):
         raise ChatReplyValidationError("CHAT_REPLY_STRUCTURED_OUTPUT")
+    if _contains_markdown(raw):
+        raise ChatReplyValidationError("CHAT_REPLY_MARKDOWN", check_object="候选回复格式")
+    questions = "\n".join(str(item or "") for item in confirmed_user_messages)
+    effective_limit = min(max_length, MAX_CHAT_REPLY_LENGTH)
+    if not any(word in questions for word in ("区别", "对比", "比较", "两款", "哪款")):
+        effective_limit = min(effective_limit, DEFAULT_CHAT_REPLY_LENGTH)
+    if len(raw) > effective_limit:
+        raise ChatReplyValidationError("CHAT_REPLY_TOO_LONG", check_object=f"候选回复超过 {effective_limit} 字符")
+    if len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()]) > 3:
+        raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数")
     text = normalize_chat_plain_text(raw, max_length=max_length)
     if not text:
         raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
@@ -176,6 +260,9 @@ def validate_final_chat_reply(
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
         raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明")
+    policy_promise = next((pattern.search(text) for pattern in _UNAUTHORIZED_POLICY_PROMISES if pattern.search(text)), None)
+    if policy_promise and not any(phrase in text for phrase in ("需要确认", "需要按", "帮你核实", "确认后回复", "以这件商品为准")):
+        raise ChatReplyValidationError("CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE", evidence=policy_promise.group(0), check_object="候选回复交易政策承诺")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
@@ -201,7 +288,10 @@ def validate_final_chat_reply(
                 ]
                 if matching:
                     fact_summaries.append({"products": matching})
-    evidence = "\n".join(str(item or "") for item in confirmed_user_messages)
+    evidence = "\n".join(
+        str(item or "")
+        for item in (*confirmed_user_messages, *grounded_context_texts)
+    )
     for match in _tool_matches(fact_summaries):
         evidence += "\n" + " ".join(
             str(match.get(key) or "")
@@ -220,6 +310,22 @@ def validate_final_chat_reply(
                     str(category.get(key) or "")
                     for key in ("category_name", "path")
                 )
+    normalized_evidence = re.sub(r"\s+", "", evidence).casefold()
+    for pattern in _UNSUPPORTED_PRODUCT_PATTERNS:
+        inferred = pattern.search(text)
+        if inferred and re.sub(r"\s+", "", inferred.group(0)).casefold() not in normalized_evidence:
+            raise ChatReplyValidationError(
+                "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM",
+                evidence=inferred.group(0),
+                check_object="候选回复商品声明",
+            )
+    for specification in _PRODUCT_SPEC_RE.findall(text):
+        if re.sub(r"\s+", "", specification).casefold() not in normalized_evidence:
+            raise ChatReplyValidationError(
+                "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM",
+                evidence=specification,
+                check_object="候选回复规格声明",
+            )
     known_ascii = {token.casefold() for token in _ASCII_ENTITY_RE.findall(evidence)}
     for token in _ASCII_ENTITY_RE.findall(text):
         normalized = token.casefold()
