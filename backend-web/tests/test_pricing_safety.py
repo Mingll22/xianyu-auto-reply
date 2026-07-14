@@ -8,6 +8,8 @@ from common.agent.pricing import (
     QuoteBoundOutputValidator,
     PublicQuoteDTO,
     hard_floor_fen,
+    minimum_sale_price_fen,
+    required_profit_fen,
     margin_floor_fen,
     parse_fen,
     target_price_fen,
@@ -19,6 +21,11 @@ def test_gross_margin_math_uses_integer_ceiling_and_absolute_profit_floor():
     assert margin_floor_fen(10_000, 1_000) == 11_112
     assert hard_floor_fen(10_000, 1_000, 1_500) == 11_500
     assert target_price_fen(10_000, 1_500) == 11_765
+
+
+def test_documented_profit_and_shipping_formula_uses_integer_fen():
+    assert required_profit_fen(10_001, 1_000, 500) == 1_001
+    assert minimum_sale_price_fen(10_001, 1_000, 500, 800) == 11_802
 
 
 @pytest.mark.parametrize("value", [0, -1, 1.2, True, "1.001"])

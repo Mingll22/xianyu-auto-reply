@@ -99,6 +99,26 @@ def hard_floor_fen(cost_fen: int, min_gross_margin_bps: int, min_absolute_profit
     return max(margin_floor_fen(cost_fen, min_gross_margin_bps), cost_fen + min_absolute_profit_fen)
 
 
+def required_profit_fen(cost_fen: int, minimum_profit_rate_bps: int, minimum_absolute_profit_fen: int) -> int:
+    """Required profit using the documented markup formula, never float math."""
+    if cost_fen <= 0 or minimum_absolute_profit_fen < 0:
+        raise PricingError("pricing_source_invalid")
+    rate = validate_margin_bps(minimum_profit_rate_bps)
+    return max(ceil_div(cost_fen * rate, 10_000), minimum_absolute_profit_fen)
+
+
+def minimum_sale_price_fen(cost_fen: int, minimum_profit_rate_bps: int, minimum_absolute_profit_fen: int, shipping_cost_fen: int) -> int:
+    if shipping_cost_fen < 0:
+        raise PricingError("pricing_policy_invalid")
+    return cost_fen + required_profit_fen(cost_fen, minimum_profit_rate_bps, minimum_absolute_profit_fen) + shipping_cost_fen
+
+
+def markup_target_price_fen(cost_fen: int, target_profit_rate_bps: int, shipping_cost_fen: int) -> int:
+    if cost_fen <= 0 or shipping_cost_fen < 0:
+        raise PricingError("pricing_source_invalid")
+    return cost_fen + ceil_div(cost_fen * validate_margin_bps(target_profit_rate_bps), 10_000) + shipping_cost_fen
+
+
 def target_price_fen(cost_fen: int, target_margin_bps: int) -> int:
     if cost_fen <= 0:
         raise PricingError("pricing_source_invalid")
@@ -106,15 +126,30 @@ def target_price_fen(cost_fen: int, target_margin_bps: int) -> int:
 
 
 def validate_policy_values(policy: Any) -> None:
-    minimum = validate_margin_bps(int(policy.min_gross_margin_bps))
+    if str(policy.currency) != _CURRENCY:
+        raise PricingError("pricing_policy_invalid")
+    if not 1 <= int(policy.quote_ttl_seconds) <= 86_400 or not 1 <= int(policy.price_freshness_seconds) <= 31_536_000 or int(policy.max_quantity) < 1:
+        raise PricingError("pricing_policy_invalid")
+    required = (
+        getattr(policy, "cost_mapping_name", None),
+        getattr(policy, "minimum_profit_rate_bps", None),
+        getattr(policy, "target_profit_rate_min_bps", None),
+        getattr(policy, "target_profit_rate_max_bps", None),
+        getattr(policy, "shipping_cost_fen", None),
+    )
+    if not bool(policy.enabled) and any(value is None or value == "" for value in required):
+        return
+    if any(value is None or value == "" for value in required):
+        raise PricingError("pricing_policy_invalid")
+    minimum = validate_margin_bps(int(policy.minimum_profit_rate_bps))
+    range_min = validate_margin_bps(int(policy.target_profit_rate_min_bps))
+    range_max = validate_margin_bps(int(policy.target_profit_rate_max_bps))
     targets = [validate_margin_bps(int(getattr(policy, field))) for field in _MARGIN_FIELDS[1:]]
-    if any(target < minimum for target in targets) or not (targets[0] >= targets[1] >= targets[2]):
+    if not (range_max >= targets[0] >= targets[1] >= targets[2] >= range_min >= minimum):
         raise PricingError("pricing_policy_invalid")
     if int(policy.min_absolute_profit_fen) < 0 or not 1 <= int(policy.quote_ttl_seconds) <= 86_400:
         raise PricingError("pricing_policy_invalid")
-    if not 1 <= int(policy.price_freshness_seconds) <= 31_536_000 or int(policy.max_quantity) < 1:
-        raise PricingError("pricing_policy_invalid")
-    if str(policy.currency) != _CURRENCY:
+    if int(policy.shipping_cost_fen) < 0:
         raise PricingError("pricing_policy_invalid")
 
 
@@ -221,6 +256,7 @@ class QuoteBoundOutputValidator:
                     "价格需进一步确认",
                     "价格需人工确认",
                     "价格需要人工确认",
+                    "价格这边需要再确认一下",
                 ))
                 if not safe_deferral:
                     raise PricingError("quote_required")
@@ -251,6 +287,8 @@ class PricingPolicyEngine:
         if policy is None:
             raise PricingError("pricing_not_configured")
         validate_policy_values(policy)
+        if not policy.enabled:
+            raise PricingError("pricing_not_configured")
         return policy
 
     async def _source(self, platform_user_id: int) -> AgentProductSource:
@@ -288,12 +326,13 @@ class PricingPolicyEngine:
         override = (await self.session.execute(select(PricingProductOverride).where(PricingProductOverride.platform_user_id == platform_user_id, PricingProductOverride.product_id == product_id, PricingProductOverride.enabled.is_(True)))).scalar_one_or_none()
         if override and override.expires_at and (override.expires_at.replace(tzinfo=timezone.utc) if override.expires_at.tzinfo is None else override.expires_at) <= current:
             override = None
-        effective_min = int(override.min_gross_margin_bps) if override and override.min_gross_margin_bps is not None else int(policy.min_gross_margin_bps)
+        effective_min = int(policy.minimum_profit_rate_bps)
         effective_abs = int(override.min_absolute_profit_fen) if override and override.min_absolute_profit_fen is not None else int(policy.min_absolute_profit_fen)
-        hard_floor = hard_floor_fen(cost_fen, effective_min, effective_abs)
+        shipping_cost = int(policy.shipping_cost_fen)
+        hard_floor = minimum_sale_price_fen(cost_fen, effective_min, effective_abs, shipping_cost)
         target_field = {"initial": "initial_target_margin_bps", "counter": "counter_target_margin_bps", "final": "final_target_margin_bps"}[negotiation_stage]
         target_margin = int(getattr(override, target_field)) if override and getattr(override, target_field) is not None else int(getattr(policy, target_field))
-        target = max(hard_floor, target_price_fen(cost_fen, target_margin))
+        target = max(hard_floor, markup_target_price_fen(cost_fen, target_margin, shipping_cost))
         decision = "counter"
         approved: int | None = target
         offer = buyer_offer_fen
@@ -308,8 +347,6 @@ class PricingPolicyEngine:
             decision, approved = "approved", offer
         elif offer is not None and offer < hard_floor:
             decision, approved = "counter", target
-        if not policy.enabled:
-            decision, approved = "manual_review", None
         expires = current + timedelta(seconds=int(policy.quote_ttl_seconds))
         quote_id = "q_" + secrets.token_urlsafe(24)
         snapshot_hash = policy_snapshot_hash(policy, override)

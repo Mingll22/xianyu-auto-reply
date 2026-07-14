@@ -1,7 +1,7 @@
 """管理员全局 Agent 配置与可观测性 API。"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 import os
 import time
@@ -12,9 +12,10 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentProductSource, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, AgentExecutionEvent, User
+from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentProductSource, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, AgentExecutionEvent, AgentToolDefinition, AgentToolGroup, AgentToolPermission, User
 from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
 from common.schemas.product_source import ProductSourceInput, ProductSourceResponse, ProductSourceTestRequest
+from common.schemas.agent_tool_group import AgentToolDefinitionResponse, AgentToolDefinitionUpdate, AgentToolGroupResponse, AgentToolPermissionUpdate
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
     AgentProviderFailureResponse,
@@ -40,7 +41,8 @@ import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
-from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash, validate_protected_price_mapping
+from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash, validate_endpoint_path, validate_protected_price_mapping, validate_source_mapping
+from common.services.agent_tool_groups import PRODUCT_TOOL_META, ensure_product_source_tool_group, sync_owner_product_tool_groups
 from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
 from common.agent.pricing import validate_policy_values
@@ -52,6 +54,7 @@ admin_observability_router = APIRouter(prefix="/agent-observability", tags=["Age
 status_router = APIRouter(prefix="/agent", tags=["Agent状态"])
 debug_router = APIRouter(prefix="/agent-debug", tags=["Agent调试台"])
 product_sources_router = APIRouter(prefix="/agent-product-sources", tags=["Agent商品数据源"])
+tool_groups_router = APIRouter(prefix="/agent-tool-groups", tags=["Agent工具调用权限"])
 pricing_router = APIRouter(prefix="/agent-pricing", tags=["Agent价格策略"])
 
 
@@ -75,12 +78,15 @@ async def get_pricing_policy(current: User = Depends(deps.get_current_active_use
 @pricing_router.put("/policy", response_model=PricingPolicyResponse)
 async def update_pricing_policy(payload: PricingPolicyInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     row = (await session.execute(select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == current.id))).scalar_one_or_none()
+    values = payload.model_dump()
+    legacy_minimum = int(payload.minimum_profit_rate_bps or 0)
     if row is None:
-        row = PricingPolicySettings(platform_user_id=current.id, **payload.model_dump())
+        row = PricingPolicySettings(platform_user_id=current.id, min_gross_margin_bps=legacy_minimum, **values)
         session.add(row)
     else:
-        for key, value in payload.model_dump().items():
+        for key, value in values.items():
             setattr(row, key, value)
+        row.min_gross_margin_bps = legacy_minimum
         row.version += 1
     try:
         validate_policy_values(row)
@@ -142,6 +148,7 @@ class DebugRunPayload(BaseModel):
     # caller-selected adapter or execution mode; it only stabilizes the
     # business idempotency key for this explicit Debug submission.
     request_id: uuid.UUID = Field(default_factory=uuid.uuid4)
+    client_submitted_at: datetime | None = None
 
 
 class DebugSessionRenamePayload(BaseModel):
@@ -157,6 +164,15 @@ class DebugSessionLinkedItemPayload(BaseModel):
 class DebugRerunPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: uuid.UUID = Field(default_factory=uuid.uuid4)
+    client_submitted_at: datetime | None = None
+
+
+def _validated_client_timestamp(value: datetime | None, server_received_at: datetime) -> datetime | None:
+    """Client clocks are observability hints, never ordering facts."""
+    if value is None:
+        return None
+    normalized = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return normalized if abs((server_received_at - normalized).total_seconds()) <= 300 else None
 
 
 class LegacyConfigClaimPayload(BaseModel):
@@ -331,6 +347,11 @@ async def create_product_source(payload: ProductSourceInput, current: User = Dep
     source = AgentProductSource(platform_user_id=current.id, **payload.model_dump())
     session.add(source)
     await session.flush()
+    await ensure_product_source_tool_group(
+        session,
+        source=source,
+        setting=await AgentUserConfigResolver(session).get_or_create_settings(current.id),
+    )
     await session.commit()
     await session.refresh(source)
     return _product_source_response(source, active_id=None)
@@ -362,6 +383,7 @@ async def update_product_source(source_id: int, payload: ProductSourceInput, cur
     if not source.enabled and setting.active_product_source_id == source.id:
         setting.active_product_source_id = None
         setting.settings_version += 1
+    await ensure_product_source_tool_group(session, source=source, setting=setting)
     await session.commit()
     await session.refresh(source)
     return _product_source_response(source, active_id=setting.active_product_source_id)
@@ -375,6 +397,7 @@ async def activate_product_source(source_id: int, current: User = Depends(deps.g
     setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
     setting.active_product_source_id = source.id
     setting.settings_version += 1
+    await sync_owner_product_tool_groups(session, current.id)
     await session.commit()
     return _product_source_response(source, active_id=source.id)
 
@@ -384,6 +407,11 @@ async def enable_product_source(source_id: int, current: User = Depends(deps.get
     source = await _owned_product_source(session, source_id, current.id)
     source.enabled = True
     source.version += 1
+    await ensure_product_source_tool_group(
+        session,
+        source=source,
+        setting=await AgentUserConfigResolver(session).get_or_create_settings(current.id),
+    )
     await session.commit()
     return _product_source_response(source, active_id=(await AgentUserConfigResolver(session).get_or_create_settings(current.id)).active_product_source_id)
 
@@ -397,6 +425,7 @@ async def disable_product_source(source_id: int, current: User = Depends(deps.ge
     if setting.active_product_source_id == source.id:
         setting.active_product_source_id = None
         setting.settings_version += 1
+    await ensure_product_source_tool_group(session, source=source, setting=setting)
     await session.commit()
     return _product_source_response(source, active_id=setting.active_product_source_id)
 
@@ -407,6 +436,13 @@ async def delete_product_source(source_id: int, current: User = Depends(deps.get
     setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
     if setting.active_product_source_id == source.id:
         raise HTTPException(409, "active_source_must_be_deactivated")
+    group = (await session.execute(select(AgentToolGroup).where(
+        AgentToolGroup.platform_user_id == current.id,
+        AgentToolGroup.provider_source_id == source.id,
+    ))).scalar_one_or_none()
+    if group is not None:
+        group.enabled = False
+        group.active = False
     await session.delete(source)
     await session.commit()
 
@@ -446,6 +482,129 @@ async def test_product_source(source_id: int, payload: ProductSourceTestRequest,
     source.last_tested_at = datetime.now().astimezone()
     await session.commit()
     return {"success": status == "healthy", "status": status, "error_code": error_code, "latency_ms": round((time.perf_counter() - started) * 1000), "result_count": result_count, "sample": sample, "source_version": source.version, "source_hash": source_config_hash(source)}
+
+
+async def _tool_group_response(session: AsyncSession, group: AgentToolGroup) -> AgentToolGroupResponse:
+    tools = list((await session.execute(select(AgentToolDefinition).where(
+        AgentToolDefinition.group_id == group.id,
+    ).order_by(AgentToolDefinition.id.asc()))).scalars())
+    permission = (await session.execute(select(AgentToolPermission).where(
+        AgentToolPermission.platform_user_id == group.platform_user_id,
+        AgentToolPermission.group_id == group.id,
+    ))).scalar_one_or_none()
+    return AgentToolGroupResponse(
+        id=group.id,
+        name=group.name,
+        group_type=group.group_type,
+        provider_source_id=group.provider_source_id,
+        enabled=group.enabled,
+        active=group.active,
+        version=group.version,
+        runtime_mode=group.runtime_mode,
+        safety_class=group.safety_class,
+        allow_all=bool(permission and permission.allow_all),
+        tool_overrides=dict(permission.tool_overrides_json or {}) if permission else {},
+        tools=[AgentToolDefinitionResponse.model_validate(tool, from_attributes=True) for tool in tools],
+    )
+
+
+async def _owned_tool_group(session: AsyncSession, group_id: int, platform_user_id: int) -> AgentToolGroup:
+    group = (await session.execute(select(AgentToolGroup).where(
+        AgentToolGroup.id == group_id,
+        AgentToolGroup.platform_user_id == platform_user_id,
+    ))).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(404, "tool_group_not_found")
+    return group
+
+
+@tool_groups_router.get("", response_model=list[AgentToolGroupResponse])
+async def list_agent_tool_groups(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    await sync_owner_product_tool_groups(session, current.id)
+    await session.commit()
+    groups = list((await session.execute(select(AgentToolGroup).where(
+        AgentToolGroup.platform_user_id == current.id,
+    ).order_by(AgentToolGroup.active.desc(), AgentToolGroup.id.asc()))).scalars())
+    return [await _tool_group_response(session, group) for group in groups]
+
+
+@tool_groups_router.get("/{group_id}", response_model=AgentToolGroupResponse)
+async def get_agent_tool_group(group_id: int, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    group = await _owned_tool_group(session, group_id, current.id)
+    return await _tool_group_response(session, group)
+
+
+@tool_groups_router.put("/{group_id}/permission", response_model=AgentToolGroupResponse)
+async def update_agent_tool_permission(group_id: int, payload: AgentToolPermissionUpdate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    group = await _owned_tool_group(session, group_id, current.id)
+    if not group.enabled or not group.active:
+        raise HTTPException(409, "tool_group_not_active")
+    definitions = list((await session.execute(select(AgentToolDefinition).where(
+        AgentToolDefinition.group_id == group.id,
+    ))).scalars())
+    supported = {row.stable_tool_name for row in definitions if row.read_only and row.method == "GET" and row.enabled}
+    if set(payload.tool_overrides) - supported:
+        raise HTTPException(422, "tool_permission_unknown_tool")
+    permission = (await session.execute(select(AgentToolPermission).where(
+        AgentToolPermission.platform_user_id == current.id,
+        AgentToolPermission.group_id == group.id,
+    ))).scalar_one_or_none()
+    if permission is None:
+        permission = AgentToolPermission(platform_user_id=current.id, group_id=group.id, allow_all=False, tool_overrides_json={})
+        session.add(permission)
+    permission.allow_all = payload.allow_all
+    permission.tool_overrides_json = dict(payload.tool_overrides)
+    permission.version += 1
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    resolved = {
+        name for name in supported
+        if bool(payload.tool_overrides.get(name, payload.allow_all))
+    }
+    existing_non_product = [name for name in (setting.allowed_tools_json or []) if not str(name).startswith("product.")]
+    setting.allowed_tools_json = [*existing_non_product, *sorted(resolved)]
+    setting.settings_version += 1
+    await session.commit()
+    return await _tool_group_response(session, group)
+
+
+@tool_groups_router.put("/{group_id}/tools/{tool_id}", response_model=AgentToolDefinitionResponse)
+async def update_agent_tool_definition(group_id: int, tool_id: int, payload: AgentToolDefinitionUpdate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    group = await _owned_tool_group(session, group_id, current.id)
+    tool = (await session.execute(select(AgentToolDefinition).where(
+        AgentToolDefinition.id == tool_id,
+        AgentToolDefinition.group_id == group.id,
+    ))).scalar_one_or_none()
+    if tool is None or tool.stable_tool_name not in PRODUCT_TOOL_META:
+        raise HTTPException(404, "tool_definition_not_found")
+    if not payload.read_only or payload.method != "GET":
+        raise HTTPException(422, "managed_tool_write_not_allowed")
+    source = await _owned_product_source(session, int(group.provider_source_id or 0), current.id)
+    _, capability, _ = PRODUCT_TOOL_META[tool.stable_tool_name]
+    path = validate_endpoint_path(payload.path_template, needs_product_id=capability == "detail")
+    parameters = dict(source.parameter_mapping_json or {})
+    responses = dict(source.response_mapping_json or {})
+    parameters[capability] = payload.parameter_mapping_json
+    responses[capability] = payload.response_mapping_json
+    validate_source_mapping(parameters, responses)
+    setattr(source, f"{capability}_endpoint", path)
+    source.parameter_mapping_json = parameters
+    source.response_mapping_json = responses
+    source.timeout_seconds = payload.timeout_seconds
+    source.version += 1
+    await ensure_product_source_tool_group(
+        session,
+        source=source,
+        setting=await AgentUserConfigResolver(session).get_or_create_settings(current.id),
+    )
+    refreshed = (await session.execute(select(AgentToolDefinition).where(
+        AgentToolDefinition.id == tool.id,
+    ))).scalar_one()
+    refreshed.display_name = payload.display_name
+    refreshed.description = payload.description
+    refreshed.enabled = payload.enabled
+    await session.commit()
+    await session.refresh(refreshed)
+    return AgentToolDefinitionResponse.model_validate(refreshed, from_attributes=True)
 
 
 _TRACE_EXTRA_FIELDS = frozenset({
@@ -560,9 +719,22 @@ def _rerun_source_run_id(source_message_id: str | None) -> int | None:
     return value if value > 0 else None
 
 
+def _run_has_terminal_failure(status: str | None) -> bool:
+    """Only terminally failed runs may expose a failed-step summary.
+
+    A successful run can legitimately contain failed validation attempts that
+    were corrected later.  Those immutable attempts remain visible in the
+    timeline, but they must not make the run-level summary look failed.
+    """
+
+    return status in {"failed", "provider_failed", "tool_failed", "validation_failed"}
+
+
 def _debug_run_item(run: AgentRun, *, credential_id: int | None = None, credential_name: str | None = None, retry_count: int | None = None) -> dict:
     error = _safe_error(run.error_code)
-    elapsed_ms = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
+    elapsed_ms = getattr(run, "total_duration_ms", None)
+    if elapsed_ms is None and run.finished_at and run.started_at:
+        elapsed_ms = round((run.finished_at - run.started_at).total_seconds() * 1000)
     return {
         "run_id": run.id,
         "status": run.status,
@@ -576,8 +748,17 @@ def _debug_run_item(run: AgentRun, *, credential_id: int | None = None, credenti
         "tool_call_count": run.tool_call_count,
         "prompt_tokens": run.prompt_tokens,
         "completion_tokens": run.completion_tokens,
+        "cached_prompt_tokens": getattr(run, "cached_prompt_tokens", 0),
         "total_tokens": run.total_tokens,
         "elapsed_ms": elapsed_ms,
+        "client_submitted_at": getattr(run, "client_submitted_at", None),
+        "server_received_at": getattr(run, "server_received_at", None),
+        "processing_started_at": getattr(run, "processing_started_at", None),
+        "completed_at": getattr(run, "completed_at", None),
+        "client_to_server_latency_ms": getattr(run, "client_to_server_latency_ms", None),
+        "queue_duration_ms": getattr(run, "queue_duration_ms", None),
+        "processing_duration_ms": getattr(run, "processing_duration_ms", None),
+        "total_duration_ms": getattr(run, "total_duration_ms", None),
         "retry_count": max(0, retry_count if retry_count is not None else run.provider_call_count - 1),
         "failure_phase": (error or {}).get("stage"),
         "final_reply": safe_historical_debug_message_content("assistant", run.final_reply),
@@ -704,6 +885,7 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
 
 @debug_router.post("/run")
 async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    server_received_at = datetime.now(timezone.utc)
     session_id = str(payload.session_id or uuid.uuid4())
     item = payload.item_id or ""
     await _owned_debug_item(session, current.id, item)
@@ -713,10 +895,10 @@ async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_c
     if existing and existing.status == "archived":
         raise HTTPException(409, "debug_session_archived")
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="debug")
-    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{payload.request_id.hex}", content=payload.message.strip(), force=False, debug=True)
+    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{payload.request_id.hex}", content=payload.message.strip(), force=False, debug=True, client_submitted_at=_validated_client_timestamp(payload.client_submitted_at, server_received_at), server_received_at=server_received_at)
     trace = await _build_debug_trace(session, result)
     await session.commit()
-    return {"session_id":session_id,"run_id":result.run_id,"status":"in_progress" if result.status == "pending" else result.status,"duplicate":result.run_id is not None and not trace,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
+    return {"session_id":session_id,"run_id":result.run_id,"status":"in_progress" if result.status == "pending" else result.status,"duplicate":result.run_id is not None and not trace,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"cached_prompt_tokens":result.cached_prompt_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
 
 
 @debug_router.get("/sessions/{session_id}")
@@ -820,6 +1002,7 @@ async def archive_debug_session(session_id: uuid.UUID, current: User = Depends(d
 
 @debug_router.post("/runs/{run_id}/rerun")
 async def rerun_debug_run(run_id: int, payload: DebugRerunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    server_received_at = datetime.now(timezone.utc)
     source_run = (await session.execute(select(AgentRun).join(AgentConversation, AgentConversation.id == AgentRun.conversation_id).where(
         AgentRun.id == run_id,
         AgentRun.run_source == "debug_console",
@@ -859,6 +1042,8 @@ async def rerun_debug_run(run_id: int, payload: DebugRerunPayload, current: User
         content=source_message.content,
         force=False,
         debug=True,
+        client_submitted_at=_validated_client_timestamp(payload.client_submitted_at, server_received_at),
+        server_received_at=server_received_at,
     )
     trace = await _build_debug_trace(session, result)
     await session.commit()
@@ -869,7 +1054,7 @@ async def rerun_debug_run(run_id: int, payload: DebugRerunPayload, current: User
         "status": "in_progress" if result.status == "pending" else result.status,
         "duplicate": duplicate_run is not None,
         "reply_text": result.reply_text,
-        "usage": {"provider_calls": result.provider_call_count, "tool_calls": result.tool_call_count, "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens, "total_tokens": result.total_tokens, "elapsed_ms": result.elapsed_ms},
+        "usage": {"provider_calls": result.provider_call_count, "tool_calls": result.tool_call_count, "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens, "cached_prompt_tokens": result.cached_prompt_tokens, "total_tokens": result.total_tokens, "elapsed_ms": result.elapsed_ms},
         "trace": trace,
     }
 
@@ -888,13 +1073,17 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     ).limit(1))).scalar_one_or_none()
     trace = build_persisted_execution_steps(events, _safe_error, run=run, request_message=request_message) if events else build_execution_steps(run, providers, tools, _safe_error)
     error = _safe_error(run.error_code)
-    elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
+    elapsed = run.total_duration_ms if run.total_duration_ms is not None else (round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None)
     correlation_id = next((event.safe_summary_json.get("correlation_id") for event in events if isinstance(event.safe_summary_json, dict) and event.safe_summary_json.get("correlation_id")), f"AR-{run.id:08X}")
     retry_count = sum(1 for event in events if event.event_type.endswith("_started") and isinstance(event.safe_summary_json, dict) and int(event.safe_summary_json.get("attempt") or 1) > 1)
-    failed_step = next((step for step in reversed(trace) if step.get("status") == "failed"), None)
+    failed_step = (
+        next((step for step in reversed(trace) if step.get("status") == "failed"), None)
+        if _run_has_terminal_failure(run.status)
+        else None
+    )
     context_snapshot = run.context_snapshot_json if isinstance(run.context_snapshot_json, dict) else {}
     source_snapshot = context_snapshot.get("product_source") if isinstance(context_snapshot.get("product_source"), dict) else {}
-    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"provider":credential.provider_preset if credential else None,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"product_source":f"Source #{source_snapshot.get('id')} · v{source_snapshot.get('version')}" if source_snapshot.get("id") is not None else None,"failure_step":failed_step.get("display_order") if failed_step else None,"failure_step_title":failed_step.get("title") if failed_step else None,"started_at":run.started_at,"finished_at":run.finished_at,"elapsed_ms":elapsed,"final_reply":safe_historical_debug_message_content("assistant", run.final_reply),"linked_item":context_snapshot.get("linked_item"),"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
+    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"provider":credential.provider_preset if credential else None,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"cached_prompt_tokens":run.cached_prompt_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"product_source":f"Source #{source_snapshot.get('id')} · v{source_snapshot.get('version')}" if source_snapshot.get("id") is not None else None,"failure_step":failed_step.get("display_order") if failed_step else None,"failure_step_title":failed_step.get("title") if failed_step else None,"started_at":run.started_at,"finished_at":run.finished_at,"client_submitted_at":run.client_submitted_at,"server_received_at":run.server_received_at,"processing_started_at":run.processing_started_at,"completed_at":run.completed_at,"client_to_server_latency_ms":run.client_to_server_latency_ms,"queue_duration_ms":run.queue_duration_ms,"processing_duration_ms":run.processing_duration_ms,"total_duration_ms":run.total_duration_ms,"elapsed_ms":elapsed,"final_reply":safe_historical_debug_message_content("assistant", run.final_reply),"linked_item":context_snapshot.get("linked_item"),"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
 
 
 @debug_router.delete("/sessions/{session_id}",status_code=204)
@@ -1350,7 +1539,7 @@ def _page_offset(page: int, page_size: int) -> int:
 
 @admin_observability_router.get("/runs", response_model=AgentRunLogPageResponse)
 async def get_agent_runs(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None, q: str | None = Query(None, max_length=160),
     current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentRunLogPageResponse:
     conditions = [AgentRun.platform_user_id == current.id]
@@ -1359,6 +1548,10 @@ async def get_agent_runs(
     if source: conditions.append(AgentRun.run_source == source)
     if start_time: conditions.append(AgentRun.created_at >= start_time)
     if end_time: conditions.append(AgentRun.created_at <= end_time)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        conversation_ids = select(AgentConversation.id).where(AgentConversation.chat_id.ilike(pattern))
+        conditions.append(or_(AgentRun.source_message_id.ilike(pattern), AgentRun.error_code.ilike(pattern), AgentRun.model.ilike(pattern), AgentRun.conversation_id.in_(conversation_ids)))
     total = (await session.execute(select(func.count()).select_from(AgentRun).where(*conditions))).scalar_one()
     rows = (await session.execute(select(AgentRun).where(*conditions).order_by(AgentRun.created_at.desc()).offset(_page_offset(page, page_size)).limit(page_size))).scalars().all()
     conversation_ids = {row.conversation_id for row in rows if row.run_source == "debug_console"}

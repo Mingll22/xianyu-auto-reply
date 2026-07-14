@@ -68,6 +68,7 @@ from common.models.agent_user_settings import AgentUserSettings
 from common.models.agent_provider_call_log import AgentProviderCallLog
 from common.models.agent_provider_credential import AgentProviderCredential
 from common.models.agent_product_source import AgentProductSource
+from common.models.agent_tool_group import AgentToolDefinition, AgentToolGroup, AgentToolPermission
 from common.models.service_health_check import ServiceHealthCheck
 from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent
 from common.models.pricing import PricingPolicySettings, PricingProductOverride, PricingQuoteDecision
@@ -145,6 +146,7 @@ __all__ = [
     "AgentProviderCallLog",
     "AgentProviderCredential",
     "AgentProductSource",
+    "AgentToolGroup", "AgentToolDefinition", "AgentToolPermission",
     "ServiceHealthCheck",
     "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent",
     "PricingPolicySettings", "PricingProductOverride", "PricingQuoteDecision", "AgentDebugFixture",
