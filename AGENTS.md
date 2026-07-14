@@ -9,10 +9,10 @@
 ## 2. 架构约束
 
 - `common/agent/` 是 Agent Runtime、提示词和工具契约；`common/services/product_intelligence_service.py` 只做上游适配。
-- `common/agent/product_tools.py` 是 Provider Schema、Runtime dispatcher 和 Debug 安全投影的唯一商品工具定义；不得在消费者侧另建硬编码工具表。
-- `ProductSourceRouter` 是三个 `product.*` 工具访问用户选中商品源的唯一出口；商品源只可声明式映射既有 v1 工具，禁止通用 HTTP Tool。
+- `common/agent/product_tools.py` 是 Provider Schema、Runtime dispatcher 和 Debug 安全投影的唯一商品工具定义；`AgentToolGroup` / `AgentToolDefinition` 只管理服务端批准的工具组、映射和权限，不得在消费者侧另建硬编码工具表。
+- `ProductSourceRouter` 是三个 `product.*` 工具访问用户选中商品源的唯一出口；现有 Product Source 必须幂等映射为受管理工具组，只允许服务端批准的只读工具类型，禁止通用 HTTP Tool、任意代码、任意 Header secret 或任意写请求。
 - `ContextBuilder` 与 `xy_agent_execution_events` 共同提供可恢复的安全审计元数据；不得持久化完整 Prompt、reasoning_content、raw HTTP 或凭据。
-- Agent Debug 是管理员显式触发的隔离入口：即使 `enabled=false` 也可运行，但必须保持 `trigger_mode=manual`，不得创建 Draft 或进入任何发送路径。右侧轨迹只投影服务端持久化 Execution Events，并使用后端决定的安全错误码、retryable、处置建议与 correlation ID；不得展示模型思维链。
+- Agent Debug 是管理员显式触发的真实买家咨询模拟入口：即使 `enabled=false` 也可运行，但必须保持 `trigger_mode=manual`，不得创建 Draft 或进入任何发送路径。Agent 输出面向手机客服的自然中文纯文本；右侧轨迹只投影服务端持久化 Execution Events，并使用后端决定的安全错误码、retryable、处置建议与 correlation ID；不得展示模型思维链。
 - Debug Fixture 仅限 development/test，必须按当前平台用户隔离并由服务端硬拒绝 production；它只为真实 `product.*` Registry/Router 链路提供有界虚构数据，不创建 Buyer、Cookie、Draft 或发送对象。
 - 上游响应只可短暂存在于 adapter；模型、数据库摘要、普通 API 和 Debug 只可使用安全 DTO 白名单。
 - 禁止任何价格、成本、利润、库存数字、上游 URL 或原始响应跨越商品工具安全边界。
@@ -30,12 +30,15 @@
 - 历史 Tool Call 读取必须防御性降级，禁止历史字段穿透 Debug 页面。
 - Browser smoke 默认使用历史只读数据；当前任务明确授权时，只能创建隔离 Debug Session/Run，且不得创建 Draft、发送或调用非 Fixture 商品源。
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
+- Agent 管理页面专项以亮色主题验收；页面标题下不放默认说明小字，需要长期说明时使用可聚焦的 Help Tooltip，警告、错误和未就绪状态继续显式展示。
 - Agent 侧栏按“总览”“配置”“商品能力”“运行验证”分组；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为有真实内容的独立页面，旧 `/admin/agent/config` URL 只做兼容重定向。
-- 商品查询页和三个 `product.*` 工具必须复用当前用户的 active Product Source、`ProductSourceRouter`、安全 Mapping Adapter 与 owner scope；不得形成第二套字段语义或直接嵌入外部库存页面。
+- 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户的 active Product Source、`ProductSourceRouter`、安全 Mapping Adapter 与 owner scope；不得形成第二套字段语义、展示成本/raw JSON 或直接嵌入外部库存页面。
 - Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
 - Debug Session 可选关联当前 owner 的闲鱼商品；Session 可更换关联，但每个 Run 必须保存当时的安全商品快照，商品下架或删除不能破坏历史审计。不得为 Debug 创建真实 Buyer、调用闲鱼接口或进入发送路径。
 - Debug 工作台的栏宽和折叠只可作为本地 UI 偏好持久化；Session、Run、执行状态和业务事实始终以服务端为准。Timeline 不提供搜索或分类筛选，固定为“请求与运行环境”“模型决策与工具执行”“最终回复”。
 - `xy_agent_execution_events.sequence` 是不可变底层审计顺序；`span_id` 标识一次 started/completed/failed 操作事实，`operation_index` 区分同类多次操作，`attempt` 仅表示重试。`AgentExecutionTraceProjector` 的连续逻辑 Step 是唯一用户流程编号；scope/config/context/intent 合并为“运行环境已加载”，失败只附着实际失败 Step，不创建重复失败根因。
+- Timeline 主标题只使用“收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪”等稳定底层阶段；运行时业务含义只作副标题。同一 Provider Response 的并行工具调用投影为一个父 Step 和多个安全子调用，顺序调用仍保持独立 Step。
+- Provider 已返回完整 `ANSWER` 时直接进入安全校验，不再额外生成相同回复；`CALL_TOOL`、`CONTINUE`、`ANSWER`、`CORRECT_ANSWER` 必须保持明确状态语义。
 - 每个用户可见 Step 只展示 Event allowlist 生成的专属安全输入、处理、输出、耗时和指标；禁止 reasoning_content、完整平台系统 Prompt、Credential、Authorization、Cookie、raw response、成本或受保护价格。Debug 始终不创建 Draft、不发送。
 - Debug 列表保持服务端分页，Execution Timeline 采用分段渲染；页面隐藏时降低轮询频率，恢复前台后主动刷新，已完成 Run 不持续高频轮询。
 - Screenshot MCP 卡死属于验收工具限制，不得归因于产品能力；可用 DOM snapshot、布局测量、Performance、Console、Network 与 accessibility 证据补充，但不得把 snapshot 声称为截图。
@@ -59,3 +62,4 @@
 - 本阶段不执行真实闲鱼发送、不启用自动回复、不自动 Claim Legacy Credential；后续发送适配器必须复用现有 Quote Guard。
 - 商品事实必须由当前 Run 的商品工具证据 grounding；`V3`、`Pro`、`98` 等模糊型号不得无依据绑定品牌或系列，应优先澄清，或仅列出真实搜索候选并说明差异。
 - 自动报价只有在公开销售价语义和业务利润参数均已确认、Pricing Policy 启用并授权 `pricing.propose_quote` 后才可启用；否则只能回复“价格需要进一步确认”。
+- `required_profit_fen = max(ceil(wholesale_cost_fen * minimum_profit_rate_bps / 10000), minimum_absolute_profit_fen)`；`minimum_sale_price_fen = wholesale_cost_fen + required_profit_fen + shipping_cost_fen`。金额和百分比只能以整数 fen/bps 或 Decimal 计算，所有目标报价不得低于硬底价。

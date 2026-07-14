@@ -70,6 +70,7 @@ export interface MetricsBucket {
   tool_success_rate: number | null
   prompt_tokens: number
   completion_tokens: number
+  cached_prompt_tokens: number
   total_tokens: number
   average_latency_ms: number | null
 }
@@ -116,11 +117,20 @@ export interface AgentRunLog {
   tool_call_count: number
   prompt_tokens: number
   completion_tokens: number
+  cached_prompt_tokens: number
   total_tokens: number
   error_code: string | null
   error_message_summary: string | null
   started_at: string | null
   finished_at: string | null
+  client_submitted_at:string|null
+  server_received_at:string|null
+  processing_started_at:string|null
+  completed_at:string|null
+  client_to_server_latency_ms:number|null
+  queue_duration_ms:number|null
+  processing_duration_ms:number|null
+  total_duration_ms:number|null
   created_at: string
 }
 
@@ -167,7 +177,7 @@ export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unk
 export interface DebugLinkedItem { catalog_id:number; item_id:string; title:string; status:string; image_url?:string|null; category?:string|null; linked_product_id?:string|null; detail_path:string; snapshot_hash:string }
 export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
-  latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
+  latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; cached_prompt_tokens?:number|null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
   tool_name?: string | null; status?: string | null; retry_count?: number | null; arguments?: Record<string, string | number | boolean>; result_count?: number | null
   products?: Array<{ product_id:string; title:string; brand:string|null; model?:string|null; sku?:string|null; model_or_sku:string|null; category_path:string|null; availability_state:ProductAvailabilityState; image_available:boolean; updated_at:string|null; specification?:string|null }>; grounded_product_ids?: string[]
   history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
@@ -181,6 +191,8 @@ export interface DebugStepDetail {
   history_messages?:Array<{role:string;content:string;created_at?:string|null}>; role_counts?:Record<string,number>; intent_details?:Record<string, string|number|boolean|null>; decision_type?:'CALL_TOOL'|'ANSWER'|'CONTINUE'|'CORRECT_ANSWER'
   validation_checks?:Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';check_object?:string;grounded_evidence?:string[];failure_fragment?:string|null;error_code?:string|null;allow_correction?:boolean}>; failure_fragment?:string|null; failure_evidence?:string|null; allow_correction?:boolean
   correction_instruction?:string|null; previous_candidate?:string|null; corrected_candidate?:string|null; operation_kind?:string; operation_index?:number; span_id?:string; parent_span_id?:string
+  child_calls?:Array<{tool_call_id:string;tool_name:string;arguments:Record<string,unknown>;output:Record<string,unknown>;latency_ms:number;status:'success'|'failed';error_code?:string|null;span_id?:string;parent_span_id?:string}>
+  client_submitted_at?:string|null;server_received_at?:string|null;processing_started_at?:string|null;completed_at?:string|null;client_to_server_latency_ms?:number|null;queue_duration_ms?:number|null;processing_duration_ms?:number|null;total_duration_ms?:number|null
 }
 export interface DebugTraceEvent {
   id?: string
@@ -192,7 +204,7 @@ export interface DebugTraceEvent {
   type?: DebugStepKind | 'context_built' | 'run_completed'
   phase?: string | null
   phase_inferred?: boolean
-  status: 'running' | 'success' | 'failed'
+  status: 'running' | 'success' | 'partial' | 'failed'
   title: string
   summary: string
   duration_ms?: number | null
@@ -225,16 +237,16 @@ export interface DebugTraceEvent {
 }
 export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; linked_item?:DebugLinkedItem|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
 export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
-export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; source_run_id:number|null; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; retry_count:number; failure_phase:string|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
+export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; source_run_id:number|null; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; cached_prompt_tokens:number; total_tokens:number; elapsed_ms:number|null; total_duration_ms:number|null; retry_count:number; failure_phase:string|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
 export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
-export interface DebugHistoricalTrace { run:{ id:number; status:string; source_run_id:number|null; model:string; provider?:string|null; product_source?:string|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; retry_count:number; correlation_id:string; failure_step?:number|null; failure_step_title?:string|null; linked_item?:DebugLinkedItem|null; started_at:string|null; finished_at:string|null; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
+export interface DebugHistoricalTrace { run:{ id:number; status:string; source_run_id:number|null; model:string; provider?:string|null; product_source?:string|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; cached_prompt_tokens:number; total_tokens:number; retry_count:number; correlation_id:string; failure_step?:number|null; failure_step_title?:string|null; linked_item?:DebugLinkedItem|null; started_at:string|null; finished_at:string|null; elapsed_ms:number|null; client_submitted_at:string|null; server_received_at:string|null; processing_started_at:string|null; completed_at:string|null; client_to_server_latency_ms:number|null; queue_duration_ms:number|null; processing_duration_ms:number|null; total_duration_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
 export interface DebugRunResult {
   session_id: string
   run_id: number | null
   status: string
   duplicate?: boolean
   reply_text: string | null
-  usage: { provider_calls:number; tool_calls:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number }
+  usage: { provider_calls:number; tool_calls:number; prompt_tokens:number; completion_tokens:number; cached_prompt_tokens:number; total_tokens:number; elapsed_ms:number }
   trace: DebugTraceEvent[]
 }
 export interface DebugSession {
@@ -261,6 +273,8 @@ export interface PromptPreview { platform_prompt_version:string; effective_promp
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
 export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
+export interface AgentToolDefinition { id:number;group_id:number;stable_tool_name:string;display_name:string;description:string;tool_kind:string;read_only:boolean;method:'GET';path_template:string;parameter_mapping_json:Record<string,string>;response_mapping_json:Record<string,unknown>;safe_output_schema_json:Record<string,unknown>;timeout_seconds:number;enabled:boolean;version:number;last_test_status:string|null;last_tested_at:string|null }
+export interface AgentToolGroup { id:number;name:string;group_type:string;provider_source_id:number|null;enabled:boolean;active:boolean;version:number;runtime_mode:string;safety_class:string;allow_all:boolean;tool_overrides:Record<string,boolean>;tools:AgentToolDefinition[] }
 export interface ProductCatalogSourceHealth { id:number; name:string; version:number; config_hash:string; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null }
 export interface ProductCatalogHealth { status:'healthy'; source:ProductCatalogSourceHealth }
 export interface ProductCatalogCategory { category_id:string; category_name:string; parent_id:string|null; path:string|null; level:number|null; child_count:number; children:ProductCatalogCategory[] }
@@ -291,13 +305,16 @@ export const enableProductSource = (id:number) => post<ProductSource>(`/api/v1/a
 export const disableProductSource = (id:number) => post<ProductSource>(`/api/v1/admin/agent-product-sources/${id}/disable`)
 export const deleteProductSource = (id:number) => import('@/utils/request').then(({del}) => del<void>(`/api/v1/admin/agent-product-sources/${id}`))
 export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail'|'protected_price', probe: {query?:string;product_id?:string} = {}) => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability, ...probe })
+export const getAgentToolGroups = () => get<AgentToolGroup[]>('/api/v1/admin/agent-tool-groups')
+export const updateAgentToolPermission = (groupId:number, payload:{allow_all:boolean;tool_overrides:Record<string,boolean>}) => put<AgentToolGroup>(`/api/v1/admin/agent-tool-groups/${groupId}/permission`, payload)
+export const updateAgentToolDefinition = (groupId:number, toolId:number, payload:Omit<AgentToolDefinition,'id'|'group_id'|'stable_tool_name'|'tool_kind'|'version'|'last_test_status'|'last_tested_at'>) => put<AgentToolDefinition>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}`, payload)
 const PRODUCT_CATALOG_PREFIX = '/api/v1/admin/agent-product-sources/catalog'
 const catalogQuery = (filters:ProductCatalogFilters) => new URLSearchParams(Object.entries(filters).filter(([,value]) => value !== undefined && value !== null && value !== '').map(([key,value]) => [key, String(value)])).toString()
 export const getProductCatalogHealth = () => get<ProductCatalogHealth>(`${PRODUCT_CATALOG_PREFIX}/health`)
 export const getProductCatalogCategories = () => get<{items:ProductCatalogCategory[]}>(`${PRODUCT_CATALOG_PREFIX}/categories`)
 export const getProductCatalogProducts = (filters:ProductCatalogFilters) => get<ProductCatalogPage>(`${PRODUCT_CATALOG_PREFIX}/products?${catalogQuery(filters)}`)
 export const getProductCatalogProduct = (productId:string) => get<ProductCatalogItem>(`${PRODUCT_CATALOG_PREFIX}/products/${encodeURIComponent(productId)}`)
-export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY'; min_gross_margin_bps:number; min_absolute_profit_fen:number; initial_target_margin_bps:number; counter_target_margin_bps:number; final_target_margin_bps:number; quote_ttl_seconds:number; price_freshness_seconds:number; max_quantity:number; version:number; created_at:string; updated_at:string }
+export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY'; cost_mapping_name:'cost_price'|null;minimum_profit_rate_bps:number|null;target_profit_rate_min_bps:number|null;target_profit_rate_max_bps:number|null;shipping_cost_fen:number|null;shipping_included:boolean;min_absolute_profit_fen:number;initial_target_margin_bps:number;counter_target_margin_bps:number;final_target_margin_bps:number;quote_ttl_seconds:number;price_freshness_seconds:number;max_quantity:number;version:number;created_at:string;updated_at:string }
 export type PricingPolicyInput = Omit<PricingPolicy, 'id'|'platform_user_id'|'version'|'created_at'|'updated_at'>
 export const getPricingPolicy = () => get<PricingPolicy | null>('/api/v1/admin/agent-pricing/policy')
 export const updatePricingPolicy = (payload:PricingPolicyInput) => put<PricingPolicy>('/api/v1/admin/agent-pricing/policy', payload)
@@ -310,14 +327,17 @@ export const updateAgentCredential = (id:number,payload:Partial<{name:string;api
 export const deleteAgentCredential = (id:number) => import('@/utils/request').then(({del})=>del<void>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}`))
 export const activateAgentCredential = (id:number) => post<AgentCredential>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/activate`)
 export const testAgentCredential = (id:number) => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/test`)
-export const getAgentRuns = () => get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?page=1&page_size=50`)
+export const getAgentRuns = (filters: {page?:number;page_size?:number;status?:string;source?:string;start_time?:string;end_time?:string;q?:string} = {}) => {
+  const query = new URLSearchParams(Object.entries({page:1,page_size:50,...filters}).filter(([,value]) => value !== undefined && value !== '') as Array<[string,string]>).toString()
+  return get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?${query}`)
+}
 export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
 export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
 export const getBusinessPromptTemplate = () => get<{template:string;template_version:string}>(`${ADMIN_SETTINGS_PREFIX}/business-prompt-template`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
 export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })
-export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; request_id:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', payload)
+export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; request_id:string;client_submitted_at?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', { client_submitted_at:new Date().toISOString(), ...payload })
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
 export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').then(({ del }) => del<{ runs:number; events:number; provider_calls:number; tool_calls:number }>('/api/v1/admin/agent-debug/orphaned-traces'))
@@ -328,7 +348,7 @@ export const searchAgentDebugItems = (query = '', limit = 20) => get<{items:Debu
 export const updateAgentDebugSessionLinkedItem = (sessionId:string, itemId:string|null) => put<{session_id:string;item_id:string|null;linked_item:DebugLinkedItem|null}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/linked-item`, { item_id:itemId })
 export const renameAgentDebugSession = (sessionId:string, title:string) => put<{session_id:string;title:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/name`, { title })
 export const archiveAgentDebugSession = (sessionId:string) => post<{session_id:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/archive`, {})
-export const rerunAgentDebugRun = (runId:number, requestId:string) => post<DebugRunResult & {source_run_id:number}>(`/api/v1/admin/agent-debug/runs/${runId}/rerun`, { request_id: requestId })
+export const rerunAgentDebugRun = (runId:number, requestId:string) => post<DebugRunResult & {source_run_id:number}>(`/api/v1/admin/agent-debug/runs/${runId}/rerun`, { request_id: requestId, client_submitted_at:new Date().toISOString() })
 export const initializeAgentDebugFixture = (namespace:string) => post<DebugFixtureStatus>('/api/v1/admin/agent-debug/fixture/initialize', { namespace })
 export const getAgentDebugFixture = (namespace:string) => get<DebugFixtureStatus>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}`)
 export const setAgentDebugFixtureMode = (namespace:string, mode:DebugFixtureMode) => post<{namespace:string;mode:DebugFixtureMode}>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}/mode`, { mode })

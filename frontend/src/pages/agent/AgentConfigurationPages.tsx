@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertCircle, ArrowRight, CheckCircle2, Loader2, RefreshCw, Save, ShieldCheck } from 'lucide-react'
-import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+} from "lucide-react";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import {
   getAgentCredentials,
   getAgentRuns,
-  getAgentPromptPreview,
   getAgentSettings,
+  getAgentToolGroups,
   getBusinessPromptTemplate,
   getPricingPolicy,
   getProductCatalogCategories,
@@ -14,122 +22,1009 @@ import {
   getProductCatalogProducts,
   getProductSources,
   updateAgentSettings,
+  updateAgentToolPermission,
+  updatePricingPolicy,
   type AgentCredential,
   type AgentSettings,
+  type AgentToolGroup,
   type PricingPolicy,
+  type PricingPolicyInput,
   type ProductCatalogHealth,
   type ProductSource,
-} from '@/api/agent'
-import { getApiErrorMessage } from '@/utils/apiError'
-import { CredentialManager } from './AgentCredentialPage'
-import { AgentPageHeader, AgentPageShell, AgentSectionCard, AgentStatusTag, SafeErrorPanel, agentFieldClass, agentPrimaryButtonClass, agentSecondaryButtonClass } from './AgentPageLayout'
-import { ProductSourceManager } from './ProductSourceManager'
+} from "@/api/agent";
+import { getApiErrorMessage } from "@/utils/apiError";
+import { CredentialManager } from "./AgentCredentialPage";
+import {
+  AgentPageHeader,
+  AgentPageShell,
+  AgentSectionCard,
+  AgentStatusTag,
+  SafeErrorPanel,
+  SectionHelp,
+  agentFieldClass,
+  agentPrimaryButtonClass,
+  agentSecondaryButtonClass,
+} from "./AgentPageLayout";
+import { ProductSourceManager } from "./ProductSourceManager";
 
 const PRODUCT_TOOLS = [
-  ['product.list_categories', '读取商品分类'],
-  ['product.search_products', '搜索真实商品'],
-  ['product.get_product_detail', '读取商品详情'],
-] as const
+  ["product.list_categories", "读取商品分类"],
+  ["product.search_products", "搜索真实商品"],
+  ["product.get_product_detail", "读取商品详情"],
+] as const;
 
 function useConfiguration() {
-  const [settings, setSettings] = useState<AgentSettings | null>(null)
-  const [credentials, setCredentials] = useState<AgentCredential[]>([])
-  const [error, setError] = useState<string | null>(null)
+  const [settings, setSettings] = useState<AgentSettings | null>(null);
+  const [credentials, setCredentials] = useState<AgentCredential[]>([]);
+  const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => {
     try {
-      const [nextSettings, nextCredentials] = await Promise.all([getAgentSettings(), getAgentCredentials()])
-      setSettings(nextSettings); setCredentials(nextCredentials); setError(null)
-    } catch (cause) { setError(getApiErrorMessage(cause, '当前用户配置加载失败')) }
-  }, [])
-  useEffect(() => { void load() }, [load])
-  return { settings, credentials, error, load, setSettings }
+      const [nextSettings, nextCredentials] = await Promise.all([
+        getAgentSettings(),
+        getAgentCredentials(),
+      ]);
+      setSettings(nextSettings);
+      setCredentials(nextCredentials);
+      setError(null);
+    } catch (cause) {
+      setError(getApiErrorMessage(cause, "当前用户配置加载失败"));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return { settings, credentials, error, load, setSettings };
 }
 
 export function AgentModelPage() {
-  const state = useConfiguration()
-  const [form, setForm] = useState({ base_url: '', default_model: '', temperature: 0.2, max_tokens: 1000 })
-  const [message, setMessage] = useState<string | null>(null)
-  useEffect(() => { if (state.settings) setForm({ base_url: state.settings.base_url, default_model: state.settings.default_model, temperature: state.settings.temperature, max_tokens: state.settings.max_tokens }) }, [state.settings])
+  const state = useConfiguration();
+  const [form, setForm] = useState({
+    base_url: "",
+    default_model: "",
+    temperature: 0.2,
+    max_tokens: 1000,
+  });
+  const [message, setMessage] = useState<string | null>(null);
+  useEffect(() => {
+    if (state.settings)
+      setForm({
+        base_url: state.settings.base_url,
+        default_model: state.settings.default_model,
+        temperature: state.settings.temperature,
+        max_tokens: state.settings.max_tokens,
+      });
+  }, [state.settings]);
   const save = async () => {
-    try { state.setSettings(await updateAgentSettings({ ...form, enabled: false, trigger_mode: 'manual' })); setMessage('模型设置已保存；自动触发仍保持关闭。') }
-    catch (cause) { setMessage(getApiErrorMessage(cause, '模型设置保存失败')) }
-  }
-  return <AgentPageShell><AgentPageHeader eyebrow="配置" title="模型与凭据" description="管理当前用户的 DeepSeek 模型和受保护 Credential；本页不会开启自动回复。" actions={<button type="button" className={agentSecondaryButtonClass} onClick={() => void state.load()}><RefreshCw size={15}/>刷新</button>}/>
-    {state.error && <SafeErrorPanel title="配置加载未完成" detail={state.error} code="agent_model_load_failed"/>}
-    {state.settings && <AgentSectionCard><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="font-semibold">模型运行设置</h2><p className="mt-1 text-sm text-slate-500">Provider 固定为 DeepSeek；运行仅允许手动调试。</p></div><AgentStatusTag value={state.settings.enabled ? 'error' : 'disabled'}/></div><div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4"><label className="text-sm font-medium">Provider Base URL<input className={agentFieldClass} value={form.base_url} onChange={event => setForm(value => ({...value, base_url:event.target.value}))}/></label><label className="text-sm font-medium">模型<input className={agentFieldClass} value={form.default_model} onChange={event => setForm(value => ({...value, default_model:event.target.value}))}/></label><label className="text-sm font-medium">Temperature<input className={agentFieldClass} type="number" min="0" max="2" step="0.1" value={form.temperature} onChange={event => setForm(value => ({...value, temperature:Number(event.target.value)}))}/></label><label className="text-sm font-medium">Max tokens<input className={agentFieldClass} type="number" min="1" value={form.max_tokens} onChange={event => setForm(value => ({...value, max_tokens:Number(event.target.value)}))}/></label></div><div className="mt-4 flex items-center gap-3"><button type="button" className={agentPrimaryButtonClass} onClick={() => void save()}><Save size={16}/>保存模型设置</button>{message && <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>}</div></AgentSectionCard>}
-    <CredentialManager/>
-  </AgentPageShell>
+    try {
+      state.setSettings(await updateAgentSettings(form));
+      setMessage("模型设置已保存。");
+    } catch (cause) {
+      setMessage(getApiErrorMessage(cause, "模型设置保存失败"));
+    }
+  };
+  const activeCredential = state.credentials.find((item) => item.active);
+  const modelAvailable = Boolean(
+    state.settings?.base_url &&
+    state.settings?.default_model &&
+    activeCredential?.enabled,
+  );
+  return (
+    <AgentPageShell>
+      <AgentPageHeader
+        eyebrow="配置"
+        title="模型与凭据"
+        description="模型配置与自动触发彼此独立；保存本页不会改变 Agent 启用状态。"
+      />
+      {state.error && (
+        <SafeErrorPanel
+          title="配置加载未完成"
+          detail={state.error}
+          code="agent_model_load_failed"
+        />
+      )}
+      {state.settings && (
+        <AgentSectionCard>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="font-semibold">模型运行设置</h2>
+              <span
+                className={`text-sm font-semibold ${modelAvailable ? "text-emerald-700" : "text-amber-700"}`}
+              >
+                模型配置：{modelAvailable ? "可用" : "异常"}
+              </span>
+              <span
+                className={`text-sm font-semibold ${activeCredential?.last_test_status === "healthy" ? "text-emerald-700" : "text-amber-700"}`}
+              >
+                Credential：
+                {activeCredential?.last_test_status === "healthy"
+                  ? "健康"
+                  : "异常"}
+              </span>
+            </div>
+            <button
+              type="button"
+              className={agentPrimaryButtonClass}
+              onClick={() => void save()}
+            >
+              <Save size={16} />
+              保存模型设置
+            </button>
+          </div>
+          <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <label className="text-sm font-medium">
+              Provider Base URL
+              <input
+                id="agent-provider-base-url"
+                name="base_url"
+                className={agentFieldClass}
+                value={form.base_url}
+                onChange={(event) =>
+                  setForm((value) => ({
+                    ...value,
+                    base_url: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="text-sm font-medium">
+              模型
+              <input
+                id="agent-default-model"
+                name="default_model"
+                className={agentFieldClass}
+                value={form.default_model}
+                onChange={(event) =>
+                  setForm((value) => ({
+                    ...value,
+                    default_model: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="text-sm font-medium">
+              Temperature
+              <input
+                id="agent-temperature"
+                name="temperature"
+                className={agentFieldClass}
+                type="number"
+                min="0"
+                max="2"
+                step="0.1"
+                value={form.temperature}
+                onChange={(event) =>
+                  setForm((value) => ({
+                    ...value,
+                    temperature: Number(event.target.value),
+                  }))
+                }
+              />
+            </label>
+            <label className="text-sm font-medium">
+              Max tokens
+              <input
+                id="agent-max-tokens"
+                name="max_tokens"
+                className={agentFieldClass}
+                type="number"
+                min="1"
+                value={form.max_tokens}
+                onChange={(event) =>
+                  setForm((value) => ({
+                    ...value,
+                    max_tokens: Number(event.target.value),
+                  }))
+                }
+              />
+            </label>
+          </div>
+          {message && (
+            <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">
+              {message}
+            </p>
+          )}
+        </AgentSectionCard>
+      )}
+      <CredentialManager />
+    </AgentPageShell>
+  );
 }
 
 export function AgentReplyPolicyPage() {
-  const state = useConfiguration()
-  const [template, setTemplate] = useState('')
-  const [promptHash, setPromptHash] = useState('')
-  const [prompt, setPrompt] = useState('')
-  const [allowedTools, setAllowedTools] = useState<string[]>([])
-  const [maxRounds, setMaxRounds] = useState(3)
-  const [maxProducts, setMaxProducts] = useState(3)
-  const [saving, setSaving] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
-  useEffect(() => { void Promise.all([getBusinessPromptTemplate(), getAgentPromptPreview()]).then(([result, preview]) => { setTemplate(result.template); setPromptHash(preview.effective_prompt_hash) }).catch(() => undefined) }, [])
-  useEffect(() => { if (!state.settings) return; setPrompt(state.settings.system_prompt); setAllowedTools(state.settings.allowed_tools.filter(name => name.startsWith('product.'))); setMaxRounds(state.settings.max_tool_rounds || 3); setMaxProducts(state.settings.max_grounded_products || 3) }, [state.settings])
+  const state = useConfiguration();
+  const [template, setTemplate] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [maxRounds, setMaxRounds] = useState(3);
+  const [maxProducts, setMaxProducts] = useState(3);
+  const [groups, setGroups] = useState<AgentToolGroup[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [permissionSaving, setPermissionSaving] = useState<number | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const loadGroups = useCallback(
+    () =>
+      getAgentToolGroups()
+        .then(setGroups)
+        .catch((cause) =>
+          setMessage(getApiErrorMessage(cause, "工具调用权限加载失败")),
+        ),
+    [],
+  );
+  useEffect(() => {
+    void getBusinessPromptTemplate()
+      .then((result) => setTemplate(result.template))
+      .catch(() => undefined);
+    void loadGroups();
+  }, [loadGroups]);
+  useEffect(() => {
+    if (!state.settings) return;
+    setPrompt(state.settings.system_prompt);
+    setMaxRounds(state.settings.max_tool_rounds || 3);
+    setMaxProducts(state.settings.max_grounded_products || 3);
+  }, [state.settings]);
   const save = async () => {
-    try { setSaving(true); const next = await updateAgentSettings({ system_prompt: prompt, allowed_tools: allowedTools, max_tool_rounds:maxRounds, max_grounded_products:maxProducts, enabled:false, trigger_mode:'manual' }); state.setSettings(next); const preview = await getAgentPromptPreview(); setPromptHash(preview.effective_prompt_hash); setMessage(`已保存业务 Prompt v${next.prompt_version}；自动触发保持关闭。`) }
-    catch (cause) { setMessage(getApiErrorMessage(cause, '回复策略保存失败')) }
-    finally { setSaving(false) }
-  }
-  const toggle = (name:string) => setAllowedTools(current => current.includes(name) ? current.filter(item => item !== name) : [...current, name])
-  return <AgentPageShell><AgentPageHeader eyebrow="配置" title="回复策略" description="业务语气、事实约束与手动运行策略；平台安全 Prompt 仅在服务端组合。"/>
-    {state.error && <SafeErrorPanel title="策略加载未完成" detail={state.error} code="agent_policy_load_failed"/>}
-    <div className="grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_360px]"><AgentSectionCard><div className="flex items-start justify-between gap-3"><div><h2 className="font-semibold">业务 Prompt</h2><p className="mt-1 text-sm text-slate-500">浏览器 reload 后仍从当前用户配置读取。</p></div><span className="text-xs text-slate-500">{prompt.length} 字符</span></div><textarea aria-label="业务 Prompt" className={`${agentFieldClass} mt-4 min-h-[520px] resize-y leading-6`} value={prompt} onChange={event => setPrompt(event.target.value)}/><button type="button" className={`${agentSecondaryButtonClass} mt-3`} disabled={!template} onClick={() => setPrompt(template)}><ShieldCheck size={16}/>使用客户问答推荐模板</button></AgentSectionCard><div className="space-y-4"><AgentSectionCard><h2 className="font-semibold">运行行为</h2><dl className="mt-3 grid gap-3 text-sm"><div><dt className="text-slate-500">Agent 状态</dt><dd className="font-semibold">停用（固定）</dd></div><div><dt className="text-slate-500">触发方式</dt><dd className="font-semibold">手动调试（固定）</dd></div></dl><label className="mt-4 block text-sm font-medium">最大工具轮次<input className={agentFieldClass} type="number" min="2" max="3" value={maxRounds} onChange={event => setMaxRounds(Number(event.target.value))}/></label><label className="mt-4 block text-sm font-medium">商品展示上限<input className={agentFieldClass} type="number" min="1" max="3" value={maxProducts} onChange={event => setMaxProducts(Number(event.target.value))}/></label></AgentSectionCard><AgentSectionCard><h2 className="font-semibold">商品工具授权</h2><p className="mt-1 text-xs text-slate-500">报价工具由独立价格策略控制；当前页不能绕过。</p>{PRODUCT_TOOLS.map(([name,label]) => <label className="mt-3 flex gap-2 text-sm" key={name}><input type="checkbox" checked={allowedTools.includes(name)} onChange={() => toggle(name)}/><span><span className="block font-medium">{label}</span><code className="text-xs text-slate-500">{name}</code></span></label>)}</AgentSectionCard><AgentSectionCard><h2 className="font-semibold">安全摘要</h2><p className="mt-2 break-all font-mono text-xs text-slate-500">Prompt hash: {promptHash || '加载中'}</p><p className="mt-2 text-xs text-slate-500">普通 API 不返回完整 effective platform prompt。</p></AgentSectionCard></div></div><div className="flex items-center gap-3"><button type="button" className={agentPrimaryButtonClass} onClick={() => void save()} disabled={saving || !prompt.trim()}>{saving ? <Loader2 className="animate-spin" size={16}/> : <Save size={16}/>}保存回复策略</button>{message && <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>}</div>
-  </AgentPageShell>
+    try {
+      setSaving(true);
+      const next = await updateAgentSettings({
+        system_prompt: prompt,
+        max_tool_rounds: maxRounds,
+        max_grounded_products: maxProducts,
+      });
+      state.setSettings(next);
+      setMessage(`业务规则系统指令已保存为 v${next.prompt_version}。`);
+    } catch (cause) {
+      setMessage(getApiErrorMessage(cause, "回复策略保存失败"));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const savePermission = async (
+    group: AgentToolGroup,
+    allowAll: boolean,
+    overrides: Record<string, boolean>,
+  ) => {
+    try {
+      setPermissionSaving(group.id);
+      await updateAgentToolPermission(group.id, {
+        allow_all: allowAll,
+        tool_overrides: overrides,
+      });
+      await Promise.all([loadGroups(), state.load()]);
+      setMessage("工具调用权限已保存，Runtime 已刷新。");
+    } catch (cause) {
+      setMessage(getApiErrorMessage(cause, "工具调用权限保存失败"));
+    } finally {
+      setPermissionSaving(null);
+    }
+  };
+  return (
+    <AgentPageShell>
+      <AgentPageHeader
+        eyebrow="配置"
+        title="回复策略"
+        description="业务语气、事实约束与手动运行策略；平台安全规则仅在服务端组合。"
+      />
+      {state.error && (
+        <SafeErrorPanel
+          title="策略加载未完成"
+          detail={state.error}
+          code="agent_policy_load_failed"
+        />
+      )}
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_390px]">
+        <AgentSectionCard>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              <h2 className="font-semibold">业务规则系统指令</h2>
+              <SectionHelp label="业务规则系统指令帮助">
+                用于定义客服语气与业务边界；平台安全规则和脱敏逻辑无法由此覆盖。
+              </SectionHelp>
+            </div>
+            <span className="text-xs text-slate-500">{prompt.length} 字符</span>
+          </div>
+          <textarea
+            id="agent-business-rules"
+            name="business_rules_system_instruction"
+            aria-label="业务规则系统指令"
+            className={`${agentFieldClass} mt-4 min-h-[480px] resize-y leading-6`}
+            value={prompt}
+            onChange={(event) => setPrompt(event.target.value)}
+          />
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              className={agentSecondaryButtonClass}
+              disabled={!template}
+              onClick={() => setPrompt(template)}
+            >
+              <ShieldCheck size={16} />
+              使用客户问答推荐模板
+            </button>
+            <button
+              type="button"
+              className={agentPrimaryButtonClass}
+              onClick={() => void save()}
+              disabled={saving || !prompt.trim()}
+            >
+              {saving ? (
+                <Loader2 className="animate-spin" size={16} />
+              ) : (
+                <Save size={16} />
+              )}
+              保存回复策略
+            </button>
+          </div>
+        </AgentSectionCard>
+        <div className="space-y-4">
+          <AgentSectionCard>
+            <h2 className="font-semibold">运行行为</h2>
+            <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-5 gap-y-3 text-sm">
+              <dt className="text-slate-500">Agent 状态</dt>
+              <dd className="font-semibold">
+                {state.settings?.enabled ? "启用" : "停用"}
+              </dd>
+              <dt className="text-slate-500">触发方式</dt>
+              <dd className="font-semibold">
+                {state.settings?.trigger_mode === "incoming_draft"
+                  ? "生成草稿"
+                  : "手动调试"}
+              </dd>
+              <dt className="self-center text-slate-500">最大工具轮次</dt>
+              <dd>
+                <input
+                  id="agent-max-tool-rounds"
+                  name="max_tool_rounds"
+                  aria-label="最大工具轮次"
+                  className={`${agentFieldClass} mt-0 py-1.5`}
+                  type="number"
+                  min="2"
+                  max="3"
+                  value={maxRounds}
+                  onChange={(event) => setMaxRounds(Number(event.target.value))}
+                />
+              </dd>
+              <dt className="self-center text-slate-500">商品展示上限</dt>
+              <dd>
+                <input
+                  id="agent-max-grounded-products"
+                  name="max_grounded_products"
+                  aria-label="商品展示上限"
+                  className={`${agentFieldClass} mt-0 py-1.5`}
+                  type="number"
+                  min="1"
+                  max="5"
+                  value={maxProducts}
+                  onChange={(event) =>
+                    setMaxProducts(Number(event.target.value))
+                  }
+                />
+              </dd>
+            </dl>
+          </AgentSectionCard>
+          <AgentSectionCard>
+            <h2 className="font-semibold">工具调用权限</h2>
+            {groups.length === 0 ? (
+              <p className="mt-3 text-sm text-amber-700">
+                尚无已迁移的数据源工具组。
+              </p>
+            ) : (
+              groups.map((group) => (
+                <ToolGroupPermission
+                  key={group.id}
+                  group={group}
+                  saving={permissionSaving === group.id}
+                  onSave={savePermission}
+                />
+              ))
+            )}
+          </AgentSectionCard>
+        </div>
+      </div>
+      {message && (
+        <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>
+      )}
+    </AgentPageShell>
+  );
 }
 
-export function AgentProductSourcesPage() { return <AgentPageShell><AgentPageHeader eyebrow="商品能力" title="商品数据源" description="为当前用户声明式映射并测试真实库存服务；不会创建通用 HTTP Tool。"/><ProductSourceManager/></AgentPageShell> }
+function ToolGroupPermission({
+  group,
+  saving,
+  onSave,
+}: {
+  group: AgentToolGroup;
+  saving: boolean;
+  onSave: (
+    group: AgentToolGroup,
+    allowAll: boolean,
+    overrides: Record<string, boolean>,
+  ) => void;
+}) {
+  const [allowAll, setAllowAll] = useState(group.allow_all);
+  const [overrides, setOverrides] = useState(group.tool_overrides);
+  useEffect(() => {
+    setAllowAll(group.allow_all);
+    setOverrides(group.tool_overrides);
+  }, [group]);
+  return (
+    <div className="mt-4 border-t border-slate-200 pt-4 first:border-0 first:pt-0">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="font-semibold">{group.name}</p>
+          <p className="text-xs text-slate-500">
+            {group.active && group.enabled
+              ? `${group.tools.length} 个服务端批准工具`
+              : "工具组未激活，无法授权"}
+          </p>
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            id={`agent-tool-group-${group.id}-allow-all`}
+            name={`tool_group_${group.id}_allow_all`}
+            type="checkbox"
+            checked={allowAll}
+            disabled={!group.active || !group.enabled}
+            onChange={(event) => setAllowAll(event.target.checked)}
+          />
+          允许此组全部工具
+        </label>
+      </div>
+      <div className="mt-3 divide-y divide-slate-100">
+        {group.tools.map((tool) => (
+          <label className="flex items-start gap-2 py-2 text-sm" key={tool.id}>
+            <input
+              id={`agent-tool-${tool.id}-allowed`}
+              name={`tool_${tool.id}_allowed`}
+              className="mt-1"
+              type="checkbox"
+              disabled={
+                allowAll || !group.active || !group.enabled || !tool.enabled
+              }
+              checked={allowAll || overrides[tool.stable_tool_name] === true}
+              onChange={(event) =>
+                setOverrides((current) => ({
+                  ...current,
+                  [tool.stable_tool_name]: event.target.checked,
+                }))
+              }
+            />
+            <span className="min-w-0">
+              <span className="font-medium">{tool.display_name}</span>
+              <span className="ml-2 text-xs text-slate-500">
+                {tool.read_only ? "只读" : "有副作用"}
+              </span>
+              <code className="block break-all text-xs text-slate-500">
+                {tool.stable_tool_name}
+              </code>
+              <span className="block text-xs text-slate-500">
+                {tool.description}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <button
+        type="button"
+        className={`${agentSecondaryButtonClass} mt-3`}
+        disabled={saving || !group.active || !group.enabled}
+        onClick={() => onSave(group, allowAll, overrides)}
+      >
+        {saving ? (
+          <Loader2 className="animate-spin" size={14} />
+        ) : (
+          <Save size={14} />
+        )}
+        保存工具权限
+      </button>
+    </div>
+  );
+}
+
+export function AgentProductSourcesPage() {
+  return (
+    <AgentPageShell>
+      <AgentPageHeader
+        eyebrow="商品能力"
+        title="商品数据源"
+        description="为当前用户声明式映射并测试真实库存服务；不会创建通用 HTTP Tool。"
+      />
+      <ProductSourceManager />
+    </AgentPageShell>
+  );
+}
 
 export function AgentPricingPage() {
-  const [policy, setPolicy] = useState<PricingPolicy | null | undefined>(undefined)
-  const [error, setError] = useState<string | null>(null)
-  useEffect(() => { void getPricingPolicy().then(setPolicy).catch(cause => setError(getApiErrorMessage(cause, '价格策略状态加载失败'))) }, [])
-  return <AgentPageShell><AgentPageHeader eyebrow="商品能力" title="价格策略" description="公开报价必须经过服务端 Quote Guard；没有已确认业务参数时保持禁用。"/>{error && <SafeErrorPanel title="价格策略加载未完成" detail={error} code="pricing_policy_load_failed"/>}<AgentSectionCard><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="font-semibold">自动报价待业务参数确认</h2><p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600 dark:text-slate-300">当前没有用户确认的最低毛利率、最低绝对利润、报价阶段目标、TTL 与价格新鲜度。系统不会发明参数，也不会把库存字段解释成公开售价。</p></div><AgentStatusTag value={policy?.enabled ? 'enabled' : 'disabled'}/></div><div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100"><p className="font-semibold">WAITING_FOR_BUSINESS_POLICY</p><p className="mt-1">询价统一回复“价格需要进一步确认”；`pricing.propose_quote` 不授权。</p></div>{policy && <p className="mt-4 text-xs text-slate-500">已存在策略版本 v{policy.version}，当前状态：{policy.enabled ? '启用' : '禁用'}。本任务未改写其业务参数。</p>}</AgentSectionCard></AgentPageShell>
+  const [policy, setPolicy] = useState<PricingPolicy | null>(null);
+  const [form, setForm] = useState<Record<string, string | boolean>>({
+    enabled: false,
+    cost_mapping_name: "",
+    minimum_profit_rate: "",
+    target_profit_rate_min: "",
+    target_profit_rate_max: "",
+    min_absolute_profit: "",
+    shipping_cost: "",
+    shipping_included: false,
+    initial_target: "",
+    counter_target: "",
+    final_target: "",
+    quote_ttl: "",
+    price_freshness: "",
+    max_quantity: "1",
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  useEffect(() => {
+    void getPricingPolicy()
+      .then((value) => {
+        setPolicy(value);
+        if (!value) return;
+        setForm({
+          enabled: value.enabled,
+          cost_mapping_name: value.cost_mapping_name || "",
+          minimum_profit_rate:
+            value.minimum_profit_rate_bps == null
+              ? ""
+              : String(value.minimum_profit_rate_bps / 100),
+          target_profit_rate_min:
+            value.target_profit_rate_min_bps == null
+              ? ""
+              : String(value.target_profit_rate_min_bps / 100),
+          target_profit_rate_max:
+            value.target_profit_rate_max_bps == null
+              ? ""
+              : String(value.target_profit_rate_max_bps / 100),
+          min_absolute_profit: String(value.min_absolute_profit_fen / 100),
+          shipping_cost:
+            value.shipping_cost_fen == null
+              ? ""
+              : String(value.shipping_cost_fen / 100),
+          shipping_included: value.shipping_included,
+          initial_target: String(value.initial_target_margin_bps / 100),
+          counter_target: String(value.counter_target_margin_bps / 100),
+          final_target: String(value.final_target_margin_bps / 100),
+          quote_ttl: String(value.quote_ttl_seconds),
+          price_freshness: String(value.price_freshness_seconds),
+          max_quantity: String(value.max_quantity),
+        });
+      })
+      .catch((cause) =>
+        setError(getApiErrorMessage(cause, "价格策略状态加载失败")),
+      );
+  }, []);
+  const text = (key: string) => String(form[key] ?? "");
+  const number = (key: string, scale = 1) =>
+    text(key) === "" ? null : Math.round(Number(text(key)) * scale);
+  const required = [
+    "cost_mapping_name",
+    "minimum_profit_rate",
+    "target_profit_rate_min",
+    "target_profit_rate_max",
+    "min_absolute_profit",
+    "shipping_cost",
+    "initial_target",
+    "counter_target",
+    "final_target",
+    "quote_ttl",
+    "price_freshness",
+    "max_quantity",
+  ];
+  const complete = required.every(
+    (key) =>
+      text(key) !== "" &&
+      Number.isFinite(key === "cost_mapping_name" ? 0 : Number(text(key))),
+  );
+  const save = async () => {
+    if (!complete) {
+      setMessage("请完整填写正式业务参数；在此之前价格策略保持禁用。");
+      return;
+    }
+    const payload: PricingPolicyInput = {
+      enabled: Boolean(form.enabled),
+      currency: "CNY",
+      cost_mapping_name: "cost_price",
+      minimum_profit_rate_bps: number("minimum_profit_rate", 100),
+      target_profit_rate_min_bps: number("target_profit_rate_min", 100),
+      target_profit_rate_max_bps: number("target_profit_rate_max", 100),
+      shipping_cost_fen: number("shipping_cost", 100),
+      shipping_included: Boolean(form.shipping_included),
+      min_absolute_profit_fen: number("min_absolute_profit", 100)!,
+      initial_target_margin_bps: number("initial_target", 100)!,
+      counter_target_margin_bps: number("counter_target", 100)!,
+      final_target_margin_bps: number("final_target", 100)!,
+      quote_ttl_seconds: number("quote_ttl")!,
+      price_freshness_seconds: number("price_freshness")!,
+      max_quantity: number("max_quantity")!,
+    };
+    try {
+      setSaving(true);
+      const next = await updatePricingPolicy(payload);
+      setPolicy(next);
+      setMessage(`价格策略已保存为 v${next.version}。`);
+    } catch (cause) {
+      setMessage(getApiErrorMessage(cause, "价格策略保存失败"));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const set = (key: string, value: string | boolean) =>
+    setForm((current) => ({ ...current, [key]: value }));
+  return (
+    <AgentPageShell>
+      <AgentPageHeader
+        eyebrow="商品能力"
+        title="价格策略"
+        description="公开报价由服务端使用整数 fen 与 bps 复核；成本值不会进入模型或商品页面。"
+      />
+      {error && (
+        <SafeErrorPanel
+          title="价格策略加载未完成"
+          detail={error}
+          code="pricing_policy_load_failed"
+        />
+      )}
+      <AgentSectionCard>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <h2 className="font-semibold">报价策略</h2>
+            <SectionHelp label="价格公式说明">
+              最低售价 = 成本 + max(向上取整的成本乘最低利润率, 最低绝对利润) +
+              运费。各阶段目标报价不得低于最低售价。
+            </SectionHelp>
+            <AgentStatusTag value={policy?.enabled ? "enabled" : "disabled"} />
+          </div>
+          <label className="flex items-center gap-2 text-sm font-medium">
+            <input
+              id="agent-pricing-enabled"
+              name="pricing_enabled"
+              type="checkbox"
+              checked={Boolean(form.enabled)}
+              disabled={!complete}
+              onChange={(event) => set("enabled", event.target.checked)}
+            />
+            启用价格策略
+          </label>
+        </div>
+        {!complete && (
+          <div className="mt-4 border-l-4 border-amber-500 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+            正式利润率、最低利润、运费与报价目标尚未齐全，系统保持禁用且不会输出数字报价。
+          </div>
+        )}
+        <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <label className="text-sm font-medium">
+            成本字段来源
+            <select
+              id="agent-pricing-cost-mapping"
+              name="cost_mapping_name"
+              className={agentFieldClass}
+              value={text("cost_mapping_name")}
+              onChange={(event) => set("cost_mapping_name", event.target.value)}
+            >
+              <option value="">请选择受保护映射</option>
+              <option value="cost_price">成本价格映射</option>
+            </select>
+          </label>
+          {[
+            ["minimum_profit_rate", "最低利润率（%）"],
+            ["target_profit_rate_min", "目标利润率下限（%）"],
+            ["target_profit_rate_max", "目标利润率上限（%）"],
+            ["min_absolute_profit", "最低绝对利润（元）"],
+            ["shipping_cost", "运费（元）"],
+            ["initial_target", "初次报价目标（%）"],
+            ["counter_target", "砍价报价目标（%）"],
+            ["final_target", "最终报价目标（%）"],
+            ["quote_ttl", "Quote TTL（秒）"],
+            ["price_freshness", "成本新鲜度（秒）"],
+            ["max_quantity", "最大数量"],
+          ].map(([key, label]) => (
+            <label className="text-sm font-medium" key={key}>
+              {label}
+              <input
+                id={`agent-pricing-${key}`}
+                name={key}
+                className={agentFieldClass}
+                type="number"
+                min="0"
+                step={
+                  key.includes("target") ||
+                  key.includes("rate") ||
+                  key.includes("profit") ||
+                  key === "shipping_cost"
+                    ? "0.01"
+                    : "1"
+                }
+                value={text(key)}
+                onChange={(event) => set(key, event.target.value)}
+              />
+            </label>
+          ))}
+          <label className="flex items-center gap-2 self-end pb-2 text-sm font-medium">
+            <input
+              id="agent-pricing-shipping-included"
+              name="shipping_included"
+              type="checkbox"
+              checked={Boolean(form.shipping_included)}
+              onChange={(event) =>
+                set("shipping_included", event.target.checked)
+              }
+            />
+            公开报价包含运费
+          </label>
+        </div>
+        <div className="mt-5 flex items-center gap-3">
+          <button
+            type="button"
+            className={agentPrimaryButtonClass}
+            disabled={saving || !complete}
+            onClick={() => void save()}
+          >
+            {saving ? (
+              <Loader2 className="animate-spin" size={16} />
+            ) : (
+              <Save size={16} />
+            )}
+            保存价格策略
+          </button>
+          <span className="text-xs text-slate-500">
+            只展示公开报价结果；不展示成本或硬底价。
+          </span>
+        </div>
+        {message && <p className="mt-3 text-sm text-slate-600">{message}</p>}
+      </AgentSectionCard>
+    </AgentPageShell>
+  );
 }
 
-type LiveChecks = { health:ProductCatalogHealth|null; categories:boolean; search:boolean; detail:boolean }
+type LiveChecks = {
+  health: ProductCatalogHealth | null;
+  categories: boolean;
+  search: boolean;
+  detail: boolean;
+};
 export function CustomerReadinessOverviewPage() {
-  const navigate = useNavigate()
-  const state = useConfiguration()
-  const [sources, setSources] = useState<ProductSource[]>([])
-  const [recentRuns, setRecentRuns] = useState<{total:number; latestStatus:string|null}>({total:0,latestStatus:null})
-  const [policy, setPolicy] = useState<PricingPolicy | null>(null)
-  const [checks, setChecks] = useState<LiveChecks>({health:null,categories:false,search:false,detail:false})
-  const [checking, setChecking] = useState(false)
+  const navigate = useNavigate();
+  const state = useConfiguration();
+  const [sources, setSources] = useState<ProductSource[]>([]);
+  const [recentRuns, setRecentRuns] = useState<{
+    total: number;
+    latestStatus: string | null;
+  }>({ total: 0, latestStatus: null });
+  const [policy, setPolicy] = useState<PricingPolicy | null>(null);
+  const [checks, setChecks] = useState<LiveChecks>({
+    health: null,
+    categories: false,
+    search: false,
+    detail: false,
+  });
+  const [checking, setChecking] = useState(false);
   const verify = useCallback(async () => {
-    try { setChecking(true); const [health,categories,page] = await Promise.all([getProductCatalogHealth(), getProductCatalogCategories(), getProductCatalogProducts({ limit:1, offset:0, include_children:true })]); const detail = page.items[0] ? await getProductCatalogProduct(page.items[0].product_id) : null; setChecks({health,categories:categories.items.length > 0,search:page.total > 0,detail:Boolean(detail)}) }
-    catch { setChecks({health:null,categories:false,search:false,detail:false}) }
-    finally { setChecking(false) }
-  }, [])
-  useEffect(() => { void Promise.all([getProductSources(),getAgentRuns(),getPricingPolicy()]).then(([nextSources,nextRuns,nextPolicy]) => { setSources(nextSources); setRecentRuns({total:nextRuns.total,latestStatus:nextRuns.items[0]?.status || null}); setPolicy(nextPolicy) }).catch(() => undefined); void verify() }, [verify])
-  const activeCredential = state.credentials.find(item => item.active)
-  const activeSource = sources.find(item => item.active)
-  const toolsReady = PRODUCT_TOOLS.every(([name]) => state.settings?.allowed_tools.includes(name)) && !state.settings?.allowed_tools.includes('pricing.propose_quote')
-  const ready = Boolean(activeCredential?.enabled && activeCredential.last_test_status === 'healthy' && state.settings?.system_prompt.trim() && activeSource?.enabled && checks.health && checks.categories && checks.search && checks.detail && toolsReady && state.settings.enabled === false && state.settings.trigger_mode === 'manual')
-  const items = useMemo(() => [
-    ['Credential', activeCredential?.last_test_status === 'healthy', activeCredential ? `${activeCredential.name} · ${activeCredential.last_test_status}` : '未激活', '/admin/agent/model'],
-    ['业务 Prompt', Boolean(state.settings?.system_prompt.trim()), state.settings?.system_prompt.trim() ? `已保存 · v${state.settings.prompt_version}` : '为空', '/admin/agent/reply-policy'],
-    ['商品源', Boolean(activeSource?.enabled && checks.health), activeSource?.name || '未激活', '/admin/agent/product-sources'],
-    ['分类测试', checks.categories, checks.categories ? '真实分类可用' : '未通过', '/admin/agent/product-sources'],
-    ['搜索测试', checks.search, checks.search ? '真实搜索可用' : '未通过', '/admin/agent/products'],
-    ['详情测试', checks.detail, checks.detail ? '真实详情可用' : '未通过', '/admin/agent/products'],
-    ['商品工具授权', toolsReady, toolsReady ? '3/3 product.*' : `${state.settings?.allowed_tools.filter(name => name.startsWith('product.')).length || 0}/3`, '/admin/agent/reply-policy'],
-    ['价格策略', Boolean(policy?.enabled), policy?.enabled ? '安全报价已启用' : '自动报价待业务参数确认', '/admin/agent/pricing'],
-    ['Debug 最近验收', recentRuns.latestStatus === 'generated', recentRuns.total ? `${recentRuns.total} 次 Run · 最近${recentRuns.latestStatus === 'generated' ? '已生成' : '未通过'}` : '尚无 Run', '/admin/agent/debug'],
-    ['自动触发状态', state.settings?.enabled === false && state.settings.trigger_mode === 'manual', '关闭 · manual', '/admin/agent/reply-policy'],
-  ] as const, [activeCredential,activeSource,checks,policy,recentRuns,state.settings,toolsReady])
-  return <AgentPageShell><AgentPageHeader eyebrow="总览" title="Agent 总览" description="当前用户的真实商品问答就绪中心；就绪不代表自动发送。" actions={<button type="button" className={agentSecondaryButtonClass} onClick={() => void verify()} disabled={checking}><RefreshCw className={checking ? 'animate-spin' : ''} size={15}/>重新验证</button>}/><AgentSectionCard className={ready ? 'border-emerald-300 bg-emerald-50/60 dark:border-emerald-900 dark:bg-emerald-950/20' : ''}><div className="flex items-center gap-3">{ready ? <CheckCircle2 className="text-emerald-600" size={28}/> : <AlertCircle className="text-amber-600" size={28}/>}<div><h2 className="text-lg font-semibold">{ready ? '监督式用户问答：已就绪' : '监督式用户问答：配置中'}</h2><p className="mt-1 text-sm text-slate-600 dark:text-slate-300">商品问答与调试可独立就绪；自动报价和自动发送分别保持 fail-closed。</p></div></div></AgentSectionCard><div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">{items.map(([label,ok,detail,to]) => <AgentSectionCard className="p-4" key={label}><div className="flex items-center justify-between gap-2"><p className="text-sm font-semibold">{label}</p><AgentStatusTag value={ok ? 'healthy' : label === '价格策略' ? 'disabled' : 'unconfigured'}/></div><p className="mt-2 min-h-10 text-xs leading-5 text-slate-500">{detail}</p><button type="button" className="mt-2 text-xs font-semibold text-emerald-700 hover:underline dark:text-emerald-300" onClick={() => navigate(to)}>打开配置 <ArrowRight className="inline" size={13}/></button></AgentSectionCard>)}</div></AgentPageShell>
+    try {
+      setChecking(true);
+      const [health, categories, page] = await Promise.all([
+        getProductCatalogHealth(),
+        getProductCatalogCategories(),
+        getProductCatalogProducts({
+          limit: 1,
+          offset: 0,
+          include_children: true,
+        }),
+      ]);
+      const detail = page.items[0]
+        ? await getProductCatalogProduct(page.items[0].product_id)
+        : null;
+      setChecks({
+        health,
+        categories: categories.items.length > 0,
+        search: page.total > 0,
+        detail: Boolean(detail),
+      });
+    } catch {
+      setChecks({
+        health: null,
+        categories: false,
+        search: false,
+        detail: false,
+      });
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+  useEffect(() => {
+    void Promise.all([getProductSources(), getAgentRuns(), getPricingPolicy()])
+      .then(([nextSources, nextRuns, nextPolicy]) => {
+        setSources(nextSources);
+        setRecentRuns({
+          total: nextRuns.total,
+          latestStatus: nextRuns.items[0]?.status || null,
+        });
+        setPolicy(nextPolicy);
+      })
+      .catch(() => undefined);
+    void verify();
+  }, [verify]);
+  const activeCredential = state.credentials.find((item) => item.active);
+  const activeSource = sources.find((item) => item.active);
+  const toolsReady =
+    PRODUCT_TOOLS.every(([name]) =>
+      state.settings?.allowed_tools.includes(name),
+    ) && !state.settings?.allowed_tools.includes("pricing.propose_quote");
+  const ready = Boolean(
+    activeCredential?.enabled &&
+    activeCredential.last_test_status === "healthy" &&
+    state.settings?.system_prompt.trim() &&
+    activeSource?.enabled &&
+    checks.health &&
+    checks.categories &&
+    checks.search &&
+    checks.detail &&
+    toolsReady &&
+    state.settings.enabled === false &&
+    state.settings.trigger_mode === "manual",
+  );
+  const items = useMemo(
+    () =>
+      [
+        [
+          "Credential",
+          activeCredential?.last_test_status === "healthy",
+          activeCredential
+            ? `${activeCredential.name} · ${activeCredential.last_test_status}`
+            : "未激活",
+          "/admin/agent/model",
+        ],
+        [
+          "业务 Prompt",
+          Boolean(state.settings?.system_prompt.trim()),
+          state.settings?.system_prompt.trim()
+            ? `已保存 · v${state.settings.prompt_version}`
+            : "为空",
+          "/admin/agent/reply-policy",
+        ],
+        [
+          "商品源",
+          Boolean(activeSource?.enabled && checks.health),
+          activeSource?.name || "未激活",
+          "/admin/agent/product-sources",
+        ],
+        [
+          "分类测试",
+          checks.categories,
+          checks.categories ? "真实分类可用" : "未通过",
+          "/admin/agent/product-sources",
+        ],
+        [
+          "搜索测试",
+          checks.search,
+          checks.search ? "真实搜索可用" : "未通过",
+          "/admin/agent/products",
+        ],
+        [
+          "详情测试",
+          checks.detail,
+          checks.detail ? "真实详情可用" : "未通过",
+          "/admin/agent/products",
+        ],
+        [
+          "商品工具授权",
+          toolsReady,
+          toolsReady
+            ? "3/3 product.*"
+            : `${state.settings?.allowed_tools.filter((name) => name.startsWith("product.")).length || 0}/3`,
+          "/admin/agent/reply-policy",
+        ],
+        [
+          "价格策略",
+          Boolean(policy?.enabled),
+          policy?.enabled ? "安全报价已启用" : "自动报价待业务参数确认",
+          "/admin/agent/pricing",
+        ],
+        [
+          "Debug 最近验收",
+          recentRuns.latestStatus === "generated",
+          recentRuns.total
+            ? `${recentRuns.total} 次 Run · 最近${recentRuns.latestStatus === "generated" ? "已生成" : "未通过"}`
+            : "尚无 Run",
+          "/admin/agent/debug",
+        ],
+        [
+          "自动触发状态",
+          state.settings?.enabled === false &&
+            state.settings.trigger_mode === "manual",
+          "关闭 · manual",
+          "/admin/agent/reply-policy",
+        ],
+      ] as const,
+    [
+      activeCredential,
+      activeSource,
+      checks,
+      policy,
+      recentRuns,
+      state.settings,
+      toolsReady,
+    ],
+  );
+  return (
+    <AgentPageShell>
+      <AgentPageHeader
+        eyebrow="总览"
+        title="Agent 总览"
+        description="当前用户的真实商品问答就绪中心；就绪不代表自动发送。"
+        actions={
+          <button
+            type="button"
+            className={agentSecondaryButtonClass}
+            onClick={() => void verify()}
+            disabled={checking}
+          >
+            <RefreshCw className={checking ? "animate-spin" : ""} size={15} />
+            重新验证
+          </button>
+        }
+      />
+      <AgentSectionCard
+        className={
+          ready
+            ? "border-emerald-300 bg-emerald-50/60 dark:border-emerald-900 dark:bg-emerald-950/20"
+            : ""
+        }
+      >
+        <div className="flex items-center gap-3">
+          {ready ? (
+            <CheckCircle2 className="text-emerald-600" size={28} />
+          ) : (
+            <AlertCircle className="text-amber-600" size={28} />
+          )}
+          <div>
+            <h2 className="text-lg font-semibold">
+              {ready ? "监督式用户问答：已就绪" : "监督式用户问答：配置中"}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+              商品问答与调试可独立就绪；自动报价和自动发送分别保持 fail-closed。
+            </p>
+          </div>
+        </div>
+      </AgentSectionCard>
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
+        {items.map(([label, ok, detail, to]) => (
+          <AgentSectionCard className="p-4" key={label}>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-semibold">{label}</p>
+              <AgentStatusTag
+                value={
+                  ok
+                    ? "healthy"
+                    : label === "价格策略"
+                      ? "disabled"
+                      : "unconfigured"
+                }
+              />
+            </div>
+            <p className="mt-2 min-h-10 text-xs leading-5 text-slate-500">
+              {detail}
+            </p>
+            <button
+              type="button"
+              className="mt-2 text-xs font-semibold text-emerald-700 hover:underline dark:text-emerald-300"
+              onClick={() => navigate(to)}
+            >
+              打开配置 <ArrowRight className="inline" size={13} />
+            </button>
+          </AgentSectionCard>
+        ))}
+      </div>
+    </AgentPageShell>
+  );
 }
 
 export function AgentConfigRedirect() {
-  const section = new URLSearchParams(useLocation().search).get('section')
-  const target = section === 'prompt' ? '/admin/agent/reply-policy' : section === 'product' ? '/admin/agent/product-sources' : section === 'pricing' ? '/admin/agent/pricing' : '/admin/agent/model'
-  return <Navigate to={target} replace/>
+  const section = new URLSearchParams(useLocation().search).get("section");
+  const target =
+    section === "prompt"
+      ? "/admin/agent/reply-policy"
+      : section === "product"
+        ? "/admin/agent/product-sources"
+        : section === "pricing"
+          ? "/admin/agent/pricing"
+          : "/admin/agent/model";
+  return <Navigate to={target} replace />;
 }

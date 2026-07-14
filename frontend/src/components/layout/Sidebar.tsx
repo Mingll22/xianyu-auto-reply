@@ -151,7 +151,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
             indent && showLabel && 'border-l-2 border-transparent pl-9',
             isActive
               ? successAccent ? 'border-l-emerald-500 bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-950/70 shadow-sm' : 'border-l-blue-300 bg-blue-600 text-white dark:text-white hover:text-white hover:bg-blue-700 shadow-sm'
-              : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+              : successAccent ? 'text-emerald-700 dark:text-emerald-400 hover:text-emerald-800 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )
         }
       >
@@ -182,7 +182,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
               'flex items-center justify-center w-full px-2 py-2.5 rounded-md text-sm transition-all duration-150',
               isChildActive
                 ? successAccent ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300' : 'bg-blue-600 text-white'
-                : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+                : successAccent ? 'text-emerald-700 dark:text-emerald-400 hover:text-emerald-800 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
             )}
           >
             <Icon className="w-4 h-4 flex-shrink-0" />
@@ -225,8 +225,8 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
           className={cn(
             'flex items-center gap-3 w-full px-3 py-2.5 rounded-md text-sm transition-all duration-150',
             isChildActive
-              ? successAccent ? 'text-emerald-600 dark:text-emerald-400' : 'text-blue-600 dark:text-blue-400'
-              : successAccent ? 'text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
+              ? successAccent ? 'text-emerald-700 dark:text-emerald-400' : 'text-blue-600 dark:text-blue-400'
+              : successAccent ? 'text-emerald-700 dark:text-emerald-400 hover:text-emerald-800 dark:hover:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10'
           )}
         >
           <Icon className="w-4 h-4 flex-shrink-0" />

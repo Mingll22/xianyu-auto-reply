@@ -8,16 +8,18 @@
 
 - `frontend/` 为 Vite/React 管理界面；`backend-web/` 提供 FastAPI 管理 API。
 - `common/` 承载共享模型、Agent Runtime、配置 Resolver 和商品服务 adapter。
-- Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义、授权和调度。
-- 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
+- Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
+- 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source，并幂等映射为受管理的数据源工具组；HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
-- Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
+- Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip，异常和未就绪状态显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为独立路由，旧配置 URL 保留兼容重定向。
 
 ## 3. 当前范围与非目标
 
 当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、受保护价格映射、用户级定价策略、确定性 Quote Guard、ContextEnvelope 和 Debug 安全执行轨迹。
+
+Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填买家式问题而不自动提交；Agent 输出为手机客服风格的自然中文纯文本，不暴露调试、模型、工具、接口或内部错误语义，不承诺未经证实的库存、价格、包邮、退货和售后事实。
 
 当前用户已通过正常管理 API/UI 接入本机开发环境的真实库存商品服务，并将三个 `product.*` 工具授权给真实 DeepSeek Debug Runtime。开发例外只允许 `host.docker.internal:18080` 这一精确 host:port；production 继续 fail-closed。原生商品查询页与 Agent 工具共用 active Product Source、Router、Mapping Adapter 和安全 DTO。
 
@@ -27,8 +29,9 @@
 
 - Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
 - Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；参数与响应字段映射均由服务端白名单复验，认证只使用部署拥有的 opaque credential reference。
+- Product Source Manager 使用“数据源 → 工具定义”两级管理；现有 Product Source 初始化为一个数据源工具组和三个稳定 `product.*` 定义。权限支持组级 allow-all 与逐工具覆盖，Runtime 在保存后按 owner scope 动态解析，不允许浏览器提供执行代码、任意请求方法或秘密 Header。
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
-- Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Provider decision、工具执行、final generation、输出校验及失败事件分别记录 phase、attempt、耗时、Token、安全错误码、retryable 与 correlation ID，reload 后可恢复。
+- Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Run 保存 client submitted、server received、processing started、completed 四个时间点及经时钟偏差校验的客户端到服务端、排队、处理和总耗时；Provider 调用保存输入、输出、缓存和总 Token，reload 后可恢复。
 - Debug Session 支持 owner-scoped 重命名、稳定分页和逻辑归档；归档不删除审计历史。可重试失败支持创建独立新 Run，使用新 request ID 并保存 `source_run_id`，原 Run 与原始事件保持不可覆盖。
 - Debug Session 可选关联当前 owner 的真实闲鱼商品，支持标题或 item ID 搜索；Session 更换关联后，历史 Run 仍使用创建时保存的安全商品快照，不创建真实 Buyer、不调用闲鱼接口。
 - 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
@@ -41,10 +44,14 @@
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
-- `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。scope/config/context/intent 合并为“运行环境已加载”；三个主分组为请求与运行环境、模型决策与工具执行、最终回复；失败只附着实际失败 Step，不单列失败根因组。
+- `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。
+- 同一 Provider Response 中并行执行的工具调用保存一个 parent operation 与多个 child calls，Timeline 合并为一个工具调用 Step，并保留每个子调用的 stable tool name、tool call ID、安全输入/输出、状态和耗时；顺序调用保持独立 Step。
+- Provider 输出状态明确区分 `CALL_TOOL`、`CONTINUE`、`ANSWER`、`CORRECT_ANSWER`。完整 `ANSWER` 直接进入安全校验，不再额外调用 final generation；只有工具结果评估没有用户可见正文时才执行独立回答生成，校验修正继续作为独立模型调用。
 - 新 Debug Event 受控保存各 Step 专属的安全数据流快照：模型安全消息与解析输出、稳定工具名与白名单参数/结果、候选回复、token/latency、逐条校验规则及修正证据。平台安全 Prompt 只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
 - Agent 商品配置已拆为模型与凭据、回复策略、商品数据源、商品查询、价格策略五个独立页面；Agent 概览作为监督式问答就绪中心展示 Credential、Prompt、商品源测试、工具授权、价格和 Debug 状态。
+- 商品查询页以 sticky 分类树、主搜索和简洁快速筛选为主要交互，高级过滤放入次级面板；URL 可恢复分类、搜索、排序和分页。页面不得展示成本、受保护价格或 raw JSON，“在调试台询问”只预填买家式问题。
+- Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost * minimum_profit_rate_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本、所需利润和运费之和，初次、砍价和最终目标均不得低于硬底价。缺少正式业务参数时策略必须保持 disabled，成本值不进入模型或普通前端。
 
 ## 5. 当前阶段与路线
 

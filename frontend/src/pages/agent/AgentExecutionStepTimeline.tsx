@@ -18,12 +18,10 @@ function ExecutionStepItem({ step, onSelect }: { step: DebugTraceEvent; onSelect
     ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
     : step.status === 'success'
       ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
-      : 'border-slate-300 bg-slate-100 text-slate-600 motion-safe:animate-pulse dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-  const secondary = step.kind === 'tool_call'
-    ? [step.detail?.tool_name, step.detail?.result_count != null ? `${step.detail.result_count} 条结果` : null, step.status === 'failed' ? error?.code : null]
-    : step.kind === 'provider_call'
-      ? [step.detail?.model, step.detail?.decision_type, step.status === 'failed' ? error?.code : null]
-      : [error?.code || (step.status === 'failed' ? step.detail?.validation_code : null)]
+      : step.status === 'partial'
+        ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
+        : 'border-slate-300 bg-slate-100 text-slate-600 motion-safe:animate-pulse dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+  const secondary = [step.summary, step.status === 'failed' ? error?.code : null]
   return <li>
     <button
       type="button"
@@ -33,7 +31,7 @@ function ExecutionStepItem({ step, onSelect }: { step: DebugTraceEvent; onSelect
       <span className={`mt-0.5 rounded-md border px-2 py-1 text-[10px] font-bold tabular-nums ${stepTone}`}>Step {step.display_order || step.sequence}</span>
       <span className="min-w-0">
         <span className="block truncate text-[13px] font-semibold text-slate-900 dark:text-slate-100">{executionStepTitle(step)}</span>
-        {secondary.some(Boolean) ? <span className="mt-1 block truncate text-[11px] text-slate-500 dark:text-slate-400">{secondary.filter(Boolean).join(' · ')}</span> : null}
+        {secondary.some(Boolean) ? <span className="mt-1 block truncate text-[11px] font-medium text-emerald-700 dark:text-emerald-300">{secondary.filter(Boolean).join(' · ')}</span> : null}
         {Number(step.detail?.attempt || 1) > 1 ? <span className="mt-1 block text-[11px] font-medium text-amber-700 dark:text-amber-300">Attempt {step.detail?.attempt}</span> : null}
       </span>
       <span className="whitespace-nowrap pt-1 text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400">{executionStepDuration(step)}</span>

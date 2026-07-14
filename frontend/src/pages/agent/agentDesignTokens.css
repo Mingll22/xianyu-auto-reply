@@ -21,6 +21,16 @@
   color: #172033;
 }
 
+/* Light-theme acceptance uses AA contrast even for compact 10-12px metadata. */
+:root:not(.dark) .agent-surface .text-slate-500,
+:root:not(.dark) .agent-surface .text-slate-400 {
+  color: #475569;
+}
+
+:root:not(.dark) .agent-surface .text-emerald-600 {
+  color: #047857;
+}
+
 .dark .agent-surface {
   --agent-page: #0d1118;
   --agent-workspace: #111720;

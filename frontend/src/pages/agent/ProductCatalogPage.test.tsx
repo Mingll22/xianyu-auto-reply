@@ -11,13 +11,11 @@ describe('ProductCatalogPage safe native catalog surface', () => {
       </MemoryRouter>,
     )
     for (const label of [
-      '商品查询', '关键词', '分类', '品牌', 'SKU / usercode', '完整名称',
-      '分类文本', '更新时间', '排序', '包含子分类', '仅有库存',
-      '仅最近更新', '重置筛选', '上一页', '下一页',
+      '商品查询', '商品分类', '搜索分类', '搜索商品标题、品牌或型号',
+      '仅有库存', '排序', '高级筛选', '上一页', '下一页',
     ]) expect(markup).toContain(label)
-    expect(markup).toContain('价格与内部字段已隔离')
+    expect(markup).toContain('分类、搜索与 Agent 商品工具复用')
     expect(markup).not.toContain('<iframe')
-    expect(markup).toContain('不展示 raw JSON')
     expect(markup).not.toContain('<pre')
     expect(markup).not.toContain('成本价')
   })

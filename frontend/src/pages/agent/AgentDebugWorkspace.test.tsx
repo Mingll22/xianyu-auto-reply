@@ -40,8 +40,8 @@ describe('Agent debug workspace contracts', () => {
     expect(markup).not.toContain('进行中')
     expect(markup).not.toContain('已完成')
     expect(markup).not.toContain('用户作用域已确认')
-    expect(markup).toContain('运行环境已加载')
-    expect(markup).toContain('模型决策')
+    expect(markup).toContain('运行环境加载')
+    expect(markup).toContain('模型调用')
     expect(markup).not.toContain('Provider 决策')
     expect(markup).toContain('Attempt 2')
     expect(markup).toContain('provider_timeout')
@@ -62,7 +62,7 @@ describe('Agent debug workspace contracts', () => {
     }
     const markup = renderToStaticMarkup(<AgentExecutionStepDrawer step={step} onClose={() => undefined}/>)
 
-    expect(markup).toContain('失败与处置')
+    expect(markup).toContain('错误与处置')
     expect(markup).toContain('Attempt')
     expect(markup).toContain('Attempt 2')
     expect(markup).toContain('AR-0000002A')

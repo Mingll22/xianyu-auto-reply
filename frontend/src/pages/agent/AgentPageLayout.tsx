@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react'
-import { AlertCircle, CheckCircle2, ChevronRight, CircleDashed, ShieldAlert } from 'lucide-react'
+import { useId, useState, type ReactNode } from 'react'
+import { AlertCircle, CheckCircle2, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
 import './agentDesignTokens.css'
 
@@ -12,14 +12,24 @@ export function AgentPageShell({ children, workspace = false }: { children: Reac
   return <div className={`agent-surface ${workspace ? 'h-[calc(100vh-150px)] min-h-[620px] overflow-hidden' : 'min-h-[calc(100vh-150px)]'} w-full min-w-0 max-w-none space-y-4 rounded-[9px]`}>{children}</div>
 }
 
-export function AgentPageHeader({ title, description, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
+export function SectionHelp({ label, children }: { label: string; children: ReactNode }) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  return <span className="relative inline-flex shrink-0" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+    <button type="button" className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 dark:hover:bg-slate-800 dark:hover:text-slate-100" aria-label={label} aria-describedby={id} aria-expanded={open} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(value => !value)} onKeyDown={event => { if (event.key === 'Escape') { setOpen(false); event.currentTarget.blur() } }}>
+      <HelpCircle size={16} aria-hidden="true"/>
+    </button>
+    <span id={id} role="tooltip" className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} absolute left-1/2 top-full z-50 mt-2 w-max max-w-[min(360px,80vw)] -translate-x-1/2 rounded-lg bg-slate-950 px-3 py-2 text-left text-xs font-normal leading-5 text-white shadow-xl transition dark:bg-slate-100 dark:text-slate-950`}>{children}</span>
+  </span>
+}
+
+export function AgentPageHeader({ title, description, actions }: { title: string; description?: string; eyebrow?: string; actions?: ReactNode }) {
   return <header className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200/80 pb-4 dark:border-slate-700/80">
-    <div className="max-w-3xl">
+    <div className="min-w-0">
       <nav className="mb-1 flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400" aria-label="面包屑">
         <span>Agent 管理</span><ChevronRight size={12} aria-hidden="true"/><span className="text-emerald-700 dark:text-emerald-300" aria-current="page">{title}</span>
       </nav>
-      <h1 className="text-2xl font-semibold tracking-tight text-slate-950 dark:text-white">{title}</h1>
-      <p className="mt-1.5 text-sm leading-6 text-slate-600 dark:text-slate-300">{description}</p>
+      <div className="flex min-w-0 items-center gap-1.5"><h1 className="truncate text-2xl font-semibold tracking-tight text-slate-950 dark:text-white">{title}</h1>{description && <SectionHelp label={`${title}帮助`}>{description}</SectionHelp>}</div>
     </div>
     {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
   </header>
