@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import uuid
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -12,9 +14,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.services.agent_debug_fixture_manager import AgentDebugFixtureManager, DebugFixtureError
 from common.db.base_class import Base
 from common.models import (
-    AgentConversation, AgentDebugFixture, AgentDraftSendAttempt, AgentExecutionEvent,
+    AgentConversation, AgentConversationMessage, AgentDebugFixture, AgentDraftSendAttempt, AgentExecutionEvent,
     AgentProductSource, AgentReplyDraft, AgentRun, AgentUserSettings, User, UserRole, UserStatus,
 )
+from common.agent.runtime import AgentRunResult
 from common.services.agent_execution_events import ExecutionEventWriter
 from common.services.product_source_router import ProductSourceError, ProductSourceRouter
 
@@ -114,5 +117,139 @@ async def test_execution_event_restart_recovery_and_run_idempotency(db):
         with pytest.raises(IntegrityError):
             await session.flush()
         await session.rollback()
+        assert (await session.execute(select(func.count()).select_from(AgentReplyDraft))).scalar_one() == 0
+        assert (await session.execute(select(func.count()).select_from(AgentDraftSendAttempt))).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_session_management_pagination_and_rerun_linkage_remain_owner_scoped(db, monkeypatch):
+    from app.api.routes import agent as routes
+
+    owner = SimpleNamespace(id=92001)
+    other = SimpleNamespace(id=92002)
+    async with db() as session:
+        owner_conversations = []
+        for index in range(50):
+            session_id = str(uuid.uuid4())
+            conversation = AgentConversation(
+                conversation_key=f"debug:92001:{session_id}:", cookie_id="debug:92001",
+                chat_id=session_id, item_id="", status="active",
+            )
+            session.add(conversation)
+            await session.flush()
+            session.add(AgentConversationMessage(
+                conversation_id=conversation.id, source_message_id=f"debug:seed:{index}",
+                role="user", content=f"调试会话 {index}", message_type="text",
+            ))
+            owner_conversations.append(conversation)
+
+        other_session_id = str(uuid.uuid4())
+        other_conversation = AgentConversation(
+            conversation_key=f"debug:92002:{other_session_id}:", cookie_id="debug:92002",
+            chat_id=other_session_id, item_id="", status="active",
+        )
+        session.add(other_conversation)
+        await session.commit()
+
+        first_page = await routes.list_debug_sessions(page=1, page_size=30, query=None, status=None, archived=False, current=owner, session=session)
+        second_page = await routes.list_debug_sessions(page=2, page_size=30, query=None, status=None, archived=False, current=owner, session=session)
+        other_page = await routes.list_debug_sessions(page=1, page_size=30, query=None, status=None, archived=False, current=other, session=session)
+        assert first_page["total"] == 50
+        assert len(first_page["items"]) == 30
+        assert len(second_page["items"]) == 20
+        assert not ({item["session_id"] for item in first_page["items"]} & {item["session_id"] for item in second_page["items"]})
+        assert other_page["total"] == 1
+
+        renamed = owner_conversations[0]
+        rename_result = await routes.rename_debug_session(
+            uuid.UUID(renamed.chat_id), routes.DebugSessionRenamePayload(title=" 售前 问答 "),
+            current=owner, session=session,
+        )
+        assert rename_result["title"] == "售前 问答"
+        await routes.archive_debug_session(uuid.UUID(renamed.chat_id), current=owner, session=session)
+        active_page = await routes.list_debug_sessions(page=1, page_size=50, query=None, status=None, archived=False, current=owner, session=session)
+        archived_page = await routes.list_debug_sessions(page=1, page_size=50, query=None, status=None, archived=True, current=owner, session=session)
+        assert active_page["total"] == 49
+        assert archived_page["total"] == 1
+        assert archived_page["items"][0]["title"] == "售前 问答"
+
+        run_conversation = owner_conversations[1]
+        for index in range(99):
+            session.add(AgentRun(
+                conversation_id=run_conversation.id, source_message_id=f"debug:run:{index}",
+                idempotency_key=f"mysql:debug:run:{index}", status="generated",
+                run_source="debug_console", platform_user_id=92001, model="deepseek-chat",
+                credential_version=1,
+            ))
+        source_run = AgentRun(
+            conversation_id=run_conversation.id, source_message_id="debug:rerun-source",
+            idempotency_key="mysql:debug:rerun-source", status="provider_failed",
+            run_source="debug_console", platform_user_id=92001, model="deepseek-chat",
+            credential_version=1, error_code="provider_timeout",
+        )
+        session.add(source_run)
+        await session.flush()
+        session.add(AgentConversationMessage(
+            conversation_id=run_conversation.id, source_message_id=source_run.source_message_id,
+            role="user", content="请继续回答", message_type="text", agent_run_id=source_run.id,
+        ))
+        session.add_all([
+            AgentExecutionEvent(
+                platform_user_id=92001, run_id=source_run.id, debug_session_id=run_conversation.chat_id, sequence=index + 1,
+                event_type="request_received", phase="request", status="success",
+                safe_summary_json={"correlation_id": f"AR-{source_run.id:08X}", "index": index},
+            )
+            for index in range(300)
+        ])
+        await session.commit()
+
+        runs_page_one = await routes.get_debug_session_runs(uuid.UUID(run_conversation.chat_id), page=1, page_size=50, status=None, current=owner, session=session)
+        runs_page_two = await routes.get_debug_session_runs(uuid.UUID(run_conversation.chat_id), page=2, page_size=50, status=None, current=owner, session=session)
+        assert runs_page_one["total"] == 100
+        assert len(runs_page_one["items"]) == 50
+        assert len(runs_page_two["items"]) == 50
+        large_trace = await routes.get_debug_run_trace(source_run.id, current=owner, session=session)
+        assert len(large_trace["trace"]) == 300
+        assert all("raw_response" not in event["detail"] for event in large_trace["trace"])
+
+        class FakeResolver:
+            def __init__(self, _session): pass
+            async def resolve(self, _user_id, request_source):
+                assert request_source == "debug"
+                return SimpleNamespace()
+
+        class FakeRuntime:
+            def __init__(self, current_session): self.session = current_session
+            async def generate(self, **kwargs):
+                existing = (await self.session.execute(select(AgentRun).where(
+                    AgentRun.conversation_id == run_conversation.id,
+                    AgentRun.source_message_id == kwargs["source_message_id"],
+                ))).scalar_one_or_none()
+                if existing:
+                    return AgentRunResult(existing.id, existing.status, existing.final_reply)
+                rerun = AgentRun(
+                    conversation_id=run_conversation.id, source_message_id=kwargs["source_message_id"],
+                    idempotency_key=f"mysql:{kwargs['source_message_id']}", status="generated",
+                    run_source="debug_console", platform_user_id=92001, model="deepseek-chat",
+                    credential_version=1, final_reply="安全回答",
+                )
+                self.session.add(rerun)
+                await self.session.flush()
+                self.session.add(AgentConversationMessage(
+                    conversation_id=run_conversation.id, source_message_id=kwargs["source_message_id"],
+                    role="user", content=kwargs["content"], message_type="text", agent_run_id=rerun.id,
+                ))
+                return AgentRunResult(rerun.id, "generated", "安全回答")
+
+        monkeypatch.setattr(routes, "AgentUserConfigResolver", FakeResolver)
+        monkeypatch.setattr(routes, "AgentRuntime", FakeRuntime)
+        request = routes.DebugRerunPayload(request_id=uuid.uuid4())
+        rerun_result = await routes.rerun_debug_run(source_run.id, request, current=owner, session=session)
+        duplicate_result = await routes.rerun_debug_run(source_run.id, request, current=owner, session=session)
+        persisted = await session.get(AgentRun, rerun_result["run_id"])
+        assert rerun_result["source_run_id"] == source_run.id
+        assert duplicate_result["run_id"] == rerun_result["run_id"]
+        assert duplicate_result["duplicate"] is True
+        assert routes._rerun_source_run_id(persisted.source_message_id) == source_run.id
         assert (await session.execute(select(func.count()).select_from(AgentReplyDraft))).scalar_one() == 0
         assert (await session.execute(select(func.count()).select_from(AgentDraftSendAttempt))).scalar_one() == 0

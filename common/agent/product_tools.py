@@ -41,7 +41,7 @@ PRODUCT_FORBIDDEN_FIELDS = frozenset({
 _CANONICAL_FORBIDDEN_FIELDS = frozenset(
     re.sub(r"[^a-z0-9]+", "", field.casefold()) for field in PRODUCT_FORBIDDEN_FIELDS
 )
-_ERROR_CODES = ("product_not_configured", "product_unavailable", "product_timeout", "product_schema_invalid", "product_not_found", "product_stale", "invalid_cursor", "tool_argument_invalid", "tool_argument_grounding_failed", "tool_not_allowed", "source_not_configured", "source_disabled", "source_not_allowed", "source_ssrf_blocked", "source_timeout", "source_unavailable", "source_auth_failed", "source_response_too_large", "source_mapping_invalid")
+_ERROR_CODES = ("product_not_configured", "product_unavailable", "product_timeout", "product_schema_invalid", "product_not_found", "product_stale", "invalid_cursor", "tool_argument_invalid", "tool_argument_grounding_failed", "tool_not_allowed", "source_not_configured", "source_disabled", "source_not_allowed", "source_ssrf_blocked", "source_timeout", "source_unavailable", "source_auth_failed", "source_response_too_large", "source_schema_invalid", "source_mapping_invalid")
 _HISTORICAL_TOOL_ALIASES = {
     "list_categories": "product.list_categories",
     "list_product_categories": "product.list_categories",

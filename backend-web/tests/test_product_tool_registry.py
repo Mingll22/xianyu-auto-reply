@@ -116,6 +116,21 @@ async def test_unconfigured_disallowed_and_invalid_arguments_fail_closed():
 
 
 @pytest.mark.asyncio
+async def test_source_schema_failure_keeps_actionable_stable_error_code():
+    class SchemaInvalidService(_Service):
+        async def category_tree(self):
+            raise ProductIntelligenceError("source_schema_invalid")
+
+    result = await ProductToolRegistry.default().dispatch(
+        "product.list_categories", {}, allowed_tools={"product.list_categories"},
+        context=ProductToolContext(product_service=SchemaInvalidService(), product_configured=True, known_product_ids=set()),
+    )
+    assert result.success is False
+    assert result.error_code == "source_schema_invalid"
+    assert result.payload == {"error_code": "source_schema_invalid"}
+
+
+@pytest.mark.asyncio
 async def test_bff_search_maps_category_typeid_and_offset_without_duplicate_query(monkeypatch):
     service = ProductIntelligenceService(base_url="http://inventory.example")
     captured: dict[str, Any] = {}

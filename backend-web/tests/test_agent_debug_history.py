@@ -8,7 +8,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select
 from sqlalchemy.dialects import sqlite
 
-from app.api.routes.agent import _debug_conversation_conditions, _debug_title, _historical_trace_event, _safe_error, _safe_product_grounding
+from app.api.routes.agent import (
+    _debug_conversation_conditions,
+    _debug_run_item,
+    _debug_title,
+    _historical_trace_event,
+    _normalize_debug_session_title,
+    _rerun_source_run_id,
+    _safe_error,
+    _safe_product_grounding,
+)
 from common.agent.product_tools import safe_historical_debug_message_content
 from common.models import AgentConversation
 
@@ -17,6 +26,38 @@ def test_debug_history_title_normalizes_and_bounds_first_user_message():
     assert _debug_title("  Wilson\n网球拍  ") == "Wilson 网球拍"
     assert _debug_title(None) == "未命名调试会话"
     assert _debug_title("测" * 31) == f"{'测' * 30}…"
+
+
+def test_debug_session_rename_normalizes_product_text_and_rejects_empty_title():
+    assert _normalize_debug_session_title("  网球拍\n售前问答  ") == "网球拍 售前问答"
+    with __import__("pytest").raises(ValueError, match="debug_session_title_invalid"):
+        _normalize_debug_session_title(" \n ")
+
+
+def test_rerun_source_linkage_is_strict_and_positive():
+    assert _rerun_source_run_id("debug:rerun:42:request") == 42
+    assert _rerun_source_run_id("debug:rerun:0:request") is None
+    assert _rerun_source_run_id("debug:request") is None
+
+
+def test_debug_run_summary_exposes_actionable_safe_fields_only():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    started = datetime(2026, 7, 14, tzinfo=timezone.utc)
+    item = _debug_run_item(SimpleNamespace(
+        id=77, status="provider_failed", source_message_id="debug:rerun:42:request",
+        model="deepseek-chat", credential_version=3, provider_call_count=2, tool_call_count=0,
+        prompt_tokens=10, completion_tokens=0, total_tokens=10, final_reply=None,
+        error_code="provider_timeout", error_message_summary="safe", started_at=started,
+        finished_at=started + timedelta(milliseconds=125), created_at=started,
+    ))
+
+    assert item["source_run_id"] == 42
+    assert item["failure_phase"] == "provider_call"
+    assert item["retry_count"] == 1
+    assert item["elapsed_ms"] == 125
+    assert not {"authorization", "token", "raw_response", "reasoning_content"} & set(item)
 
 
 def test_historical_trace_keeps_only_safe_whitelisted_fields():
