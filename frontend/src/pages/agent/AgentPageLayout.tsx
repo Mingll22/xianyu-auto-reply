@@ -1,14 +1,15 @@
 import type { ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, CircleDashed, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
+import './agentDesignTokens.css'
 
 export const agentCardClass = 'rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm shadow-slate-950/[0.025] dark:border-slate-700/90 dark:bg-slate-800/80 dark:shadow-black/10'
 export const agentFieldClass = 'mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-600 dark:bg-slate-950/50 dark:text-slate-100 dark:disabled:bg-slate-800 dark:disabled:text-slate-400'
-export const agentPrimaryButtonClass = 'inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-emerald-950/15 transition hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:cursor-not-allowed disabled:opacity-60'
+export const agentPrimaryButtonClass = 'inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-emerald-950/15 transition hover:bg-emerald-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:cursor-not-allowed disabled:opacity-60'
 export const agentSecondaryButtonClass = 'inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-slate-500 dark:hover:bg-slate-700'
 
 export function AgentPageShell({ children, workspace = false }: { children: ReactNode; workspace?: boolean }) {
-  return <div className={`${workspace ? 'h-[calc(100vh-150px)] min-h-[620px]' : 'min-h-[calc(100vh-150px)]'} w-full min-w-0 max-w-none space-y-4`}>{children}</div>
+  return <div className={`agent-surface ${workspace ? 'h-[calc(100vh-150px)] min-h-[620px] overflow-hidden' : 'min-h-[calc(100vh-150px)]'} w-full min-w-0 max-w-none space-y-4 rounded-[9px]`}>{children}</div>
 }
 
 export function AgentPageHeader({ title, description, eyebrow, actions }: { title: string; description: string; eyebrow?: string; actions?: ReactNode }) {
@@ -30,15 +31,23 @@ export function AgentNotice({ error }: { error: string | null }) {
   return error ? <SafeErrorPanel title="暂时无法加载 Agent 信息" detail={error} /> : null
 }
 
-const statusText: Record<string, string> = { healthy: '健康', unavailable: '暂时不可用', degraded: '需要关注', unconfigured: '未配置', unknown: '未检测', disabled: '已停用', enabled: '已启用', generated: '成功', failed: '失败', queued: '排队中', running: '运行中' }
+const statusText: Record<string, string> = {
+  healthy: '健康', unavailable: '暂时不可用', degraded: '需要关注', unconfigured: '未配置', unknown: '未检测',
+  disabled: '已停用', enabled: '已启用', generated: '已生成', failed: '运行失败', queued: '排队中', running: '运行中',
+  in_progress: '运行中', provider_failed: '模型调用失败', tool_failed: '工具执行失败', validation_failed: '回复校验未通过', cancelled: '已取消',
+}
 
 export function AgentStatusTag({ value }: { value?: string | null }) {
   const normalized = value || 'unknown'
   const tone = normalized === 'healthy' || normalized === 'generated' || normalized === 'enabled'
     ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
+    : normalized === 'running' || normalized === 'in_progress' || normalized === 'queued'
+      ? 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900/70 dark:bg-sky-950/40 dark:text-sky-200'
     : normalized === 'disabled' || normalized === 'unconfigured' || normalized === 'unknown'
       ? 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-600 dark:bg-slate-700/70 dark:text-slate-200'
-      : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200'
+      : normalized === 'provider_failed' || normalized === 'tool_failed' || normalized === 'validation_failed' || normalized === 'failed'
+        ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/35 dark:text-rose-200'
+        : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200'
   return <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold ${tone}`}>{statusText[normalized] || normalized}</span>
 }
 

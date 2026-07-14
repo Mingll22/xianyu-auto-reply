@@ -322,7 +322,7 @@ export function Sidebar({ systemName = '闲鱼管理系统' }: SidebarProps) {
             <>
               {showLabel && (
                 <div className="pt-4 pb-2 px-3">
-                  <p className="text-xs font-medium text-slate-400 dark:text-gray-500 uppercase tracking-wider">
+                  <p className="text-xs font-medium text-slate-500 dark:text-gray-400 uppercase tracking-wider">
                     管理员
                   </p>
                 </div>

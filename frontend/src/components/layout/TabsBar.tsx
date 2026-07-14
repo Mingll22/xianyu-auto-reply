@@ -367,10 +367,12 @@ export function TabsBar() {
               <span className="text-xs sm:text-sm">{tab.title}</span>
               {tab.closable && (
                 <button
+                  type="button"
                   onClick={(e) => handleTabClose(e, tab.path)}
                   className="tab-close"
+                  aria-label={`关闭 ${tab.title} 标签`}
                 >
-                  <X className="w-3 h-3" />
+                  <X aria-hidden="true" className="w-3 h-3" />
                 </button>
               )}
             </div>

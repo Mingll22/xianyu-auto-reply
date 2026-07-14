@@ -1,0 +1,68 @@
+.agent-surface {
+  --agent-space-1: 4px;
+  --agent-space-2: 8px;
+  --agent-space-3: 12px;
+  --agent-space-4: 16px;
+  --agent-space-5: 20px;
+  --agent-space-6: 24px;
+  --agent-space-8: 32px;
+  --agent-radius-control: 7px;
+  --agent-radius-panel: 9px;
+  --agent-page: #f5f7fa;
+  --agent-workspace: #ffffff;
+  --agent-raised: #ffffff;
+  --agent-hover: #f2f5f8;
+  --agent-selected: #eaf8f1;
+  --agent-active: #d9f3e6;
+  --agent-error: #fff1f0;
+  --agent-warning: #fff8e6;
+  --agent-success: #edf9f3;
+  background: var(--agent-page);
+  color: #172033;
+}
+
+.dark .agent-surface {
+  --agent-page: #0d1118;
+  --agent-workspace: #111720;
+  --agent-raised: #171e29;
+  --agent-hover: #1b2431;
+  --agent-selected: #102b24;
+  --agent-active: #153a30;
+  --agent-error: #331b22;
+  --agent-warning: #332916;
+  --agent-success: #132b24;
+  color: #edf2f7;
+}
+
+.agent-workspace-grid {
+  display: grid;
+  min-height: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
+  border: 1px solid rgb(203 213 225 / .85);
+  border-radius: var(--agent-radius-panel);
+  background: var(--agent-workspace);
+}
+
+.dark .agent-workspace-grid { border-color: rgb(51 65 85 / .9); }
+
+.agent-panel { min-width: 0; min-height: 0; overflow: hidden; background: var(--agent-workspace); }
+.agent-panel-header { min-height: 48px; border-bottom: 1px solid rgb(226 232 240 / .9); background: var(--agent-raised); }
+.dark .agent-panel-header { border-color: rgb(51 65 85 / .8); }
+
+.agent-separator {
+  position: relative;
+  width: 7px;
+  cursor: col-resize;
+  border: 0;
+  border-left: 1px solid rgb(226 232 240 / .9);
+  border-right: 1px solid rgb(226 232 240 / .9);
+  background: var(--agent-page);
+}
+.agent-separator::after { content: ''; position: absolute; inset: 42% 2px; border-radius: 3px; background: rgb(148 163 184 / .7); }
+.agent-separator:hover, .agent-separator:focus-visible { background: var(--agent-active); outline: 2px solid rgb(16 185 129 / .35); outline-offset: -2px; }
+.dark .agent-separator { border-color: rgb(51 65 85 / .8); }
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-surface *, .agent-surface *::before, .agent-surface *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

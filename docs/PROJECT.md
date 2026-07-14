@@ -12,6 +12,7 @@
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session/Run、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。
+- Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠与轨迹筛选等 UI 偏好，不保存 Session、Run 或运行事实。
 
 ## 3. 当前范围与非目标
 
@@ -25,6 +26,7 @@
 - Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；参数与响应字段映射均由服务端白名单复验，认证只使用部署拥有的 opaque credential reference。
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
 - Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Provider decision、工具执行、final generation、输出校验及失败事件分别记录 phase、attempt、耗时、Token、安全错误码、retryable 与 correlation ID，reload 后可恢复。
+- Debug Session 支持 owner-scoped 重命名、稳定分页和逻辑归档；归档不删除审计历史。可重试失败支持创建独立新 Run，使用新 request ID 并保存 `source_run_id`，原 Run 与原始事件保持不可覆盖。
 - 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
 - development/test 可初始化当前用户隔离的轻量 Debug Fixture，覆盖安全商品成功、timeout、schema-invalid 和 upstream-500 场景；production 服务端硬拒绝，清理只恢复该用户先前的 source/tool 设置。
 - Agent 配置、商品源、Pricing、状态/日志和 Debug 子页统一采用全宽管理布局；Debug 使用三栏独立滚动的桌面工作台。

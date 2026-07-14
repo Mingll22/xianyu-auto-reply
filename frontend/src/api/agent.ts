@@ -207,11 +207,11 @@ export interface DebugTraceEvent {
   item_attached?: boolean
   allowed_tool_count?: number
 }
-export interface DebugSessionListItem { session_id:string; title:string; item_id:string|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
+export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
 export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
-export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
+export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; source_run_id:number|null; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; retry_count:number; failure_phase:string|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
 export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
-export interface DebugHistoricalTrace { run:{ id:number; status:string; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
+export interface DebugHistoricalTrace { run:{ id:number; status:string; source_run_id:number|null; model:string; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; total_tokens:number; retry_count:number; correlation_id:string; started_at:string|null; finished_at:string|null; elapsed_ms:number|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null }; trace:DebugTraceEvent[] }
 export interface DebugRunResult {
   session_id: string
   run_id: number | null
@@ -223,6 +223,7 @@ export interface DebugRunResult {
 }
 export interface DebugSession {
   session_id: string
+  archived: boolean
   item_id: string | null
   messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string }>
   page:number
@@ -290,9 +291,12 @@ export const runAgentDebug = (payload:{ session_id?:string; message:string; item
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
 export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').then(({ del }) => del<{ runs:number; events:number; provider_calls:number; tool_calls:number }>('/api/v1/admin/agent-debug/orphaned-traces'))
-export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
+export const listAgentDebugSessions = (params:{page?:number;page_size?:number;query?:string;status?:string;archived?:boolean}={}) => get<DebugSessionList>(`/api/v1/admin/agent-debug/sessions?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)
+export const renameAgentDebugSession = (sessionId:string, title:string) => put<{session_id:string;title:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/name`, { title })
+export const archiveAgentDebugSession = (sessionId:string) => post<{session_id:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/archive`, {})
+export const rerunAgentDebugRun = (runId:number, requestId:string) => post<DebugRunResult & {source_run_id:number}>(`/api/v1/admin/agent-debug/runs/${runId}/rerun`, { request_id: requestId })
 export const initializeAgentDebugFixture = (namespace:string) => post<DebugFixtureStatus>('/api/v1/admin/agent-debug/fixture/initialize', { namespace })
 export const getAgentDebugFixture = (namespace:string) => get<DebugFixtureStatus>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}`)
 export const setAgentDebugFixtureMode = (namespace:string, mode:DebugFixtureMode) => post<{namespace:string;mode:DebugFixtureMode}>(`/api/v1/admin/agent-debug/fixture/${encodeURIComponent(namespace)}/mode`, { mode })

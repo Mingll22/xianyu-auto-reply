@@ -1,5 +1,7 @@
-import { X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, Copy, X } from 'lucide-react'
 import type { DebugTraceEvent } from '@/api/agent'
+import { copyToClipboard } from '@/utils/clipboard'
 import { presentAgentError } from './agentErrorPresentation'
 import { executionStepDuration, executionStepTitle } from './agentExecutionSteps'
 
@@ -12,4 +14,52 @@ function ToolDetail({ step }: { step: DebugTraceEvent }) { const detail = step.d
 function ContextDetail({ step }: { step: DebugTraceEvent }) { const detail = step.detail || {}; return <dl><Field label="当前会话消息数量">{value(detail.history_message_count ?? detail.message_window_count)}</Field><Field label="历史 Run 数量">{value(detail.historical_run_count)}</Field><Field label="grounded evidence 数量">{value(detail.grounded_evidence_count)}</Field><Field label="可信商品 ID 数量">{value(detail.trusted_product_id_count)}</Field><Field label="是否截断">{value(detail.truncated)}</Field><Field label="截断原因">{value(detail.truncation_reason)}</Field><Field label="token 预算摘要">{value(detail.token_budget_summary ?? detail.token_budget)}</Field><Field label="配置版本">{value(detail.settings_version)}</Field><Field label="凭据版本">{value(detail.credential_version)}</Field><Field label="授权工具数">{value(detail.allowed_tool_count)}</Field><Field label="商品源 ID / 版本">{detail.source_id == null ? '未记录' : `${detail.source_id} / ${value(detail.source_version)}`}</Field><Field label="商品源配置 hash">{value(detail.source_hash)}</Field></dl> }
 function ValidationDetail({ step }: { step: DebugTraceEvent }) { const detail = step.detail || {}; return <dl><Field label="校验状态">{value(detail.status || step.status)}</Field><Field label="校验规则代码">{value(detail.validation_code)}</Field><Field label="纯文本校验">{value(detail.plain_text_check)}</Field><Field label="Markdown 校验">{value(detail.markdown_check)}</Field><Field label="商品数量限制">{value(detail.product_limit_check)}</Field><Field label="价格措辞校验">{value(detail.price_wording_check)}</Field><Field label="库存承诺校验">{value(detail.inventory_commitment_check)}</Field><Field label="内部字段泄漏校验">{value(detail.internal_field_leak_check)}</Field><Field label="触发 correction">{value(detail.correction_triggered)}</Field><Field label="correction 次数">{value(detail.correction_count)}</Field><Field label="建议">{value(detail.action)}</Field></dl> }
 
-export function AgentExecutionStepDrawer({ step, onClose }: { step: DebugTraceEvent | null; onClose: () => void }) { if (!step) return null; const kind = step.kind || step.type; const hasSafeErrorDetail = kind === 'provider_call' || kind === 'tool_call' || kind === 'output_validation'; return <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={`${executionStepTitle(step)}详情`}><button type="button" className="absolute inset-0 cursor-default bg-slate-950/30" onClick={onClose} aria-label="关闭步骤详情遮罩"/><aside className="relative flex h-full w-full max-w-[680px] flex-col bg-white shadow-2xl dark:bg-slate-950 sm:w-[540px] xl:w-[640px]"><header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800"><div><p className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">执行步骤详情</p><h2 className="mt-1 text-lg font-semibold text-slate-950 dark:text-white">{executionStepTitle(step)}</h2><p className="mt-1 text-sm text-slate-600 dark:text-slate-300">{step.status === 'success' ? '成功' : '失败'} · {executionStepDuration(step)}{step.phase ? ` · ${step.phase}` : ''}</p></div><button type="button" className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800" onClick={onClose} aria-label="关闭步骤详情"><X size={20}/></button></header><div className="min-h-0 flex-1 overflow-y-auto p-5">{step.phase_inferred && <p className="mb-4 rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-950 dark:border-sky-900/70 dark:bg-sky-950/25 dark:text-sky-100">此步骤的 phase 由历史顺序安全推断，未回写数据库。</p>}{kind === 'provider_call' && <ProviderDetail step={step}/>} {kind === 'tool_call' && <ToolDetail step={step}/>} {kind === 'context_build' && <ContextDetail step={step}/>} {kind === 'output_validation' && <ValidationDetail step={step}/>} {kind === 'run_result' && <dl><Field label="运行状态">{value(step.detail?.status || step.status)}</Field><Field label="运行来源">{value(step.detail?.run_source)}</Field></dl>}{hasSafeErrorDetail ? <SafeErrorDetail step={step}/> : <ErrorBlock step={step}/>}</div></aside></div> }
+export function AgentExecutionStepDrawer({ step, onClose }: { step: DebugTraceEvent | null; onClose: () => void }) {
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!step) return
+    closeRef.current?.focus()
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose, step])
+  if (!step) return null
+  const kind = step.kind || step.type
+  const hasSafeErrorDetail = kind === 'provider_call' || kind === 'tool_call' || kind === 'output_validation'
+  const error = presentAgentError(step.error_code, step.detail?.error || step.error)
+  const correlationId = step.detail?.correlation_id
+  const copyCorrelation = async () => {
+    if (!correlationId) return
+    setCopied(await copyToClipboard(correlationId))
+    window.setTimeout(() => setCopied(false), 1500)
+  }
+  return <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={`${executionStepTitle(step)}详情`}>
+    <button type="button" className="absolute inset-0 cursor-default bg-slate-950/35" onClick={onClose} aria-label="关闭步骤详情遮罩"/>
+    <aside className="relative flex h-full w-full max-w-[680px] flex-col bg-white shadow-2xl dark:bg-slate-950 sm:w-[560px] xl:w-[640px]">
+      <header className="flex items-start justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <div className="min-w-0"><p className="text-[11px] font-semibold tracking-[.1em] text-slate-500 uppercase dark:text-slate-400">执行事件 #{step.sequence}</p><h2 className="mt-1 truncate text-lg font-semibold text-slate-950 dark:text-white">{executionStepTitle(step)}</h2><p className="mt-1 text-sm text-slate-600 dark:text-slate-300">{step.status === 'success' ? '已完成' : step.status === 'running' ? '进行中' : '失败'} · {executionStepDuration(step)}</p></div>
+        <button ref={closeRef} type="button" className="rounded-[7px] p-2 text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:text-slate-300 dark:hover:bg-slate-800" onClick={onClose} aria-label="关闭步骤详情"><X size={20}/></button>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        <section aria-label="事件结论" className={`border-l-4 px-4 py-3 ${step.status === 'failed' ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/20' : step.status === 'running' ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/20' : 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/20'}`}>
+          <p className="text-sm font-semibold">{error?.message || step.summary}</p>
+          <p className="mt-1 text-sm leading-6 text-slate-700 dark:text-slate-200">{error?.safe_detail || step.summary}</p>
+          <dl className="mt-3 grid grid-cols-2 gap-x-4 text-sm">
+            <Field label="阶段">{value(step.phase || error?.stage)}</Field><Field label="尝试">{value(step.detail?.attempt)}</Field>
+            <Field label="是否可重试">{error?.retryable ?? step.retryable ? '是' : '否'}</Field><Field label="错误码"><span className="font-mono text-xs">{value(error?.code)}</span></Field>
+          </dl>
+          {error?.action && <p className="mt-3 text-sm"><span className="font-semibold">处理建议：</span>{error.action}</p>}
+          {correlationId && <div className="mt-3 flex items-center gap-2"><code className="text-xs">{correlationId}</code><button type="button" className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:text-emerald-300" onClick={() => void copyCorrelation()} aria-label="复制 correlation ID">{copied ? <Check size={13}/> : <Copy size={13}/>} {copied ? '已复制' : '复制'}</button></div>}
+        </section>
+        {step.phase_inferred && <p className="mt-4 border-l-2 border-sky-400 pl-3 text-sm text-sky-900 dark:text-sky-100">阶段由历史事件顺序安全推断，未回写数据库。</p>}
+        <section className="mt-5"><h3 className="text-sm font-semibold text-slate-900 dark:text-white">安全执行详情</h3><div className="mt-2">{kind === 'provider_call' && <ProviderDetail step={step}/>} {kind === 'tool_call' && <ToolDetail step={step}/>} {kind === 'context_build' && <ContextDetail step={step}/>} {kind === 'output_validation' && <ValidationDetail step={step}/>} {kind === 'run_result' && <dl><Field label="运行状态">{value(step.detail?.status || step.status)}</Field><Field label="运行来源">{value(step.detail?.run_source)}</Field></dl>}</div></section>
+        {hasSafeErrorDetail
+          ? <SafeErrorDetail step={step}/>
+          : <ErrorBlock step={step}/>
+        }
+        <details className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800"><summary className="cursor-pointer text-sm font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:text-slate-200">查看后端安全投影 JSON</summary><div className="mt-3 flex justify-end"><button type="button" className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300" onClick={() => void copyToClipboard(JSON.stringify(step.detail || {}, null, 2))}><Copy size={13}/>复制安全 JSON</button></div><pre className="mt-2 max-h-80 overflow-auto rounded-[7px] bg-slate-950 p-3 text-xs leading-5 text-slate-100">{JSON.stringify(step.detail || {}, null, 2)}</pre></details>
+      </div>
+    </aside>
+  </div>
+}

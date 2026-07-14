@@ -30,6 +30,8 @@
 - 历史 Tool Call 读取必须防御性降级，禁止历史字段穿透 Debug 页面。
 - Browser smoke 默认使用历史只读数据；当前任务明确授权时，只能创建隔离 Debug Session/Run，且不得创建 Draft、发送或调用非 Fixture 商品源。
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
+- Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
+- Debug 工作台的栏宽、折叠和轨迹筛选只可作为本地 UI 偏好持久化；Session、Run、执行状态和业务事实始终以服务端为准。
 
 ## 5. 受保护内容与高风险操作
 
