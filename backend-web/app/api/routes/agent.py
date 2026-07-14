@@ -31,7 +31,8 @@ from common.schemas.agent import (
 from common.schemas.common import ApiResponse
 from common.agent.prompts import PLATFORM_SAFETY_PROMPT, RECOMMENDED_BUSINESS_PROMPT
 from common.agent.product_tools import safe_historical_debug_message_content, safe_historical_product_projection
-from common.agent.runtime import AgentRuntime
+from common.agent.runtime import AgentRuntime, conversation_key
+from common.models.xy_catalog_item import XYCatalogItem
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
 from common.models import AgentConversation, AgentConversationMessage, PricingPolicySettings
 from pydantic import BaseModel, ConfigDict, Field
@@ -146,6 +147,11 @@ class DebugRunPayload(BaseModel):
 class DebugSessionRenamePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=1, max_length=80)
+
+
+class DebugSessionLinkedItemPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str | None = Field(default=None, max_length=64)
 
 
 class DebugRerunPayload(BaseModel):
@@ -604,6 +610,40 @@ def _safe_product_grounding(summary: object) -> tuple[str | None, list[dict]]:
     return (str(query)[:100] if isinstance(query, str) else None, safe)
 
 
+def _debug_linked_item(row: XYCatalogItem | None) -> dict | None:
+    return AgentRuntime._linked_item_snapshot(row)
+
+
+async def _owned_debug_item(session: AsyncSession, owner_id: int, item_id: str | None) -> XYCatalogItem | None:
+    value = str(item_id or "").strip()
+    if not value:
+        return None
+    row = (await session.execute(select(XYCatalogItem).where(
+        XYCatalogItem.owner_id == owner_id,
+        XYCatalogItem.item_id == value,
+    ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, "debug_linked_item_not_found")
+    return row
+
+
+@debug_router.get("/items")
+async def search_debug_items(
+    query: str | None = Query(None, max_length=100),
+    limit: int = Query(20, ge=1, le=50),
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    conditions = [XYCatalogItem.owner_id == current.id]
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        conditions.append(or_(XYCatalogItem.item_id.like(pattern), XYCatalogItem.title.like(pattern)))
+    rows = list((await session.execute(select(XYCatalogItem).where(*conditions).order_by(
+        XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc(),
+    ).limit(limit))).scalars())
+    return {"items": [_debug_linked_item(row) for row in rows]}
+
+
 @debug_router.get("/sessions")
 async def list_debug_sessions(
     page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=50), query: str | None = Query(None, max_length=100), status: str | None = Query(None, max_length=32), archived: bool = Query(False),
@@ -627,7 +667,15 @@ async def list_debug_sessions(
     statement = select(AgentConversation, renamed_title.label("renamed_title"), first_user.label("first_user"), last_message.label("last_message"), message_count.label("message_count"), run_count.label("run_count"), last_run_status.label("last_run_status"), last_active.label("last_active_at")).where(*conditions)
     total = (await session.execute(select(func.count()).select_from(AgentConversation).where(*conditions))).scalar_one()
     rows = (await session.execute(statement.order_by(last_active.desc(), AgentConversation.created_at.desc(), AgentConversation.id.desc()).offset((page - 1) * page_size).limit(page_size))).all()
-    return {"items": [{"session_id": row.AgentConversation.chat_id, "title": row.renamed_title or _debug_title(row.first_user), "archived": row.AgentConversation.status == "archived", "item_id": row.AgentConversation.item_id or None, "message_count": row.message_count, "run_count": row.run_count, "last_run_status": row.last_run_status, "last_message_preview": _debug_title(row.last_message), "last_active_at": row.last_active_at or row.AgentConversation.created_at, "created_at": row.AgentConversation.created_at} for row in rows], "page": page, "page_size": page_size, "total": total}
+    item_ids = {row.AgentConversation.item_id for row in rows if row.AgentConversation.item_id}
+    catalog_rows = list((await session.execute(select(XYCatalogItem).where(
+        XYCatalogItem.owner_id == current.id,
+        XYCatalogItem.item_id.in_(item_ids),
+    ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()))).scalars()) if item_ids else []
+    catalog_by_item = {}
+    for catalog in catalog_rows:
+        catalog_by_item.setdefault(catalog.item_id, catalog)
+    return {"items": [{"session_id": row.AgentConversation.chat_id, "title": row.renamed_title or _debug_title(row.first_user), "archived": row.AgentConversation.status == "archived", "item_id": row.AgentConversation.item_id or None, "linked_item": _debug_linked_item(catalog_by_item.get(row.AgentConversation.item_id)), "message_count": row.message_count, "run_count": row.run_count, "last_run_status": row.last_run_status, "last_message_preview": _debug_title(row.last_message), "last_active_at": row.last_active_at or row.AgentConversation.created_at, "created_at": row.AgentConversation.created_at} for row in rows], "page": page, "page_size": page_size, "total": total}
 
 
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
@@ -640,8 +688,12 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     calls = list((await session.execute(select(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == result.run_id).order_by(AgentProviderCallLog.id.asc()))).scalars())
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == result.run_id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
     events = list((await session.execute(select(AgentExecutionEvent).where(AgentExecutionEvent.run_id == result.run_id).order_by(AgentExecutionEvent.sequence.asc()))).scalars())
+    request_message = (await session.execute(select(AgentConversationMessage).where(
+        AgentConversationMessage.conversation_id == run.conversation_id,
+        AgentConversationMessage.source_message_id == run.source_message_id,
+    ).limit(1))).scalar_one_or_none()
     if events:
-        return build_persisted_execution_steps(events, _safe_error)
+        return build_persisted_execution_steps(events, _safe_error, run=run, request_message=request_message)
     return build_execution_steps(
         run, calls, tools, _safe_error,
         history_message_count=result.history_message_count,
@@ -654,6 +706,7 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
 async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
     session_id = str(payload.session_id or uuid.uuid4())
     item = payload.item_id or ""
+    await _owned_debug_item(session, current.id, item)
     existing = await _debug_conversation(session, current.id, session_id)
     if existing and existing.item_id != item:
         raise HTTPException(409, "同一调试会话不能混用不同商品")
@@ -675,7 +728,11 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
     total_messages = (await session.execute(select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE))).scalar_one()
     rows=list((await session.execute(message_query.order_by(AgentConversationMessage.created_at.desc(), AgentConversationMessage.id.desc()).offset((page - 1) * page_size).limit(page_size))).scalars())
     recent_runs=list((await session.execute(select(AgentRun).where(AgentRun.conversation_id==conversation.id).order_by(AgentRun.created_at.desc()).limit(6))).scalars())
-    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+    catalog = (await session.execute(select(XYCatalogItem).where(
+        XYCatalogItem.owner_id == current.id,
+        XYCatalogItem.item_id == conversation.item_id,
+    ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none() if conversation.item_id else None
+    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"linked_item":_debug_linked_item(catalog),"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
 
 
 @debug_router.get("/sessions/{session_id}/runs")
@@ -718,6 +775,37 @@ async def rename_debug_session(session_id: uuid.UUID, payload: DebugSessionRenam
         title_message.content = title
     await session.commit()
     return {"session_id": str(session_id), "title": title, "archived": conversation.status == "archived"}
+
+
+@debug_router.put("/sessions/{session_id}/linked-item")
+async def update_debug_session_linked_item(
+    session_id: uuid.UUID,
+    payload: DebugSessionLinkedItemPayload,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    conversation = await _debug_conversation(session, current.id, str(session_id))
+    if conversation is None:
+        raise HTTPException(404, "调试会话不存在")
+    if conversation.status == "archived":
+        raise HTTPException(409, "debug_session_archived")
+    linked = await _owned_debug_item(session, current.id, payload.item_id)
+    item_id = linked.item_id if linked else ""
+    next_key = conversation_key(conversation.cookie_id, conversation.chat_id, item_id)
+    conflict = (await session.execute(select(AgentConversation.id).where(
+        AgentConversation.conversation_key == next_key,
+        AgentConversation.id != conversation.id,
+    ).limit(1))).scalar_one_or_none()
+    if conflict is not None:
+        raise HTTPException(409, "debug_linked_item_conflict")
+    conversation.item_id = item_id
+    conversation.conversation_key = next_key
+    await session.commit()
+    return {
+        "session_id": conversation.chat_id,
+        "item_id": item_id or None,
+        "linked_item": _debug_linked_item(linked),
+    }
 
 
 @debug_router.post("/sessions/{session_id}/archive")
@@ -794,12 +882,19 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     tools = list((await session.execute(select(AgentToolCall).where(AgentToolCall.agent_run_id == run.id).order_by(AgentToolCall.sequence_no.asc()))).scalars())
     credential = providers[0] if providers else None
     events = list((await session.execute(select(AgentExecutionEvent).where(AgentExecutionEvent.run_id == run.id).order_by(AgentExecutionEvent.sequence.asc()))).scalars())
-    trace = build_persisted_execution_steps(events, _safe_error) if events else build_execution_steps(run, providers, tools, _safe_error)
+    request_message = (await session.execute(select(AgentConversationMessage).where(
+        AgentConversationMessage.conversation_id == run.conversation_id,
+        AgentConversationMessage.source_message_id == run.source_message_id,
+    ).limit(1))).scalar_one_or_none()
+    trace = build_persisted_execution_steps(events, _safe_error, run=run, request_message=request_message) if events else build_execution_steps(run, providers, tools, _safe_error)
     error = _safe_error(run.error_code)
     elapsed = round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None
     correlation_id = next((event.safe_summary_json.get("correlation_id") for event in events if isinstance(event.safe_summary_json, dict) and event.safe_summary_json.get("correlation_id")), f"AR-{run.id:08X}")
     retry_count = sum(1 for event in events if event.event_type.endswith("_started") and isinstance(event.safe_summary_json, dict) and int(event.safe_summary_json.get("attempt") or 1) > 1)
-    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"started_at":run.started_at,"finished_at":run.finished_at,"elapsed_ms":elapsed,"final_reply":safe_historical_debug_message_content("assistant", run.final_reply),"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
+    failed_step = next((step for step in reversed(trace) if step.get("status") == "failed"), None)
+    context_snapshot = run.context_snapshot_json if isinstance(run.context_snapshot_json, dict) else {}
+    source_snapshot = context_snapshot.get("product_source") if isinstance(context_snapshot.get("product_source"), dict) else {}
+    return {"run":{"id":run.id,"status":run.status,"source_run_id":_rerun_source_run_id(run.source_message_id),"model":run.model,"provider":credential.provider_preset if credential else None,"credential_name":credential.credential_name_snapshot if credential else None,"credential_version":run.credential_version,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"prompt_tokens":run.prompt_tokens,"completion_tokens":run.completion_tokens,"total_tokens":run.total_tokens,"retry_count":retry_count,"correlation_id":correlation_id,"product_source":f"Source #{source_snapshot.get('id')} · v{source_snapshot.get('version')}" if source_snapshot.get("id") is not None else None,"failure_step":failed_step.get("display_order") if failed_step else None,"failure_step_title":failed_step.get("title") if failed_step else None,"started_at":run.started_at,"finished_at":run.finished_at,"elapsed_ms":elapsed,"final_reply":safe_historical_debug_message_content("assistant", run.final_reply),"linked_item":context_snapshot.get("linked_item"),"error_code":(error or {}).get("code", run.error_code),"error":error,"error_message_summary":run.error_message_summary},"trace":trace}
 
 
 @debug_router.delete("/sessions/{session_id}",status_code=204)

@@ -27,6 +27,7 @@ _EVENT_TITLES = {
 _REQUEST_EVENTS = frozenset({
     "request_received", "user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected",
 })
+_ENVIRONMENT_EVENTS = frozenset({"user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected"})
 _TERMINAL_EVENTS = {"provider_decision_completed", "provider_decision_failed", "provider_final_completed", "provider_final_failed", "tool_completed", "tool_failed", "output_validation_completed", "output_validation_failed"}
 
 
@@ -59,9 +60,12 @@ class AgentExecutionTraceProjector:
         return "run_result"
 
     @staticmethod
-    def _pair_key(event_type: str, phase: str | None, summary: dict[str, Any]) -> tuple[str, str, str, str]:
+    def _pair_key(event_type: str, phase: str | None, summary: dict[str, Any]) -> tuple[str, str, str, str, str]:
+        if summary.get("span_id"):
+            return ("span", str(summary["span_id"]), "", "", "")
         family = event_type.rsplit("_", 1)[0]
-        return (family, phase or "", str(summary.get("attempt") or 1), str(summary.get("tool_name") or ""))
+        operation_index = summary.get("operation_index") or summary.get("provider_call_index") or ""
+        return (family, phase or "", str(summary.get("attempt") or 1), str(operation_index), str(summary.get("tool_name") or ""))
 
     @staticmethod
     def _title(event_type: str, phase: str | None, summary: dict[str, Any]) -> str:
@@ -76,7 +80,7 @@ class AgentExecutionTraceProjector:
                 "product.search_products": "商品搜索",
                 "product.get_product_detail": "商品详情查询",
             }.get(str(summary.get("tool_name") or ""), "商品工具调用")
-        if event_type.startswith("output_validation") or event_type == "validation_completed": return "回复安全校验"
+        if event_type.startswith("output_validation") or event_type == "validation_completed": return "回复安全复验" if phase == "output_revalidation" or int(summary.get("attempt") or 1) > 1 else "回复安全校验"
         if event_type == "final_answer_ready": return "最终回答就绪"
         if phase == "output_correction": return "回答修正生成"
         if phase == "final_generation": return "最终回答生成"
@@ -113,45 +117,172 @@ class AgentExecutionTraceProjector:
         })
         text = (error or {}).get("safe_detail")
         if not text:
-            if status == "running": text = "正在执行。"
+            if event_type == "request_received":
+                question = str(summary.get("user_message") or "")
+                text = f"收到 {len(question)} 个字符的咨询问题。" if question else "收到本轮咨询请求。"
+            elif event_type == "context_built" or summary.get("operation_kind") == "environment_load":
+                text = f"{summary.get('model') or '模型'} · {int(summary.get('allowed_tool_count') or 0)} 个授权工具"
+            elif status == "running": text = "操作仍在执行。"
             elif kind == "provider_call" and summary.get("tool_calls") and not summary.get("assistant_content"):
-                text = f"模型未返回文本，返回了 {len(summary['tool_calls'])} 个工具调用请求。"
+                tool_name = summary["tool_calls"][0].get("name") if isinstance(summary["tool_calls"][0], dict) else None
+                text = f"请求 {tool_name or '工具'}。"
+            elif kind == "provider_call" and summary.get("decision_type"):
+                text = str(summary.get("decision_type"))
+            elif kind == "tool_call":
+                text = f"{int(detail.get('result_count') or 0)} 条安全结果"
             elif kind == "output_validation" and summary.get("validation_code"):
-                text = f"校验未通过：{summary['validation_code']}"
-            else: text = "已完成。" if status == "success" else "执行未完成。"
+                text = str(summary["validation_code"])
+            elif kind == "output_validation":
+                text = "逐条安全规则通过。"
+            elif event_type == "final_answer_ready":
+                text = "候选回复已通过服务端安全校验。"
+            else: text = "操作成功。" if status == "success" else "操作失败。"
+        why = {
+            "request_received": "记录本轮调试实际收到的咨询问题，以及问题所针对的闲鱼商品。",
+            "environment_loaded": "在调用模型前，加载当前用户、商品、业务规则、会话历史和可用工具，形成该 Run 的实际执行环境。",
+            "tool_call": "模型需要查询真实库存商品，避免根据语言模型记忆猜测品牌、型号和库存。",
+            "output_validation": "在回复展示给用户前，验证商品事实、价格、内部信息和 Prompt 安全约束。",
+            "final_answer_ready": "服务端确认候选回复满足安全约束，允许在 Debug 中展示。",
+        }
+        if kind == "provider_call":
+            why_text = {
+                "decision": "判断是否需要调用商品工具，并选择下一项有证据的动作。",
+                "final_generation": "根据用户问题、会话上下文和工具事实生成面向用户的候选回复。",
+                "output_correction": "根据上一轮校验错误修正候选回复，不再次调用商品工具。",
+            }.get(str(phase or ""), "评估当前安全上下文并决定下一动作。")
+        else:
+            why_text = why.get(event_type) or why.get(kind) or "记录该串行操作的安全输入、处理结果和耗时。"
+        detail["why"] = why_text
+        flow_input = "服务端安全输入"
+        if event_type == "request_received":
+            flow_input = str(summary.get("user_message") or "咨询问题")
+        elif event_type == "environment_loaded":
+            flow_input = "当前用户、关联商品、配置、会话历史与授权能力"
+        elif kind == "provider_call":
+            flow_input = f"{len(summary.get('safe_history') or [])} 条安全消息 · {len(summary.get('tool_names') or [])} 个工具 schema"
+        elif kind == "tool_call":
+            arguments = _safe_tool_arguments(summary.get("arguments"))
+            flow_input = ", ".join(f"{key}={value}" for key, value in arguments.items()) or "已校验工具参数"
+        elif kind == "output_validation":
+            flow_input = f"候选回复 {len(str(summary.get('candidate_answer') or ''))} 字符"
+        detail["data_flow"] = {
+            "input": flow_input,
+            "process": self._title(str(_value(start, "event_type") or event_type), phase, summary),
+            "output": text,
+        }
+        duration_ms = _value(event, "latency_ms") or _value(start, "latency_ms")
+        if duration_ms is None and terminal is not None:
+            measured = _duration_ms(
+                _value(start, "started_at") or _value(start, "completed_at"),
+                _value(event, "completed_at") or _value(event, "started_at"),
+            )
+            duration_ms = measured if measured and measured > 0 else None
+        group = "request_context"
+        if kind in {"provider_call", "tool_call"} and phase not in {"final_generation", "output_correction"}:
+            group = "model_tools"
+        if kind in {"output_validation", "run_result"} or phase in {"final_generation", "output_correction", "output_revalidation"}:
+            group = "final_reply"
         return {
             "id": f"logical:{start_sequence}:{end_sequence}", "step_id": f"logical-step-{start_sequence}",
-            "sequence": 0, "display_order": 0, "group": "request_context", "kind": kind, "phase": phase,
+            "sequence": 0, "display_order": 0, "group": group, "kind": kind, "phase": phase,
             "phase_inferred": False, "title": self._title(str(_value(start, "event_type") or event_type), phase, summary),
             "status": status, "started_at": _value(start, "started_at") or _value(start, "completed_at"),
-            "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms") or _value(start, "latency_ms"),
+            "finished_at": _value(event, "completed_at"), "duration_ms": duration_ms,
             "retryable": bool(summary.get("retryable", (error or {}).get("retryable", False))),
             "summary": text, "detail_available": True, "detail": detail, "error": error, "error_code": (error or {}).get("code"),
             "event_sequence_start": start_sequence, "event_sequence_end": end_sequence,
         }
 
-    def project(self, events: list[object]) -> list[dict[str, Any]]:
-        pending: dict[tuple[str, str, str, str], object] = {}
+    def _environment_step(self, events: list[object]) -> dict[str, Any]:
+        first, last = events[0], events[-1]
+        merged: dict[str, Any] = {}
+        for event in events:
+            merged.update(self._summary(event))
+        synthetic = type("EnvironmentEvent", (), {
+            "run_id": _value(first, "run_id"),
+            "sequence": _value(last, "sequence"),
+            "event_type": "environment_loaded",
+            "phase": "environment_load",
+            "status": "success",
+            "safe_summary_json": {**merged, "operation_kind": "environment_load"},
+            "started_at": _value(first, "started_at") or _value(first, "completed_at"),
+            "completed_at": _value(last, "completed_at"),
+            "latency_ms": _duration_ms(_value(first, "started_at") or _value(first, "completed_at"), _value(last, "completed_at")),
+            "error_code": None,
+        })()
+        step = self._step(synthetic)
+        step.update({
+            "id": f"logical:{_value(first, 'sequence')}:{_value(last, 'sequence')}",
+            "step_id": f"logical-step-{_value(first, 'sequence')}",
+            "title": "运行环境已加载",
+            "kind": "context_build",
+            "group": "request_context",
+            "event_sequence_start": _value(first, "sequence"),
+            "event_sequence_end": _value(last, "sequence"),
+        })
+        step["detail"].update({
+            "event_type": "environment_loaded",
+            "event_sequence_start": _value(first, "sequence"),
+            "event_sequence_end": _value(last, "sequence"),
+            "raw_event_sequences": [_value(event, "sequence") for event in events],
+            "why": "在调用模型前，加载当前用户、商品、业务规则、会话历史和可用工具，形成该 Run 的实际执行环境。",
+        })
+        return step
+
+    def project(self, events: list[object], *, run: object | None = None, request_message: object | None = None) -> list[dict[str, Any]]:
+        pending: dict[tuple[str, str, str, str, str], list[object]] = {}
         steps: list[dict[str, Any]] = []
+        environment_events: list[object] = []
         for event in events:
             event_type = str(_value(event, "event_type") or "run_failed")
             summary = self._summary(event)
+            if event_type in _ENVIRONMENT_EVENTS:
+                environment_events.append(event)
+                continue
             if event_type.endswith("_started"):
-                pending[self._pair_key(event_type, _value(event, "phase"), summary)] = event
+                pending.setdefault(self._pair_key(event_type, _value(event, "phase"), summary), []).append(event)
                 continue
             if event_type in _TERMINAL_EVENTS:
                 key = self._pair_key(event_type, _value(event, "phase"), summary)
-                start = pending.pop(key, None)
+                candidates = pending.get(key, [])
+                start = candidates.pop(0) if candidates else None
+                if not candidates:
+                    pending.pop(key, None)
+                if start is None:
+                    family = event_type.rsplit("_", 1)[0]
+                    compatible = next((pending_key for pending_key, values in pending.items() if values and pending_key[0] == family and (pending_key[1] == (_value(event, "phase") or "") or family == "output_validation")), None)
+                    if compatible:
+                        start = pending[compatible].pop(0)
+                        if not pending[compatible]:
+                            pending.pop(compatible, None)
                 steps.append(self._step(start or event, event))
                 continue
             # run_failed only summarizes the already attached failed step.
             # It must never create a duplicate user-visible failure card.
-            if event_type == "run_failed":
-                if not any(step["status"] == "failed" for step in steps):
-                    steps.append(self._step(event))
+            if event_type in {"run_failed", "output_price_validation"}:
                 continue
             steps.append(self._step(event))
-        steps.extend(self._step(event) for event in pending.values())
+        if environment_events:
+            steps.append(self._environment_step(environment_events))
+        for values in pending.values():
+            steps.extend(self._step(event) for event in values)
+        context_snapshot = _value(run, "context_snapshot_json", {}) if run is not None else {}
+        linked_item = context_snapshot.get("linked_item") if isinstance(context_snapshot, dict) else None
+        request_text = _value(request_message, "content") if request_message is not None else None
+        for step in steps:
+            if step["detail"].get("event_type") == "request_received":
+                if run is not None:
+                    step["detail"].setdefault("run_id", _value(run, "id"))
+                    step["detail"].setdefault("request_id", _value(run, "source_message_id"))
+                    step["detail"].setdefault("session_id", context_snapshot.get("debug_session_id") if isinstance(context_snapshot, dict) else None)
+                    step["detail"].setdefault("received_at", step.get("started_at"))
+                if request_text and not step["detail"].get("user_message"):
+                    step["detail"]["user_message"] = str(request_text)
+                    step["summary"] = f"收到 {len(str(request_text))} 个字符的咨询问题。"
+                if linked_item and not step["detail"].get("linked_item"):
+                    step["detail"]["linked_item"] = linked_item
+            if step["detail"].get("event_type") == "environment_loaded" and linked_item and not step["detail"].get("linked_item"):
+                step["detail"]["linked_item"] = linked_item
         steps.sort(key=lambda step: (step["event_sequence_start"] or 0, step["event_sequence_end"] or 0))
         for display_order, step in enumerate(steps, 1):
             step["sequence"] = display_order
@@ -163,9 +294,9 @@ def _value(row: object, name: str, default: Any = None) -> Any:
     return getattr(row, name, default)
 
 
-def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None]) -> list[dict[str, Any]]:
+def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None], *, run: object | None = None, request_message: object | None = None) -> list[dict[str, Any]]:
     """Project persisted facts; legacy records use ``build_execution_steps``."""
-    return AgentExecutionTraceProjector(safe_error).project(events)
+    return AgentExecutionTraceProjector(safe_error).project(events, run=run, request_message=request_message)
 
 
 def _duration_ms(started_at: object, finished_at: object) -> int | None:

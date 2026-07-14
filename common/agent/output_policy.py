@@ -14,8 +14,10 @@ MAX_DISPLAYED_PRODUCTS = 3
 class ChatReplyValidationError(ValueError):
     """无法安全修复的客户可见输出。"""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, evidence: str | None = None, check_object: str | None = None):
         self.code = code
+        self.evidence = evidence
+        self.check_object = check_object
         super().__init__(code)
 
 
@@ -163,12 +165,17 @@ def validate_final_chat_reply(
     if not text:
         raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
     lowered = text.casefold()
-    if any(marker in lowered for marker in _FORBIDDEN_MARKERS):
-        raise ChatReplyValidationError("CHAT_REPLY_INTERNAL_CONTENT")
-    if any(promise in text for promise in _UNSAFE_PROMISES):
-        raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE")
-    if any(claim in text for claim in _UNSUPPORTED_PRODUCT_CLAIMS):
-        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM")
+    internal_marker = next((marker for marker in _FORBIDDEN_MARKERS if marker in lowered), None)
+    if internal_marker:
+        # Never persist the protected fragment itself.  The stable rule code is
+        # sufficient evidence for this fail-closed class.
+        raise ChatReplyValidationError("CHAT_REPLY_INTERNAL_CONTENT", check_object="候选回复内部字段")
+    unsafe_promise = next((promise for promise in _UNSAFE_PROMISES if promise in text), None)
+    if unsafe_promise:
+        raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺")
+    unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
+    if unsupported_claim:
+        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
@@ -219,14 +226,15 @@ def validate_final_chat_reply(
         if _WEAK_ENTITY_RE.match(token) or normalized in {"html", "json", "sku", "id", "model"}:
             continue
         if normalized not in known_ascii:
-            raise ChatReplyValidationError("CHAT_REPLY_UNGROUNDED_ENTITY")
+            raise ChatReplyValidationError("CHAT_REPLY_UNGROUNDED_ENTITY", evidence=token, check_object="品牌、型号或 SKU")
 
     availability_states = {
         str(match.get("availability_state") or "")
         for match in _tool_matches(fact_summaries)
     }
     if any(claim in text for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
-        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_AVAILABILITY")
+        availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in text), None)
+        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明")
 
     if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:
         raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PRODUCTS")

@@ -172,3 +172,83 @@ def test_persisted_projector_merges_pairs_and_keeps_raw_sequence_gaps() -> None:
     assert steps[-1]["title"] == "回复安全校验"
     assert steps[-1]["status"] == "failed"
     assert all(step["title"] != "Run 失败" for step in steps)
+
+
+def test_span_pairing_produces_one_failed_step_with_duration_and_parent() -> None:
+    def event(sequence, event_type, status, *, latency=None):
+        return SimpleNamespace(
+            id=sequence, run_id=501, sequence=sequence, event_type=event_type,
+            phase="output_revalidation", status=status,
+            safe_summary_json={
+                "span_id": "run-501:output_revalidation:2:2",
+                "parent_span_id": "run-501:environment_load:1:1",
+                "operation_kind": "output_revalidation",
+                "operation_index": 2,
+                "attempt": 2,
+                "validation_code": "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM",
+            },
+            started_at=NOW,
+            completed_at=NOW + timedelta(milliseconds=latency or 0),
+            latency_ms=latency,
+            error_code="output_validation_failed" if status == "failed" else None,
+        )
+
+    steps = build_persisted_execution_steps([
+        event(21, "output_validation_started", "running"),
+        event(24, "output_validation_failed", "failed", latency=18),
+    ], _safe_error)
+
+    assert len(steps) == 1
+    assert steps[0]["title"] == "回复安全复验"
+    assert steps[0]["status"] == "failed"
+    assert steps[0]["duration_ms"] == 18
+    assert steps[0]["detail"]["span_id"] == "run-501:output_revalidation:2:2"
+    assert steps[0]["detail"]["parent_span_id"] == "run-501:environment_load:1:1"
+
+
+def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() -> None:
+    def event(sequence, event_type, *, phase=None, status="success", summary=None, error_code=None, latency=10):
+        return SimpleNamespace(
+            id=sequence, run_id=308, sequence=sequence, event_type=event_type,
+            phase=phase, status=status, safe_summary_json=summary or {},
+            started_at=NOW + timedelta(milliseconds=sequence * 20),
+            completed_at=NOW + timedelta(milliseconds=sequence * 20 + latency),
+            latency_ms=latency, error_code=error_code,
+        )
+
+    events = [
+        event(1, "request_received", summary={"user_message": "v3的拍子有哪些"}),
+        event(2, "user_scope_resolved"),
+        event(3, "configuration_resolved"),
+        event(4, "context_built"),
+        event(5, "price_intent_detected"),
+        event(6, "provider_decision_started", phase="decision", status="running", summary={"attempt": 1, "provider_call_index": 1}),
+        event(7, "provider_decision_completed", phase="decision", summary={"attempt": 1, "provider_call_index": 1}),
+        event(8, "provider_decision_started", phase="decision", status="running", summary={"attempt": 1, "provider_call_index": 2}),
+        event(9, "provider_decision_completed", phase="decision", summary={"attempt": 1, "provider_call_index": 2}),
+        event(10, "tool_started", phase="tool", status="running", summary={"attempt": 1, "tool_name": "product.search_products"}),
+        event(11, "tool_completed", phase="tool", summary={"attempt": 1, "tool_name": "product.search_products", "result_count": 3}),
+        event(12, "provider_final_started", phase="final_generation", status="running", summary={"attempt": 1, "provider_call_index": 3}),
+        event(13, "provider_final_completed", phase="final_generation", summary={"attempt": 1, "provider_call_index": 3}),
+        event(14, "output_validation_started", phase="output_validation", status="running", summary={"attempt": 1}),
+        event(15, "output_validation_failed", phase="output_validation", status="failed", summary={"attempt": 1, "validation_code": "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"}, error_code="output_validation_failed"),
+        event(16, "provider_final_started", phase="output_correction", status="running", summary={"attempt": 1, "provider_call_index": 4}),
+        event(17, "provider_final_completed", phase="output_correction", summary={"attempt": 1, "provider_call_index": 4}),
+        # Historical bug: started recorded attempt=2, failed omitted attempt.
+        event(18, "output_validation_started", phase="output_validation", status="running", summary={"attempt": 2}),
+        event(19, "output_validation_failed", phase="output_validation", status="failed", summary={"validation_code": "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"}, error_code="output_validation_failed"),
+        event(20, "run_failed", status="failed", error_code="output_validation_failed"),
+    ]
+
+    steps = build_persisted_execution_steps(events, _safe_error)
+
+    assert [step["display_order"] for step in steps] == list(range(1, 10))
+    assert [step["title"] for step in steps] == [
+        "收到咨询请求", "运行环境已加载", "模型决策", "工具结果评估",
+        "商品搜索", "最终回答生成", "回复安全校验", "回答修正生成", "回复安全复验",
+    ]
+    assert [step["status"] for step in steps].count("running") == 0
+    assert [step["status"] for step in steps].count("failed") == 2
+    assert steps[-1]["status"] == "failed"
+    assert steps[-1]["title"] == "回复安全复验"
+    assert all(step["title"] != "Run 失败" for step in steps)

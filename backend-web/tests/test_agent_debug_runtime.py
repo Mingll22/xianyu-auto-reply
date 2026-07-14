@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent import runtime as runtime_module
-from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key, required_product_tool_for_message, search_query_is_grounded
+from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
 from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
@@ -73,6 +73,9 @@ def test_search_query_must_be_grounded_in_latest_user_message():
     assert search_query_is_grounded("Wilson 网球拍", "商品库里有 Wilson 品牌的网球拍吗？")
     assert search_query_is_grounded("V3", "V3的拍子有哪些？")
     assert not search_query_is_grounded("Wilson 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
+    linked_context = linked_item_search_grounding("这款适合谁？", {"title": "VGN V98 Pro 冰淇淋轴", "item_id": "1053784492565"})
+    assert search_query_is_grounded("VGN V98 Pro", linked_context)
+    assert not search_query_is_grounded("Wilson Clash", linked_context)
 
 
 class _Result:
@@ -131,6 +134,7 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     provider_credentials = []
     calls = [
         ({"tool_calls": [{"id": "tool-1", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, 200, None, utc_now(), 4),
+        ({"content": "已获得商品结果，可以生成回答。"}, {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}, 200, None, utc_now(), 3),
         ({"content": "## **有 Wilson 网球拍**\n\n- 具体情况请以人工确认结果为准。"}, {"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22}, 200, None, utc_now(), 5),
     ]
 
@@ -164,15 +168,15 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
 
     assert result.status == "generated"
     assert result.reply_text == "有 Wilson 网球拍\n\n1. 具体情况请以人工确认结果为准。"
-    assert result.provider_call_count == 2
+    assert result.provider_call_count == 3
     assert result.tool_call_count == 1
-    assert result.total_tokens == 34
+    assert result.total_tokens == 40
     assert result.item_attached is True
-    assert provider_credentials == [credential, credential]
+    assert provider_credentials == [credential, credential, credential]
     assert any(isinstance(value, AgentRun) and value.run_source == "debug_console" for value in session.added)
-    assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent"]
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "final_generation"]
-    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 1]
+    assert [value.request_type for value in session.added if isinstance(value, AgentProviderCallLog)] == ["debug_agent", "debug_agent", "debug_agent"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "decision", "final_generation"]
+    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 1, 1]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
     assert session.commit_calls == 1
 
@@ -183,6 +187,7 @@ async def test_transient_provider_failure_records_retry_phase(monkeypatch):
     runtime = AgentRuntime(session)
     calls = [
         ({}, {}, None, "PROVIDER_REQUEST_FAILED", utc_now(), 1),
+        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
         ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
     ]
 
@@ -201,9 +206,9 @@ async def test_transient_provider_failure_records_retry_phase(monkeypatch):
     )
 
     assert result.status == "draft_pending"
-    assert result.provider_call_count == 2
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "decision"]
-    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 2]
+    assert result.provider_call_count == 3
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "decision", "final_generation"]
+    assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 2, 1]
 
 
 @pytest.mark.asyncio
@@ -211,6 +216,7 @@ async def test_output_correction_phase_is_persisted(monkeypatch):
     session = _Session()
     runtime = AgentRuntime(session)
     calls = [
+        ({"content": "准备生成回答。"}, {}, 200, None, utc_now(), 1),
         ({"content": "保证有货，最低价给你。"}, {}, 200, None, utc_now(), 1),
         ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
     ]
@@ -227,7 +233,7 @@ async def test_output_correction_phase_is_persisted(monkeypatch):
     result = await runtime.generate(platform_user_id=9, cookie_id="debug:9", chat_id="correction", buyer_id=None, item_id="", source_message_id="debug:correction", content="帮我查一下", force=True)
 
     assert result.status == "draft_pending"
-    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "output_correction"]
+    assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "final_generation", "output_correction"]
 
 
 @pytest.mark.asyncio
@@ -412,7 +418,7 @@ async def test_second_invalid_candidate_fails_once_without_persisting_candidate_
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_requests = []
-    replies = ["我保证有货。", "最低价就是这个。"]
+    replies = ["准备生成回答。", "我保证有货。", "最低价就是这个。"]
 
     async def get_settings(_self): return settings
     async def resolve(_session, _settings): return credential, None
@@ -431,10 +437,10 @@ async def test_second_invalid_candidate_fails_once_without_persisting_candidate_
 
     assert result.status == "validation_failed"
     assert result.error_code == "output_validation_failed"
-    assert result.provider_call_count == 2
-    assert result.total_tokens == 10
-    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False]
-    assert "我保证有货。" not in "\n".join(str(message) for message in provider_requests[1][0])
+    assert result.provider_call_count == 3
+    assert result.total_tokens == 15
+    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False, False]
+    assert "我保证有货。" not in "\n".join(str(message) for message in provider_requests[2][0])
     assert not any(getattr(value, "role", None) == "assistant" for value in session.added)
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
 

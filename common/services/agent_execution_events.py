@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.models import AgentExecutionEvent
@@ -21,7 +22,46 @@ _SAFE_KEYS = frozenset({
     "assistant_content", "tool_calls", "finish_reason", "validation_rules",
     "correction_reason", "previous_candidate", "corrected_candidate", "candidate_answer", "debug_mode",
     "owner_isolation", "intent", "price_intent", "quote_requested", "context_hash",
+    # Stable operation identity.  These values are deliberately stored in the
+    # existing JSON projection so old databases need no destructive migration.
+    "span_id", "parent_span_id", "operation_kind", "operation_index",
+    # Debug data-flow snapshots.  They are built from server-side allowlists,
+    # never from raw Provider or inventory response objects.
+    "linked_item", "linked_item_snapshot_hash", "session_id", "request_id",
+    "business_prompt", "prompt_version", "platform_prompt_version",
+    "credential_health", "max_tool_rounds", "pricing_status",
+    "history_messages", "role_counts", "grounded_product_ids", "truncated",
+    "truncation_reason", "intent_details", "decision_type", "provider_request_id",
+    "validation_checks", "failure_fragment", "failure_evidence", "allow_correction",
+    "correction_instruction", "product_source_name", "source_version_hash",
 })
+
+_SPAN_TOKEN = re.compile(r"[^a-z0-9_.:-]+")
+
+
+def _span_token(value: object, fallback: str) -> str:
+    text = _SPAN_TOKEN.sub("-", str(value or "").strip().casefold()).strip("-")
+    return text[:80] or fallback
+
+
+def _operation_kind(event_type: str, phase: str | None) -> str:
+    if event_type == "request_received":
+        return "request"
+    if event_type in {"user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected"}:
+        return "environment_load"
+    if event_type.startswith("tool_"):
+        return "tool_execution"
+    if event_type.startswith("output_validation"):
+        return "output_revalidation" if phase == "output_revalidation" else "output_validation"
+    if event_type.startswith("provider_"):
+        return {
+            "decision": "provider_decision",
+            "final_generation": "provider_final_generation",
+            "output_correction": "correction_generation",
+        }.get(phase or "", "provider_call")
+    if event_type == "final_answer_ready":
+        return "final_answer_ready"
+    return _span_token(event_type, "run_event")
 
 
 def safe_event_summary(value: dict[str, Any] | None) -> dict[str, Any]:
@@ -60,7 +100,30 @@ class ExecutionEventWriter:
 
     async def emit(self, event_type: str, *, phase: str | None = None, status: str = "success", summary: dict[str, Any] | None = None, started_at: datetime | None = None, completed_at: datetime | None = None, latency_ms: int | None = None, error_code: str | None = None) -> None:
         self.sequence += 1
-        safe_summary = safe_event_summary({**(summary or {}), "correlation_id": self.correlation_id})
+        raw_summary = dict(summary or {})
+        operation_kind = str(raw_summary.get("operation_kind") or _operation_kind(event_type, phase))
+        attempt = max(1, int(raw_summary.get("attempt") or 1))
+        operation_index = max(1, int(
+            raw_summary.get("operation_index")
+            or raw_summary.get("provider_call_index")
+            or raw_summary.get("tool_call_index")
+            or attempt
+        ))
+        if operation_kind == "environment_load":
+            operation_index = 1
+        span_id = str(raw_summary.get("span_id") or f"run-{self.run_id}:{_span_token(operation_kind, 'operation')}:{operation_index}:{attempt}")
+        parent_span_id = raw_summary.get("parent_span_id")
+        if parent_span_id is None and operation_kind != "request":
+            parent_span_id = f"run-{self.run_id}:request:1:1"
+        safe_summary = safe_event_summary({
+            **raw_summary,
+            "correlation_id": self.correlation_id,
+            "span_id": span_id,
+            "parent_span_id": parent_span_id,
+            "operation_kind": operation_kind,
+            "operation_index": operation_index,
+            "attempt": attempt,
+        })
         self.session.add(AgentExecutionEvent(
             platform_user_id=self.platform_user_id, run_id=self.run_id, debug_session_id=self.debug_session_id,
             sequence=self.sequence, event_type=event_type, phase=phase, status=status,

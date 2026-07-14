@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from common.models import (
     AgentConversation, AgentConversationMessage, AgentDebugFixture, AgentDraftSendAttempt, AgentExecutionEvent,
     AgentProductSource, AgentReplyDraft, AgentRun, AgentUserSettings, User, UserRole, UserStatus,
 )
+from common.models.xy_catalog_item import XYCatalogItem
 from common.agent.runtime import AgentRunResult
 from common.services.agent_execution_events import ExecutionEventWriter
 from common.services.product_source_router import ProductSourceError, ProductSourceRouter
@@ -34,7 +36,7 @@ async def db(monkeypatch):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     async with maker() as session:
-        for model in (AgentExecutionEvent, AgentDraftSendAttempt, AgentReplyDraft, AgentRun, AgentConversation, AgentDebugFixture, AgentProductSource, AgentUserSettings):
+        for model in (AgentExecutionEvent, AgentDraftSendAttempt, AgentReplyDraft, AgentRun, AgentConversation, AgentDebugFixture, AgentProductSource, AgentUserSettings, XYCatalogItem):
             await session.execute(delete(model))
         await session.execute(delete(User).where(User.id.in_((92001, 92002))))
         session.add_all([
@@ -117,6 +119,61 @@ async def test_execution_event_restart_recovery_and_run_idempotency(db):
         with pytest.raises(IntegrityError):
             await session.flush()
         await session.rollback()
+        assert (await session.execute(select(func.count()).select_from(AgentReplyDraft))).scalar_one() == 0
+        assert (await session.execute(select(func.count()).select_from(AgentDraftSendAttempt))).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_debug_session_linked_item_is_owner_scoped_and_run_snapshot_survives_unlink(db):
+    from app.api.routes import agent as routes
+    from fastapi import HTTPException
+
+    owner = SimpleNamespace(id=92001)
+    now = datetime.now(timezone.utc)
+    session_id = str(uuid.uuid4())
+    async with db() as session:
+        session.add_all([
+            XYCatalogItem(owner_id=92001, account_pk=1, item_id="xy-owner-item", title="Owner Wilson 网球拍", price=None, ai_prompt=None, is_polished=False, metadata_json={"status": "在售", "product_id": "inventory-1"}, created_at=now, updated_at=now),
+            XYCatalogItem(owner_id=92002, account_pk=2, item_id="xy-other-item", title="Other 商品", price=None, ai_prompt=None, is_polished=False, metadata_json={"status": "在售"}, created_at=now, updated_at=now),
+        ])
+        conversation = AgentConversation(
+            conversation_key=f"debug:92001:{session_id}:", cookie_id="debug:92001",
+            chat_id=session_id, item_id="", status="active",
+        )
+        session.add(conversation)
+        await session.commit()
+
+        found = await routes.search_debug_items(query="Wilson", limit=20, current=owner, session=session)
+        assert [item["item_id"] for item in found["items"]] == ["xy-owner-item"]
+        linked = await routes.update_debug_session_linked_item(
+            uuid.UUID(session_id), routes.DebugSessionLinkedItemPayload(item_id="xy-owner-item"),
+            current=owner, session=session,
+        )
+        assert linked["linked_item"]["linked_product_id"] == "inventory-1"
+
+        with pytest.raises(HTTPException) as exc:
+            await routes.update_debug_session_linked_item(
+                uuid.UUID(session_id), routes.DebugSessionLinkedItemPayload(item_id="xy-other-item"),
+                current=owner, session=session,
+            )
+        assert exc.value.status_code == 404
+
+        snapshot = linked["linked_item"]
+        run = AgentRun(
+            conversation_id=conversation.id, source_message_id="debug:linked-item",
+            idempotency_key="mysql:debug:linked-item", status="generated",
+            run_source="debug_console", platform_user_id=92001, model="deepseek-chat",
+            credential_version=1, context_snapshot_json={"debug_session_id": session_id, "linked_item": snapshot},
+        )
+        session.add(run)
+        await session.commit()
+        await routes.update_debug_session_linked_item(
+            uuid.UUID(session_id), routes.DebugSessionLinkedItemPayload(item_id=None),
+            current=owner, session=session,
+        )
+        await session.refresh(run)
+        assert run.context_snapshot_json["linked_item"]["item_id"] == "xy-owner-item"
+        assert run.context_snapshot_json["linked_item"]["snapshot_hash"] == snapshot["snapshot_hash"]
         assert (await session.execute(select(func.count()).select_from(AgentReplyDraft))).scalar_one() == 0
         assert (await session.execute(select(func.count()).select_from(AgentDraftSendAttempt))).scalar_one() == 0
 

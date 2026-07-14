@@ -46,7 +46,15 @@ async def test_execution_writer_adds_reload_stable_correlation_id_without_sensit
 
     event = session.added[0]
     assert isinstance(event, AgentExecutionEvent)
-    assert event.safe_summary_json == {"attempt": 1, "model": "deepseek-chat", "correlation_id": "AR-0000002A"}
+    assert event.safe_summary_json == {
+        "attempt": 1,
+        "model": "deepseek-chat",
+        "correlation_id": "AR-0000002A",
+        "span_id": "run-42:provider_decision:1:1",
+        "parent_span_id": "run-42:request:1:1",
+        "operation_kind": "provider_decision",
+        "operation_index": 1,
+    }
     assert "hidden" not in repr(event.safe_summary_json)
 
 
@@ -70,6 +78,24 @@ def test_persisted_event_projection_keeps_in_flight_start_running():
     event = SimpleNamespace(id=1, run_id=42, sequence=1, event_type="provider_decision_started", phase="decision", status="running", safe_summary_json={"attempt": 1}, error_code=None, started_at=None, completed_at=None, latency_ms=None)
 
     assert build_persisted_execution_steps([event], _safe_error)[0]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_execution_writer_reuses_span_for_one_operation_and_separates_correction():
+    session = _Session()
+    writer = ExecutionEventWriter(session, platform_user_id=7, run_id=42, debug_session_id="session", config_snapshot_hash=None, context_hash=None)
+    await writer.emit("output_validation_started", phase="output_validation", status="running", summary={"attempt": 1, "operation_index": 1})
+    await writer.emit("output_validation_failed", phase="output_validation", status="failed", summary={"attempt": 1, "operation_index": 1}, error_code="output_validation_failed")
+    await writer.emit("provider_final_started", phase="output_correction", status="running", summary={"attempt": 1, "operation_index": 2})
+    await writer.emit("provider_final_completed", phase="output_correction", status="success", summary={"attempt": 1, "operation_index": 2})
+
+    summaries = [event.safe_summary_json for event in session.added]
+    assert summaries[0]["span_id"] == summaries[1]["span_id"]
+    assert summaries[2]["span_id"] == summaries[3]["span_id"]
+    assert summaries[0]["span_id"] != summaries[2]["span_id"]
+    assert summaries[0]["operation_kind"] == "output_validation"
+    assert summaries[2]["operation_kind"] == "correction_generation"
+    assert all(summary["parent_span_id"] == "run-42:request:1:1" for summary in summaries)
 
 
 def test_provider_error_classifier_uses_specific_safe_codes():
