@@ -13,11 +13,13 @@
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session/Run、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠与轨迹筛选等 UI 偏好，不保存 Session、Run 或运行事实。
-- Agent 导航按“配置”（Agent 概览、Agent 配置）和“运行”（Agent 调试、运行记录）组织，沿用既有路由并统一 Sidebar、标题、面包屑和浏览器页签术语。
+- Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为独立路由，旧配置 URL 保留兼容重定向。
 
 ## 3. 当前范围与非目标
 
 当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、受保护价格映射、用户级定价策略、确定性 Quote Guard、ContextEnvelope 和 Debug 安全执行轨迹。
+
+当前用户已通过正常管理 API/UI 接入本机开发环境的真实库存商品服务，并将三个 `product.*` 工具授权给真实 DeepSeek Debug Runtime。开发例外只允许 `host.docker.internal:18080` 这一精确 host:port；production 继续 fail-closed。原生商品查询页与 Agent 工具共用 active Product Source、Router、Mapping Adapter 和安全 DTO。
 
 非目标包括自动启用 Product Intelligence、真实闲鱼发送和自动回复；本阶段只把统一 Quote Guard 接入 Draft 确认边界，不执行发送。
 
@@ -38,10 +40,12 @@
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
+- 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
+- Agent 商品配置已拆为模型与凭据、回复策略、商品数据源、商品查询、价格策略五个独立页面；Agent 概览作为监督式问答就绪中心展示 Credential、Prompt、商品源测试、工具授权、价格和 Debug 状态。
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B Product Source、PricingPolicyEngine、Quote-bound reply/draft 与商业产品级稳定入口的 Debug workspace。Debug 继续保持不创建 Draft、不进入发送路径；DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成，本次调试台收尾不代表发送闭环或阶段关闭。
+当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源和三个 `product.*` 工具完成 grounded 问答。库存响应没有可确认语义的公开销售价，且没有用户确认的利润参数，因此 Pricing Policy 保持 disabled、`pricing.propose_quote` 未授权，自动报价状态为待业务参数确认。Debug 继续保持不创建 Draft、不进入发送路径；DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成，本次收口不代表发送闭环或阶段关闭。
 
 ## 6. 关键工程约束
 
