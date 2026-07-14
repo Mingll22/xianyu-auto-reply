@@ -34,6 +34,8 @@
 - 商品查询页和三个 `product.*` 工具必须复用当前用户的 active Product Source、`ProductSourceRouter`、安全 Mapping Adapter 与 owner scope；不得形成第二套字段语义或直接嵌入外部库存页面。
 - Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
 - Debug 工作台的栏宽、折叠和轨迹筛选只可作为本地 UI 偏好持久化；Session、Run、执行状态和业务事实始终以服务端为准。
+- `xy_agent_execution_events.sequence` 是不可变底层审计顺序；`attempt` 是同一 phase 的调用尝试；`AgentExecutionTraceProjector` 的连续逻辑 Step 是唯一 UI 步骤编号。Timeline 固定为“请求与上下文”“模型决策与工具执行”“最终回复”，失败附着在实际失败 Step，不得创建重复的失败根因组。
+- Provider 与工具步骤只可展示 Event allowlist 生成的安全输入/输出投影；禁止 reasoning_content、完整平台系统 Prompt、Credential、Authorization、Cookie、raw response、成本或受保护价格。Debug 始终不创建 Draft、不发送。
 - Debug 列表保持服务端分页，Execution Timeline 采用分段渲染；页面隐藏时降低轮询频率，恢复前台后主动刷新，已完成 Run 不持续高频轮询。
 - Screenshot MCP 卡死属于验收工具限制，不得归因于产品能力；可用 DOM snapshot、布局测量、Performance、Console、Network 与 accessibility 证据补充，但不得把 snapshot 声称为截图。
 

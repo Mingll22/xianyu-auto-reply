@@ -23,9 +23,10 @@ describe('commercial execution timeline', () => {
     expect(filterExecutionSteps(events, 'all', 'AR-1')).toHaveLength(1)
   })
 
-  it('groups the root failure before the final follow-up failure', () => {
-    const failure = groupExecutionSteps(mergeExecutionSteps(events)).get('failure') || []
-    expect(failure.map(step => step.sequence)).toEqual([3, 4])
+  it('attaches failures to their business group without a failure-root group', () => {
+    const grouped = groupExecutionSteps(mergeExecutionSteps(events))
+    expect(grouped.get('execution')?.map(step => step.sequence)).toEqual([1, 3])
+    expect(grouped.get('final')?.map(step => step.sequence)).toEqual([4])
   })
 
   it('filters a 300-event persisted trace without dropping safe identifiers', () => {

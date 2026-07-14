@@ -172,10 +172,16 @@ export interface DebugStepDetail {
   history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
   plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number; validation_code?: string | null
   error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null; event_type?: string | null; correlation_id?: string | null
+  user_message?: string; safe_history?: Array<{role:string;content:string}>; tool_names?: string[]; tool_schema_summary?: string; system_prompt_hash?: string; temperature?: number; max_tokens?: number; tool_choice?: string; timeout_seconds?: number
+  assistant_content?: string; tool_calls?: Array<{name:string;arguments:Record<string, string|number|boolean>}>; candidate_answer?: string; validation_rules?: Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';error_code?:string}>; correction_reason?: string; owner_isolation?: string; debug_mode?: boolean; price_intent?: boolean; quote_requested?: boolean
+  validation?: string; context_hash?: string; event_sequence_start?: number; event_sequence_end?: number; raw_event_sequences?: number[]
 }
 export interface DebugTraceEvent {
   id?: string
   sequence: number
+  step_id?: string
+  display_order?: number
+  group?: 'request_context' | 'model_tools' | 'final_reply'
   kind?: DebugStepKind
   type?: DebugStepKind | 'context_built' | 'run_completed'
   phase?: string | null
@@ -191,6 +197,8 @@ export interface DebugTraceEvent {
   retryable?: boolean
   detail_available?: boolean
   detail?: DebugStepDetail
+  event_sequence_start?: number
+  event_sequence_end?: number
   provider_call_index?: number
   model?: string
   finish_reason?: string

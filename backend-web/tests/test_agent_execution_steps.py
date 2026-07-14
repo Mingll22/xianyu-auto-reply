@@ -8,7 +8,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.api.routes.agent import _safe_error
-from app.services.agent_execution_steps import build_execution_steps
+from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
 
 NOW = datetime(2026, 7, 12, tzinfo=timezone.utc)
@@ -151,3 +151,24 @@ def test_validation_failure_keeps_unknown_safe_error_on_validation_step():
     validation_step = next(step for step in steps if step["kind"] == "output_validation")
     assert validation_step["error"]["code"] == "chat_reply_unsafe_promise"
     assert validation_step["detail"]["error"]["message"] == "Agent 运行失败"
+
+
+def test_persisted_projector_merges_pairs_and_keeps_raw_sequence_gaps() -> None:
+    def event(sequence, event_type, *, phase=None, status="success", summary=None, error_code=None):
+        return SimpleNamespace(id=sequence, run_id=308, sequence=sequence, event_type=event_type, phase=phase, status=status, safe_summary_json=summary or {}, started_at=NOW, completed_at=NOW, latency_ms=12, error_code=error_code)
+
+    events = [
+        event(1, "request_received"), event(2, "user_scope_resolved"),
+        event(4, "provider_decision_started", phase="decision", status="running", summary={"attempt": 1, "provider_call_index": 1}),
+        event(6, "provider_decision_completed", phase="decision", summary={"attempt": 1, "provider_call_index": 1}),
+        event(8, "output_validation_started", phase="output_validation", status="running", summary={"attempt": 1}),
+        event(10, "output_validation_failed", phase="output_validation", status="failed", summary={"attempt": 1, "validation_code": "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"}, error_code="output_validation_failed"),
+        event(11, "run_failed", status="failed", error_code="output_validation_failed"),
+    ]
+
+    steps = build_persisted_execution_steps(events, _safe_error)
+    assert [step["display_order"] for step in steps] == [1, 2, 3, 4]
+    assert [(step["event_sequence_start"], step["event_sequence_end"]) for step in steps] == [(1, 1), (2, 2), (4, 6), (8, 10)]
+    assert steps[-1]["title"] == "回复安全校验"
+    assert steps[-1]["status"] == "failed"
+    assert all(step["title"] != "Run 失败" for step in steps)

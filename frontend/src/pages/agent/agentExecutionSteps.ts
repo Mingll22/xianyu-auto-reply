@@ -20,5 +20,5 @@ export function executionStepTitle(step: Pick<DebugTraceEvent, 'kind' | 'type' |
 
 export function executionStepDuration(step: Pick<DebugTraceEvent, 'duration_ms' | 'latency_ms'>) {
   const duration = step.duration_ms ?? step.latency_ms
-  return duration == null ? '未记录' : `${duration} ms`
+  return duration == null ? '—' : `${duration} ms`
 }

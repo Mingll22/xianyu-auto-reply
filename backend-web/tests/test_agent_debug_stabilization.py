@@ -57,11 +57,13 @@ def test_persisted_event_projection_resolves_started_event_after_terminal_event(
     ]
     steps = build_persisted_execution_steps(events, _safe_error)
 
-    assert [step["status"] for step in steps] == ["success", "failed"]
-    assert steps[1]["title"] == "Provider 决策失败"
-    assert steps[1]["retryable"] is True
-    assert steps[1]["detail"]["attempt"] == 1
-    assert steps[1]["detail"]["correlation_id"] == "AR-0000002A"
+    assert [step["status"] for step in steps] == ["failed"]
+    assert steps[0]["event_sequence_start"] == 1
+    assert steps[0]["event_sequence_end"] == 2
+    assert steps[0]["title"] == "模型决策"
+    assert steps[0]["retryable"] is True
+    assert steps[0]["detail"]["attempt"] == 1
+    assert steps[0]["detail"]["correlation_id"] == "AR-0000002A"
 
 
 def test_persisted_event_projection_keeps_in_flight_start_running():

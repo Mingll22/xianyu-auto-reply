@@ -14,12 +14,32 @@ _SAFE_KEYS = frozenset({
     "validation", "validation_code", "final_answer_length", "error", "run_source", "quote_id",
     "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code",
     "correlation_id", "retryable",
+    # Debug-only observability projections. These fields are intentionally
+    # allowlisted by name and populated from already parsed values only.
+    "user_message", "safe_history", "tool_names", "tool_schema_summary",
+    "system_prompt_hash", "temperature", "max_tokens", "tool_choice", "timeout_seconds",
+    "assistant_content", "tool_calls", "finish_reason", "validation_rules",
+    "correction_reason", "previous_candidate", "corrected_candidate", "candidate_answer", "debug_mode",
+    "owner_isolation", "intent", "price_intent", "quote_requested", "context_hash",
 })
 
 
 def safe_event_summary(value: dict[str, Any] | None) -> dict[str, Any]:
     raw = value or {}
     output = {key: raw[key] for key in raw if key in _SAFE_KEYS}
+    # Stored JSON must remain a projection, never a pass-through container for
+    # a Provider payload.  Drop forbidden nested keys recursively as a second
+    # line of defence against future call sites.
+    forbidden = {"reasoning_content", "authorization", "cookie", "api_key", "raw_response", "raw_json", "system_prompt", "cost_price", "reference_price"}
+    def sanitize(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {str(key): sanitize(value) for key, value in item.items() if str(key).casefold() not in forbidden}
+        if isinstance(item, list):
+            return [sanitize(entry) for entry in item[:20]]
+        if isinstance(item, str):
+            return item[:4000]
+        return item if isinstance(item, (int, float, bool)) or item is None else str(item)[:4000]
+    output = {key: sanitize(value) for key, value in output.items()}
     # Do not accidentally accept nested raw response/prompt/reasoning keys.
     return output
 

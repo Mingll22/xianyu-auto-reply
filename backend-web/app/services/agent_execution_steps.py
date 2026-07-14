@@ -24,57 +24,148 @@ _EVENT_TITLES = {
 }
 
 
+_REQUEST_EVENTS = frozenset({
+    "request_received", "user_scope_resolved", "configuration_resolved", "context_built", "price_intent_detected",
+})
+_TERMINAL_EVENTS = {"provider_decision_completed", "provider_decision_failed", "provider_final_completed", "provider_final_failed", "tool_completed", "tool_failed", "output_validation_completed", "output_validation_failed"}
+
+
+class AgentExecutionTraceProjector:
+    """Turn append-only audit events into contiguous, human-readable steps.
+
+    ``sequence`` is deliberately never used as the UI sequence: it is an
+    immutable storage ordering that can include start/finish pairs and internal
+    bookkeeping.  A projected step keeps that source range in ``detail``.
+    """
+
+    def __init__(self, safe_error: Callable[[str | None], dict | None]):
+        self.safe_error = safe_error
+
+    @staticmethod
+    def _summary(event: object) -> dict[str, Any]:
+        value = _value(event, "safe_summary_json")
+        return dict(value) if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _kind(event_type: str) -> str:
+        if event_type in _REQUEST_EVENTS:
+            return "context_build"
+        if event_type.startswith("provider_"):
+            return "provider_call"
+        if event_type.startswith("tool_"):
+            return "tool_call"
+        if event_type.startswith("output_validation") or event_type == "validation_completed":
+            return "output_validation"
+        return "run_result"
+
+    @staticmethod
+    def _pair_key(event_type: str, phase: str | None, summary: dict[str, Any]) -> tuple[str, str, str, str]:
+        family = event_type.rsplit("_", 1)[0]
+        return (family, phase or "", str(summary.get("attempt") or 1), str(summary.get("tool_name") or ""))
+
+    @staticmethod
+    def _title(event_type: str, phase: str | None, summary: dict[str, Any]) -> str:
+        if event_type == "request_received": return "收到咨询请求"
+        if event_type == "user_scope_resolved": return "用户作用域确认"
+        if event_type == "configuration_resolved": return "运行配置已解析"
+        if event_type == "context_built": return "会话上下文已构建"
+        if event_type == "price_intent_detected": return "价格意图检测"
+        if event_type.startswith("tool_"):
+            return {
+                "product.list_categories": "商品分类查询",
+                "product.search_products": "商品搜索",
+                "product.get_product_detail": "商品详情查询",
+            }.get(str(summary.get("tool_name") or ""), "商品工具调用")
+        if event_type.startswith("output_validation") or event_type == "validation_completed": return "回复安全校验"
+        if event_type == "final_answer_ready": return "最终回答就绪"
+        if phase == "output_correction": return "回答修正生成"
+        if phase == "final_generation": return "最终回答生成"
+        if phase == "decision":
+            if int(summary.get("attempt") or 1) > 1: return "模型决策重试"
+            return "工具结果评估" if int(summary.get("provider_call_index") or 1) > 1 else "模型决策"
+        return _EVENT_TITLES.get(event_type, "执行事件")
+
+    def _step(self, start: object, terminal: object | None = None) -> dict[str, Any]:
+        event = terminal or start
+        start_summary, end_summary = self._summary(start), self._summary(event)
+        summary = {**start_summary, **end_summary}
+        event_type = str(_value(event, "event_type") or "run_failed")
+        phase = _value(event, "phase") or _value(start, "phase")
+        kind = self._kind(event_type)
+        error = self.safe_error(_value(event, "error_code")) if _value(event, "error_code") else None
+        start_sequence = _value(start, "sequence")
+        end_sequence = _value(event, "sequence")
+        status = str(_value(event, "status") or "success")
+        if terminal is None and str(_value(start, "status")) == "running": status = "running"
+        if status not in {"running", "success", "failed"}: status = "failed"
+        detail = dict(summary)
+        if kind == "tool_call":
+            detail["arguments"] = _safe_tool_arguments(summary.get("arguments"))
+            result_count, products = _safe_product_summary(summary)
+            detail["result_count"], detail["products"] = result_count, products
+            detail["grounded_product_ids"] = [row["product_id"] for row in products if row.get("product_id")]
+        detail.update({
+            "event_type": event_type, "event_sequence_start": start_sequence,
+            "event_sequence_end": end_sequence, "raw_event_sequences": [start_sequence] if start_sequence == end_sequence else [start_sequence, end_sequence],
+            "correlation_id": summary.get("correlation_id") or f"AR-{int(_value(event, 'run_id', 0)):08X}",
+            "attempt": summary.get("attempt"), "provider": summary.get("provider_name"),
+            "model": summary.get("model"), "tool_name": summary.get("tool_name"), "error": error,
+        })
+        text = (error or {}).get("safe_detail")
+        if not text:
+            if status == "running": text = "正在执行。"
+            elif kind == "provider_call" and summary.get("tool_calls") and not summary.get("assistant_content"):
+                text = f"模型未返回文本，返回了 {len(summary['tool_calls'])} 个工具调用请求。"
+            elif kind == "output_validation" and summary.get("validation_code"):
+                text = f"校验未通过：{summary['validation_code']}"
+            else: text = "已完成。" if status == "success" else "执行未完成。"
+        return {
+            "id": f"logical:{start_sequence}:{end_sequence}", "step_id": f"logical-step-{start_sequence}",
+            "sequence": 0, "display_order": 0, "group": "request_context", "kind": kind, "phase": phase,
+            "phase_inferred": False, "title": self._title(str(_value(start, "event_type") or event_type), phase, summary),
+            "status": status, "started_at": _value(start, "started_at") or _value(start, "completed_at"),
+            "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms") or _value(start, "latency_ms"),
+            "retryable": bool(summary.get("retryable", (error or {}).get("retryable", False))),
+            "summary": text, "detail_available": True, "detail": detail, "error": error, "error_code": (error or {}).get("code"),
+            "event_sequence_start": start_sequence, "event_sequence_end": end_sequence,
+        }
+
+    def project(self, events: list[object]) -> list[dict[str, Any]]:
+        pending: dict[tuple[str, str, str, str], object] = {}
+        steps: list[dict[str, Any]] = []
+        for event in events:
+            event_type = str(_value(event, "event_type") or "run_failed")
+            summary = self._summary(event)
+            if event_type.endswith("_started"):
+                pending[self._pair_key(event_type, _value(event, "phase"), summary)] = event
+                continue
+            if event_type in _TERMINAL_EVENTS:
+                key = self._pair_key(event_type, _value(event, "phase"), summary)
+                start = pending.pop(key, None)
+                steps.append(self._step(start or event, event))
+                continue
+            # run_failed only summarizes the already attached failed step.
+            # It must never create a duplicate user-visible failure card.
+            if event_type == "run_failed":
+                if not any(step["status"] == "failed" for step in steps):
+                    steps.append(self._step(event))
+                continue
+            steps.append(self._step(event))
+        steps.extend(self._step(event) for event in pending.values())
+        steps.sort(key=lambda step: (step["event_sequence_start"] or 0, step["event_sequence_end"] or 0))
+        for display_order, step in enumerate(steps, 1):
+            step["sequence"] = display_order
+            step["display_order"] = display_order
+        return steps
+
+
 def _value(row: object, name: str, default: Any = None) -> Any:
     return getattr(row, name, default)
 
 
 def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None]) -> list[dict[str, Any]]:
-    """Real event projection for new runs; legacy runs keep the old projection."""
-    steps: list[dict[str, Any]] = []
-    for index, event in enumerate(events):
-        summary = _value(event, "safe_summary_json") if isinstance(_value(event, "safe_summary_json"), dict) else {}
-        event_type = str(_value(event, "event_type") or "run_failed")
-        kind = "context_build" if event_type in {"request_received", "user_scope_resolved", "configuration_resolved", "context_built"} else ("provider_call" if event_type.startswith("provider_") else ("tool_call" if event_type.startswith("tool_") else ("output_validation" if event_type in {"validation_completed", "output_validation_started", "output_validation_completed", "output_validation_failed"} else "run_result")))
-        error = safe_error(_value(event, "error_code")) if _value(event, "error_code") else None
-        detail = dict(summary)
-        if kind == "provider_call":
-            # Runtime writes a per-phase attempt; preserve it as a safe UI
-            # field without exposing request or response bodies.
-            detail["retry_index"] = summary.get("attempt")
-        if kind == "tool_call":
-            detail["arguments"] = _safe_tool_arguments(summary.get("arguments"))
-            result_count, products = _safe_product_summary(summary)
-            detail["result_count"] = result_count
-            detail["products"] = products
-            detail["grounded_product_ids"] = [row["product_id"] for row in products if row.get("product_id")]
-        detail["error"] = error
-        detail.update({
-            "event_type": event_type,
-            "correlation_id": summary.get("correlation_id") or f"AR-{int(_value(event, 'run_id', 0)):08X}",
-            "attempt": summary.get("attempt"),
-            "provider": summary.get("provider_name"),
-            "model": summary.get("model"),
-            "tool_name": summary.get("tool_name"),
-        })
-        persisted_status = str(_value(event, "status") or "success")
-        if persisted_status == "running" and event_type.endswith("_started"):
-            # Start events are append-only audit facts.  Once a matching
-            # terminal event exists, do not leave a completed Run looking as
-            # if it were still active after reload.
-            current_phase = _value(event, "phase")
-            current_tool = summary.get("tool_name")
-            for later in events[index + 1:]:
-                later_type = str(_value(later, "event_type") or "")
-                later_summary = _value(later, "safe_summary_json") if isinstance(_value(later, "safe_summary_json"), dict) else {}
-                if _value(later, "phase") != current_phase:
-                    continue
-                if current_tool and later_summary.get("tool_name") != current_tool:
-                    continue
-                if later_type.endswith("_completed") or later_type.endswith("_failed"):
-                    persisted_status = "success"
-                    break
-        steps.append({"id": f"event:{_value(event, 'id')}", "sequence": _value(event, "sequence"), "kind": kind, "phase": _value(event, "phase"), "phase_inferred": False, "title": _EVENT_TITLES.get(event_type, "执行事件"), "status": persisted_status if persisted_status in {"running", "success", "failed"} else "failed", "started_at": _value(event, "started_at"), "finished_at": _value(event, "completed_at"), "duration_ms": _value(event, "latency_ms"), "retryable": bool(summary.get("retryable", (error or {}).get("retryable", False))), "summary": "正在执行。" if persisted_status == "running" else ("已记录安全摘要。" if not error else (error or {}).get("safe_detail", "执行未完成。")), "detail_available": True, "detail": detail, "error": error, "error_code": (error or {}).get("code")})
-    return steps
+    """Project persisted facts; legacy records use ``build_execution_steps``."""
+    return AgentExecutionTraceProjector(safe_error).project(events)
 
 
 def _duration_ms(started_at: object, finished_at: object) -> int | None:

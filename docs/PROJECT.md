@@ -11,7 +11,7 @@
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义、授权和调度。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source；HTTP 适配仅服务三个固定 v1 商品工具，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
-- Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session/Run、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。
+- Agent 管理前端使用统一的全宽 `AgentPageShell`；Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠与轨迹筛选等 UI 偏好，不保存 Session、Run 或运行事实。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为独立路由，旧配置 URL 保留兼容重定向。
 
@@ -40,6 +40,8 @@
 - `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
+- `AgentExecutionTraceProjector` 将 append-only Event 的 started/completed/failed 配对投影为连续逻辑 Step；原始 `sequence` 仅在技术信息保留，`attempt` 与 Step 语义分离。三个稳定主分组为请求与上下文、模型决策与工具执行、最终回复；失败直接附着发生处，不单列失败根因组。
+- 新 Debug Event 允许受控保存已解析的模型/工具输入输出观察投影（assistant content、稳定 tool name、白名单参数、token/latency、校验规则），但禁止 reasoning_content、完整系统 Prompt、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
 - Agent 商品配置已拆为模型与凭据、回复策略、商品数据源、商品查询、价格策略五个独立页面；Agent 概览作为监督式问答就绪中心展示 Credential、Prompt、商品源测试、工具授权、价格和 Debug 状态。
 
