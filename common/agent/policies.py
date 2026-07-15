@@ -114,9 +114,26 @@ class ReplyGroupProjection:
 _PURE_PUNCTUATION = re.compile(r"^[\s，。！？；、,.!?;:：…—~～·（）()\[\]【】]+$")
 
 
+def _sentence_segments(value: str) -> tuple[str, ...]:
+    """Split an overlong model paragraph only at complete sentence boundaries."""
+    parts = tuple(
+        part.strip()
+        for part in re.findall(r"[^。！？!?]+[。！？!?]?", value)
+        if part.strip()
+    )
+    if 1 < len(parts) <= 3 and all(len(part) <= 60 for part in parts):
+        return parts
+    return (value,)
+
+
 def normalize_reply_group(text: str, *, source_run_id: int) -> ReplyGroupProjection:
     raw = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
-    segments = tuple(re.sub(r"\s+", " ", part).strip() for part in raw.split("；") if part.strip())
+    normalized_parts = tuple(re.sub(r"\s+", " ", part).strip() for part in raw.split("；") if part.strip())
+    segments = tuple(
+        sentence
+        for part in normalized_parts
+        for sentence in (_sentence_segments(part) if len(part) > 60 else (part,))
+    )
     if not 1 <= len(segments) <= 3:
         raise ReplyGroupError("reply_segment_count")
     if any(_PURE_PUNCTUATION.fullmatch(part) or len(part) > 60 for part in segments):

@@ -181,7 +181,7 @@ def validate_policy_values(policy: Any) -> None:
         validate_margin_bps(int(getattr(policy, field)))
         for field in ("initial_markup_bps", "counter_markup_bps", "final_markup_bps")
     ]
-    if not (range_max >= targets[0] >= targets[1] >= targets[2] >= range_min >= minimum):
+    if not (range_max >= targets[0] >= targets[1] >= range_min >= targets[2] >= minimum):
         raise PricingError("pricing_policy_invalid")
     if int(policy.min_absolute_profit_fen) < 0 or not 1 <= int(policy.quote_ttl_seconds) <= 86_400:
         raise PricingError("pricing_policy_invalid")
@@ -202,12 +202,12 @@ def policy_snapshot_hash(policy: Any, override: Any | None = None) -> str:
 
 class PublicQuoteDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    quote_id: str
-    approved_price_fen: int | None
-    currency: str = _CURRENCY
-    decision: str
-    expires_at: datetime
-    public_reason_code: str
+    quote_id: str = Field(description="服务端生成的公开 Quote ID")
+    approved_price_fen: int | None = Field(description="允许对买家展示的整数分报价；人工确认时为空")
+    currency: str = Field(default=_CURRENCY, description="公开报价币种")
+    decision: str = Field(description="公开决策：批准、拒绝或人工确认")
+    expires_at: datetime = Field(description="Quote 失效时间")
+    public_reason_code: str = Field(description="不泄漏内部计算的公开原因码")
 
 
 @dataclass(frozen=True)
@@ -237,7 +237,7 @@ def _freshness_datetime(value: Any) -> datetime | None:
 
 
 class PriceIntentDetector:
-    _TERMS = re.compile(r"多少钱|什么价格|报价|最低多少|能便宜吗|便宜一点|优惠|打折|砍价|包邮多少钱|总价|单价|按成本卖|一分钱|成本价", re.I)
+    _TERMS = re.compile(r"多少钱|什么价格|报价|最低多少|(?:还)?能?便宜(?:点|些|一点|吗)?|优惠|打折|砍价|包邮多少钱|总价|单价|按成本卖|一分钱|成本价", re.I)
     _AMOUNT = re.compile(r"(?:¥|￥|\d+(?:[.,]\d{1,2})?\s*(?:元|块钱?|人民币)|一分钱)", re.I)
     _MODEL = re.compile(r"^(?:v?\d+[a-z]{0,3}|\d{4}款|\d+[lL]|\d+[×x*]\d+)$", re.I)
 
@@ -358,38 +358,51 @@ class PricingPolicyEngine:
         if not source.enabled:
             raise PricingError("pricing_source_missing")
         price_context = price_context or {}
+        invalid_price_source = False
         if self.price_resolver:
-            price_context = await self.price_resolver(source=source, product_id=product_id)
-        cost_fen = parse_fen(price_context.get("cost_basis_fen", price_context.get("cost_price_fen", price_context.get("cost_price"))))
+            try:
+                price_context = await self.price_resolver(source=source, product_id=product_id)
+            except PricingError:
+                price_context = {}
+                invalid_price_source = True
+        try:
+            cost_fen = parse_fen(price_context.get("cost_basis_fen", price_context.get("cost_price_fen", price_context.get("cost_price"))))
+        except PricingError:
+            cost_fen = None
+            invalid_price_source = True
         freshness = _freshness_datetime(price_context.get("freshness_at"))
         current = now or datetime.now(timezone.utc)
         if freshness is None or freshness < current - timedelta(seconds=int(policy.price_freshness_seconds)):
-            raise PricingError("pricing_source_stale")
+            invalid_price_source = True
         override = (await self.session.execute(select(PricingProductOverride).where(PricingProductOverride.platform_user_id == platform_user_id, PricingProductOverride.product_id == product_id, PricingProductOverride.enabled.is_(True)))).scalar_one_or_none()
         if override and override.expires_at and (override.expires_at.replace(tzinfo=timezone.utc) if override.expires_at.tzinfo is None else override.expires_at) <= current:
             override = None
-        effective_min = int(policy.minimum_profit_rate_bps)
-        effective_abs = int(override.min_absolute_profit_fen) if override and override.min_absolute_profit_fen is not None else int(policy.min_absolute_profit_fen)
-        shipping_cost = int(policy.shipping_cost_fen)
-        hard_floor = minimum_sale_price_fen(cost_fen, effective_min, effective_abs, shipping_cost)
-        target_field = {"initial": "initial_markup_bps", "counter": "counter_markup_bps", "final": "final_markup_bps"}[negotiation_stage]
-        target_margin = int(getattr(override, target_field)) if override and getattr(override, target_field) is not None else int(getattr(policy, target_field))
-        target = max(hard_floor, markup_target_price_fen(cost_fen, target_margin, shipping_cost))
-        decision = "counter"
-        approved: int | None = target
         offer = buyer_offer_fen
         if offer is not None and (isinstance(offer, bool) or not isinstance(offer, int) or offer < 0):
             raise PricingError("pricing_policy_invalid")
-        if negotiation_stage == "final" and offer is not None:
-            if offer >= target:
+        hard_floor: int | None = None
+        target: int | None = None
+        if invalid_price_source or cost_fen is None:
+            decision, approved = "manual_review", None
+        else:
+            effective_min = int(policy.minimum_profit_rate_bps)
+            effective_abs = int(override.min_absolute_profit_fen) if override and override.min_absolute_profit_fen is not None else int(policy.min_absolute_profit_fen)
+            shipping_cost = int(policy.shipping_cost_fen)
+            hard_floor = minimum_sale_price_fen(cost_fen, effective_min, effective_abs, shipping_cost)
+            target_field = {"initial": "initial_markup_bps", "counter": "counter_markup_bps", "final": "final_markup_bps"}[negotiation_stage]
+            target_margin = int(getattr(override, target_field)) if override and getattr(override, target_field) is not None else int(getattr(policy, target_field))
+            target = max(hard_floor, markup_target_price_fen(cost_fen, target_margin, shipping_cost))
+            decision, approved = "counter", target
+            if negotiation_stage == "final" and offer is not None:
+                if offer >= target:
+                    decision, approved = "approved", offer
+                else:
+                    decision, approved = "reject", None
+            elif offer is not None and offer >= target:
                 decision, approved = "approved", offer
-            else:
-                decision, approved = "reject", None
-        elif offer is not None and offer >= target:
-            decision, approved = "approved", offer
-        elif offer is not None and offer < hard_floor:
-            action = str(getattr(policy, "below_floor_action", "manual_review"))
-            decision, approved = ("reject", None) if action == "reject" else ("manual_review", None)
+            elif offer is not None and offer < hard_floor:
+                action = str(getattr(policy, "below_floor_action", "manual_review"))
+                decision, approved = ("reject", None) if action == "reject" else ("manual_review", None)
         expires = current + timedelta(seconds=int(policy.quote_ttl_seconds))
         quote_id = "q_" + secrets.token_urlsafe(24)
         snapshot_hash = policy_snapshot_hash(policy, override)
@@ -404,7 +417,7 @@ class PricingPolicyEngine:
             quote_id=quote_id, platform_user_id=platform_user_id, conversation_id=conversation_id,
             debug_session_id=debug_session_id, run_id=run_id, product_id=product_id, quantity=quantity,
             negotiation_stage=negotiation_stage, buyer_offer_fen=offer, approved_price_fen=approved,
-            currency=_CURRENCY, decision=decision, public_reason_code="approved" if decision == "approved" else "manual_review" if decision == "manual_review" else "rejected" if decision == "reject" else "counter_offer",
+            currency=_CURRENCY, decision=decision, public_reason_code="approved" if decision == "approved" else "price_requires_confirmation" if decision == "manual_review" else "rejected" if decision == "reject" else "counter_offer",
             policy_version=policy.version, policy_snapshot_hash=snapshot_hash, product_source_id=source.id,
             product_source_version=source.version, product_price_freshness_at=freshness, quote_expires_at=expires,
             status="active", private_cost_fen=cost_fen, private_hard_floor_fen=hard_floor, private_target_fen=target,

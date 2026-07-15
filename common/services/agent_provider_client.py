@@ -7,6 +7,8 @@ of logs and persistence.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +27,41 @@ class ProviderClientResult:
     error_code: str | None
     started_at: datetime
     latency_ms: int
+
+
+_DSML_TOOL_BLOCK = re.compile(r"<｜｜DSML｜｜tool_calls>(?P<body>.*?)</｜｜DSML｜｜tool_calls>", re.S)
+_DSML_INVOKE = re.compile(r"<｜｜DSML｜｜invoke\s+name=\"(?P<name>[A-Za-z0-9_-]{1,64})\">(?P<body>.*?)</｜｜DSML｜｜invoke>", re.S)
+_DSML_PARAMETER = re.compile(r"<｜｜DSML｜｜parameter\s+name=\"(?P<name>[A-Za-z0-9_-]{1,64})\"(?:\s+string=\"true\")?>(?P<value>.*?)</｜｜DSML｜｜parameter>", re.S)
+
+
+def normalize_provider_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Convert a bounded textual DeepSeek tool envelope into protocol calls."""
+    content = message.get("content")
+    if message.get("tool_calls") or not isinstance(content, str):
+        return message
+    block = _DSML_TOOL_BLOCK.fullmatch(content.strip())
+    if block is None:
+        return message
+    calls: list[dict[str, Any]] = []
+    consumed = ""
+    for index, match in enumerate(_DSML_INVOKE.finditer(block.group("body")), 1):
+        consumed += match.group(0)
+        arguments: dict[str, str] = {}
+        parameter_body = match.group("body")
+        parameter_consumed = ""
+        for parameter in _DSML_PARAMETER.finditer(parameter_body):
+            parameter_consumed += parameter.group(0)
+            arguments[parameter.group("name")] = parameter.group("value").strip()
+        if re.sub(r"\s+", "", parameter_body.replace(parameter_consumed, "")):
+            return message
+        calls.append({
+            "id": f"dsml-{index}",
+            "type": "function",
+            "function": {"name": match.group("name"), "arguments": json.dumps(arguments, ensure_ascii=False)},
+        })
+    if not calls or re.sub(r"\s+", "", block.group("body").replace(consumed, "")):
+        return message
+    return {**message, "content": "", "tool_calls": calls}
 
 
 def _error_text(body: object) -> str:
@@ -119,7 +156,7 @@ class AgentProviderClient:
                     if not isinstance(message, dict):
                         return ProviderClientResult({}, {}, status, "provider_response_invalid", started_at, latency)
                     # Never permit hidden reasoning to reach messages, events, or storage.
-                    safe_message = {key: value for key, value in message.items() if key in {"role", "content", "tool_calls"}}
+                    safe_message = normalize_provider_message({key: value for key, value in message.items() if key in {"role", "content", "tool_calls"}})
                     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
                     return ProviderClientResult(safe_message, usage, status, None, started_at, latency)
         except asyncio.TimeoutError:

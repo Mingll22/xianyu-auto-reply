@@ -51,6 +51,49 @@ type ResponseMapping = Record<
   }
 >;
 
+type JsonSchemaField = {
+  type?: string;
+  anyOf?: Array<{ type?: string }>;
+  description?: string;
+  default?: unknown;
+  examples?: unknown[];
+  enum?: unknown[];
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  items?: { type?: string; $ref?: string };
+  $ref?: string;
+};
+
+function schemaType(field: JsonSchemaField) {
+  if (field.type === "array") return `array<${field.items?.type || "object"}>`;
+  if (field.type) return field.type;
+  const values = field.anyOf?.map((item) => item.type).filter(Boolean);
+  return values?.join(" | ") || (field.$ref ? "object" : "unknown");
+}
+
+function schemaRange(field: JsonSchemaField) {
+  if (field.enum?.length) return field.enum.join(" / ");
+  const parts = [
+    field.minimum == null ? null : `min ${field.minimum}`,
+    field.maximum == null ? null : `max ${field.maximum}`,
+    field.minLength == null ? null : `minLength ${field.minLength}`,
+    field.maxLength == null ? null : `maxLength ${field.maxLength}`,
+    field.pattern ? `pattern ${field.pattern}` : null,
+  ].filter(Boolean);
+  return parts.join(" · ") || "—";
+}
+
+function SchemaFieldTable({schema,modelVisible,debugVisible,input=false}:{schema:Record<string,unknown>;modelVisible:string[];debugVisible:string[];input?:boolean}) {
+  const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
+  const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const rows = Object.entries(properties);
+  if (!rows.length) return <p className="text-sm text-slate-500">此工具没有输入字段。</p>;
+  return <div className="overflow-x-auto rounded-xl border border-slate-200"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500"><tr>{["字段名","类型","必填","默认值","字段含义","示例","枚举 / 范围","模型可见","Debug 可见"].map((label)=><th key={label} className="px-3 py-2">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map(([name,field])=><tr key={name} className="align-top"><td className="px-3 py-3 font-mono font-semibold text-slate-900">{name}</td><td className="px-3 py-3">{schemaType(field)}</td><td className="px-3 py-3">{required.has(name)?"是":"否"}</td><td className="px-3 py-3">{field.default == null?"—":String(field.default)}</td><td className="max-w-72 px-3 py-3 text-slate-700">{field.description||"—"}</td><td className="px-3 py-3">{field.examples?.length?field.examples.map(String).join(" / "):"—"}</td><td className="max-w-56 px-3 py-3 text-xs">{schemaRange(field)}</td><td className="px-3 py-3">{input||modelVisible.includes(name)?"是":"否"}</td><td className="px-3 py-3">{input||debugVisible.includes(name)?"是":"否"}</td></tr>)}</tbody></table></div>;
+}
+
 const defaultParameters: ParameterMapping = {
   categories: {},
   search: {
@@ -675,8 +718,8 @@ export function ProductSourceManager() {
                   只读：是 · 版本 v{selectedTool.version}
                 </span>
               </div>}
-              {toolTab==='input' && <SafeJsonViewer value={selectedTool.parameter_mapping_json} label="输入字段定义" />}
-              {toolTab==='output' && <SafeJsonViewer value={selectedTool.safe_output_schema_json} label="输出字段定义与模型可见性" />}
+              {toolTab==='input' && <SchemaFieldTable schema={selectedTool.input_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} input />}
+              {toolTab==='output' && <SchemaFieldTable schema={selectedTool.output_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} />}
               {toolTab==='mapping' && <div className="space-y-4"><SafeJsonViewer value={selectedTool.parameter_mapping_json} label="Request mapping"/><SafeJsonViewer value={selectedTool.response_mapping_json} label="Response mapping"/></div>}
               {toolTab==='test' && (result?<SafeJsonViewer value={result.sample} label="安全测试结果"/>:<p className="text-sm text-slate-500">尚无测试结果。</p>)}
             </div>

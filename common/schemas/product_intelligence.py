@@ -44,7 +44,7 @@ class ProductSearchInput(StrictModel):
     only_updated: bool = False
     updated_after: str | None = Field(default=None, max_length=100)
     sort: str | None = Field(default=None, max_length=64)
-    limit: int = Field(default=5, ge=1, le=10, validation_alias=AliasChoices("limit", "page_size"))
+    limit: int = Field(default=5, ge=1, le=100, validation_alias=AliasChoices("limit", "page_size"))
     offset: int = Field(default=0, ge=0, le=100_000)
 
     @property
@@ -81,48 +81,48 @@ class ModelSafeProduct(StrictModel):
     product_id: str = Field(description="商品数据源中的稳定 Product ID")
     title: str = Field(description="兼容字段；等同于完整商品名称")
     display_name: str | None = Field(default=None, description="模型应优先使用的完整商品名称")
-    brand: str | None = None
-    model: str | None = None
-    sku: str | None = None
-    model_or_sku: str | None = None
-    category_id: str | None = None
-    category_name: str | None = None
+    brand: str | None = Field(default=None, description="兼容字段；为空时不得猜测品牌")
+    model: str | None = Field(default=None, description="兼容字段；为空时以完整商品名为准")
+    sku: str | None = Field(default=None, description="商品 SKU/usercode")
+    model_or_sku: str | None = Field(default=None, description="兼容的型号或 SKU 摘要")
+    category_id: str | None = Field(default=None, description="稳定分类 ID")
+    category_name: str | None = Field(default=None, description="当前分类名称")
     category_path: str | None = Field(default=None, description="从 matched_category_path_compact 派生的完整分类路径")
-    primary_category: str | None = None
-    secondary_category: str | None = None
+    primary_category: str | None = Field(default=None, description="完整分类路径的一级分类")
+    secondary_category: str | None = Field(default=None, description="完整分类路径的二级分类")
     availability_state: str = Field(default="unknown", description="安全可用性状态，不包含库存数量")
-    image_available: bool = False
-    updated_at: str | None = None
+    image_available: bool = Field(default=False, description="是否存在可用图片，不返回图片 URL")
+    updated_at: str | None = Field(default=None, description="商品事实最近更新时间")
 
 
 class ModelSafeProductDetail(ModelSafeProduct):
-    specification: str | None = None
-    description: str | None = None
+    specification: str | None = Field(default=None, description="允许模型可见的安全规格摘要")
+    description: str | None = Field(default=None, description="允许模型可见的安全详情摘要")
 
 
 class ModelSafeCategory(StrictModel):
-    category_id: str
-    category_name: str
-    path: str | None = None
-    parent_id: str | None = None
-    level: int
-    child_count: int = Field(ge=0)
+    category_id: str = Field(description="稳定分类 ID")
+    category_name: str = Field(description="分类显示名称")
+    path: str | None = Field(default=None, description="完整分类路径")
+    parent_id: str | None = Field(default=None, description="父分类 ID；根节点为空")
+    level: int = Field(description="分类层级")
+    child_count: int = Field(ge=0, description="直接子分类数量")
 
 
 class ModelSafeCategoryPage(StrictModel):
-    items: list[ModelSafeCategory] = Field(max_length=50)
-    next_cursor: str | None = None
-    truncated: bool
+    items: list[ModelSafeCategory] = Field(max_length=50, description="安全分类记录")
+    next_cursor: str | None = Field(default=None, description="下一页安全游标")
+    truncated: bool = Field(description="结果是否因边界限制而截断")
 
 
 class ModelSafeProductSearchPage(StrictModel):
-    items: list[ModelSafeProduct] = Field(max_length=10)
-    next_cursor: str | None = None
-    total_relation: str
+    items: list[ModelSafeProduct] = Field(max_length=10, description="安全商品候选，不含价格、成本和库存数字")
+    next_cursor: str | None = Field(default=None, description="下一页安全游标")
+    total_relation: str = Field(description="返回数量与完整结果集的关系")
 
 
 class ModelSafeProductDetailResponse(StrictModel):
-    item: ModelSafeProductDetail
+    item: ModelSafeProductDetail = Field(description="已验证 Product ID 对应的安全商品详情")
 
 
 class DebugSafeProduct(ModelSafeProduct):

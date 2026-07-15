@@ -31,7 +31,7 @@
 - Browser smoke 默认使用历史只读数据；当前任务明确授权时，只能创建隔离 Debug Session/Run，且不得创建 Draft、发送或调用非 Fixture 商品源。
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
 - Agent 管理页面专项以亮色主题验收；页面标题下不放默认说明小字，需要长期说明时使用可聚焦的 Help Tooltip，警告、错误和未就绪状态继续显式展示。
-- Agent 侧栏按“总览”“配置”“商品能力”“运行验证”分组；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为有真实内容的独立页面，旧 `/admin/agent/config` URL 只做兼容重定向。
+- Agent 侧栏按“总览”“配置”“商品能力”“运行验证”分组；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为有真实内容的独立页面，旧 `/admin/agent/config` URL 只做兼容重定向。
 - 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户的 active Product Source、`ProductSourceRouter`、安全 Mapping Adapter 与 owner scope；不得形成第二套字段语义、展示成本/raw JSON 或直接嵌入外部库存页面。
 - Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
 - Debug Session 可选关联当前 owner 的闲鱼商品；Session 可更换关联，但每个 Run 必须保存当时的安全商品快照，商品下架或删除不能破坏历史审计。不得为 Debug 创建真实 Buyer、调用闲鱼接口或进入发送路径。
@@ -62,4 +62,7 @@
 - 本阶段不执行真实闲鱼发送、不启用自动回复、不自动 Claim Legacy Credential；后续发送适配器必须复用现有 Quote Guard。
 - 商品事实必须由当前 Run 的商品工具证据 grounding；`V3`、`Pro`、`98` 等模糊型号不得无依据绑定品牌或系列，应优先澄清，或仅列出真实搜索候选并说明差异。
 - 自动报价只有在公开销售价语义和业务利润参数均已确认、Pricing Policy 启用并授权 `pricing.propose_quote` 后才可启用；否则只能回复“价格需要进一步确认”。
-- `required_profit_fen = max(ceil(wholesale_cost_fen * minimum_profit_rate_bps / 10000), minimum_absolute_profit_fen)`；`minimum_sale_price_fen = wholesale_cost_fen + required_profit_fen + shipping_cost_fen`。金额和百分比只能以整数 fen/bps 或 Decimal 计算，所有目标报价不得低于硬底价。
+- `cost_markup_v1` 只允许管理员选择 `recprice`、`costprice`、`dprecprice`、`preprice`，多个正值以 `max_positive` 聚合；旧 gross-margin 配置不得静默解释为成本加成。
+- `required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`；`minimum_sale_price_fen = cost_basis_fen + required_profit_fen + seller_borne_shipping_cost_fen`。金额和百分比只能以整数 fen/bps 或 Decimal 计算，所有目标报价不得低于硬底价。
+- Safety Policy 是 owner-scoped、versioned 的唯一运行规则来源；硬规则不可关闭，Run 保存 policy version/hash，Runtime、Validator、Execution Event 与 Debug Drawer 使用同一注册表。
+- 一次模型输出只保存一个 canonical assistant message；`AgentReplyGroup` 可按全角分号保存 1～3 个安全片段供手机聊天 UI 展示，Timeline 与后续上下文仍合并为一个 assistant turn，且不得因此创建 Draft 或发送。

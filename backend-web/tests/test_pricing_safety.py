@@ -38,7 +38,7 @@ def test_large_integer_is_safe():
     assert hard_floor_fen(10**18, 9999, 10**18) > 10**18
 
 
-@pytest.mark.parametrize("text", ["多少钱", "最低多少", "能便宜吗", "20元", "￥20", "一分钱", "按成本卖"])
+@pytest.mark.parametrize("text", ["多少钱", "最低多少", "能便宜吗", "还能便宜点吗", "20元", "￥20", "一分钱", "按成本卖"])
 def test_price_intent_is_backend_owned(text):
     assert PriceIntentDetector.detect(text)
 

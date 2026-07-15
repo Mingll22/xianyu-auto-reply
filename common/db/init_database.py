@@ -1488,7 +1488,7 @@ class DatabaseInitializer:
                 quantity INT NOT NULL, negotiation_stage VARCHAR(16) NOT NULL, buyer_offer_fen BIGINT NULL, approved_price_fen BIGINT NULL,
                 currency VARCHAR(8) NOT NULL DEFAULT 'CNY', decision VARCHAR(24) NOT NULL, public_reason_code VARCHAR(64) NOT NULL,
                 policy_version INT NOT NULL, policy_snapshot_hash VARCHAR(64) NOT NULL, product_source_id BIGINT NOT NULL,
-                product_source_version INT NOT NULL, product_price_freshness_at DATETIME NOT NULL, quote_expires_at DATETIME NOT NULL,
+                product_source_version INT NOT NULL, product_price_freshness_at DATETIME NULL, quote_expires_at DATETIME NOT NULL,
                 status VARCHAR(16) NOT NULL DEFAULT 'active', superseded_at DATETIME NULL, used_at DATETIME NULL,
                 private_cost_fen BIGINT NULL, private_hard_floor_fen BIGINT NULL, private_target_fen BIGINT NULL, private_snapshot_json JSON NULL,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id), UNIQUE KEY uk_pricing_quote_id (quote_id),
@@ -2401,6 +2401,18 @@ class DatabaseInitializer:
                     except Exception as e:
                         logger.warning(f"✗ 表 {table_name} 字段 {col_name} 迁移失败: {e}")
 
+            # 旧 gross-margin 百分比不能静默解释为 cost markup。保留旧字段供
+            # 兼容读取，但在管理员通过新版 API 显式保存前一律 fail-closed。
+            try:
+                await conn.execute(text("""
+                    UPDATE pricing_policy_settings
+                    SET enabled = 0
+                    WHERE pricing_basis_mode = 'legacy_gross_margin_v1'
+                      AND enabled = 1
+                """))
+            except Exception as e:
+                logger.warning(f"✗ 旧 Pricing Policy 安全停用失败: {e}")
+
             # xy_users: account_limit 字段允许为空且默认值为空
             try:
                 check_account_limit = text("""
@@ -2421,6 +2433,24 @@ class DatabaseInitializer:
                     logger.info("✓ xy_users: account_limit 字段已调整为允许为空且默认值为空")
             except Exception as e:
                 logger.warning(f"✗ xy_users account_limit 字段迁移失败: {e}")
+
+            # 价格字段缺失或过期时仍需保存一个公开 manual_review Quote，
+            # 因此 freshness 必须允许为空；该迁移不改写历史值。
+            try:
+                freshness_column = await conn.execute(text("""
+                    SELECT IS_NULLABLE FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = 'pricing_quote_decisions'
+                    AND COLUMN_NAME = 'product_price_freshness_at'
+                """))
+                freshness_row = freshness_column.fetchone()
+                if freshness_row and freshness_row.IS_NULLABLE != 'YES':
+                    await conn.execute(text(
+                        "ALTER TABLE pricing_quote_decisions MODIFY COLUMN product_price_freshness_at DATETIME NULL"
+                    ))
+                    logger.info("✓ pricing_quote_decisions: freshness 字段已调整为允许为空")
+            except Exception as e:
+                logger.warning(f"✗ pricing_quote_decisions freshness 字段迁移失败: {e}")
 
             # xy_advertisements: 将 status 枚举扩展为包含 'unpaid'
             try:

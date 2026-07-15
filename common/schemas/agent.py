@@ -204,11 +204,16 @@ class AgentProviderCallLogResponse(BaseModel):
     agent_run_id: int | None
     credential_id: int | None
     credential_name_snapshot: str | None
+    conversation_id: int | None = None
+    debug_session_id: str | None = None
+    provider_preset: str
     model: str
     request_type: str
+    phase: str | None = None
     attempt: int
     success: bool
     http_status: int | None
+    finish_reason: str | None = None
     error_type: str | None
     error_code: str | None
     latency_ms: int | None
@@ -219,16 +224,22 @@ class AgentProviderCallLogResponse(BaseModel):
     tool_call_count: int
     credential_version: int
     started_at: datetime
+    finished_at: datetime
 
 
 class AgentToolCallLogResponse(BaseModel):
     id: int
     agent_run_id: int
+    conversation_id: int | None = None
+    debug_session_id: str | None = None
     sequence_no: int
+    attempt: int = 1
     tool_name: str
+    tool_group: str | None = None
     success: bool
     error_code: str | None
     latency_ms: int | None
+    result_count: int | None = None
     created_at: datetime
 
 

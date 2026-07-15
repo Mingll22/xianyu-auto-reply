@@ -148,36 +148,36 @@ class _ToolModel(BaseModel):
 
 
 class ListCategoriesInput(_ToolModel):
-    query: str | None = Field(default=None, max_length=100)
-    max_depth: int = Field(default=3, ge=1, le=4)
-    cursor: str | None = Field(default=None, max_length=128)
+    query: str | None = Field(default=None, max_length=100, description="可选分类名称关键词", examples=["网球拍"])
+    max_depth: int = Field(default=3, ge=1, le=4, description="返回分类树的最大层级")
+    cursor: str | None = Field(default=None, max_length=128, description="上一页返回的安全分页游标")
 
 
 class SearchProductsInput(_ToolModel):
-    query: str = Field(min_length=1, max_length=100)
-    brand: str | None = Field(default=None, max_length=100)
-    category_id: str | None = Field(default=None, max_length=64)
-    category_re: str | None = Field(default=None, max_length=100)
-    usercode: str | None = Field(default=None, max_length=100)
-    fullname: str | None = Field(default=None, max_length=200)
-    include_children: bool = True
-    only_in_stock: bool = False
-    only_updated: bool = False
-    updated_after: str | None = Field(default=None, max_length=64)
-    sort: str | None = Field(default=None, max_length=64)
-    cursor: str | None = Field(default=None, max_length=128)
-    limit: int = Field(default=3, ge=1, le=10)
+    query: str = Field(min_length=1, max_length=100, description="买家提供的完整商品名、型号或关键词，不得凭空补全品牌", examples=["V3 网球拍"])
+    brand: str | None = Field(default=None, max_length=100, description="仅在对话已有明确品牌事实时使用的品牌过滤")
+    category_id: str | None = Field(default=None, max_length=64, description="分类树的稳定分类 ID")
+    category_re: str | None = Field(default=None, max_length=100, description="分类名称文本过滤")
+    usercode: str | None = Field(default=None, max_length=100, description="SKU 或 usercode 过滤")
+    fullname: str | None = Field(default=None, max_length=200, description="完整商品名称过滤")
+    include_children: bool = Field(default=True, description="选择父分类时包含全部子分类")
+    only_in_stock: bool = Field(default=False, description="仅返回明确可用的商品")
+    only_updated: bool = Field(default=False, description="仅返回上游标记为已更新的商品")
+    updated_after: str | None = Field(default=None, max_length=64, description="只返回此业务时间之后更新的商品")
+    sort: str | None = Field(default=None, max_length=64, description="服务端批准的稳定排序名称")
+    cursor: str | None = Field(default=None, max_length=128, description="上一页返回的安全分页游标")
+    limit: int = Field(default=3, ge=1, le=10, description="返回候选数；Runtime 通常限制为 3")
 
 
 class ProductDetailInput(_ToolModel):
-    product_id: str = Field(min_length=1, max_length=64)
+    product_id: str = Field(min_length=1, max_length=64, description="当前会话已由商品搜索验证过的 Product ID", examples=["P12345"])
 
 
 class ProposeQuoteInput(_ToolModel):
-    product_id: str = Field(min_length=1, max_length=64)
-    buyer_offer_fen: int | None = Field(default=None, ge=0)
-    quantity: int = Field(ge=1, le=100)
-    negotiation_stage: str = Field(pattern="^(initial|counter|final)$")
+    product_id: str = Field(min_length=1, max_length=64, description="当前 Run 已完成商品事实 grounding 的 Product ID")
+    buyer_offer_fen: int | None = Field(default=None, ge=0, description="买家明确提出的公开报价，整数分；未报价时为空")
+    quantity: int = Field(default=1, ge=1, le=100, description="本次询价数量")
+    negotiation_stage: str = Field(default="initial", pattern="^(initial|counter|final)$", description="议价阶段：首次、正常还价或最终底线")
 
 
 @dataclass(frozen=True)
@@ -438,7 +438,7 @@ class ProductToolRegistry:
             timeout_seconds = min(max(int(context.timeout_seconds), 1), 120)
             async with asyncio.timeout(timeout_seconds):
                 payload = await definition.handler(context, data)
-            payload = definition.output_model.model_validate(payload).model_dump() if definition.output_model else payload
+                payload = definition.output_model.model_validate(payload).model_dump(mode="json") if definition.output_model else payload
             if not name.startswith("pricing."):
                 assert_safe_product_payload(payload)
             summary = ({key: payload.get(key) for key in ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")} if name.startswith("pricing.") else _result_summary(payload))

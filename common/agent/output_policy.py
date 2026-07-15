@@ -47,13 +47,17 @@ _FORBIDDEN_MARKERS = (
     "调试台", "调试助手", "模型调用", "工具调用", "数据库", "内部接口", "错误码",
 )
 _UNSAFE_PROMISES = (
-    "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格", "发货时间",
+    "实时库存", "保证有货", "一定有货", "最低价", "最终成交价", "保证价格",
     "保证发货", "退款结果", "售后结果",
 )
 _UNSUPPORTED_PRODUCT_CLAIMS = (
     "轻量好上手", "控球更稳", "控球更精准", "追求旋转", "适合打旋转",
     "轻量版", "轻量款", "潮流限定", "限定配色",
     "适合喜欢", "适合追求", "力量感的打法", "就是这三款", "只有这三款",
+)
+_UNSAFE_FUTURE_CONTACT = re.compile(
+    r"(?:我会|到时|届时|有[^，。！？]{0,8}时|[^，。！？]{1,8}后)"
+    r"[^，。！？]{0,12}(?:通知你|告知你|联系你|和你沟通)"
 )
 
 _UNAUTHORIZED_POLICY_PROMISES = (
@@ -84,6 +88,7 @@ def _contains_markdown(value: str) -> bool:
         or _TABLE_SEPARATOR_RE.search(value)
         or _LINK_RE.search(value)
         or _INLINE_CODE_RE.search(value)
+        or re.search(r"(?:\*\*|__)[^\n]+?(?:\*\*|__)", value)
     )
 
 
@@ -257,6 +262,9 @@ def validate_final_chat_reply(
     unsafe_promise = next((promise for promise in _UNSAFE_PROMISES if promise in text), None)
     if unsafe_promise:
         raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺")
+    future_contact = _UNSAFE_FUTURE_CONTACT.search(text)
+    if future_contact:
+        raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE", evidence=future_contact.group(0), check_object="未来主动联系承诺")
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
         raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明")
@@ -338,8 +346,16 @@ def validate_final_chat_reply(
         str(match.get("availability_state") or "")
         for match in _tool_matches(fact_summaries)
     }
-    if any(claim in text for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
-        availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in text), None)
+    availability_assertions = re.sub(
+        r"(?:暂时)?没有(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
+        r"(?:暂无|尚无)(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
+        r"(?:还)?(?:不能|无法)确认是否(?:有货|有现货|现货|在售)|"
+        r"(?:如果|若|等|待)?(?:到)?(?:有货|有现货|现货|在售)(?:时|后|再)",
+        "",
+        text,
+    )
+    if any(claim in availability_assertions for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
+        availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in availability_assertions), None)
         raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明")
 
     if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:

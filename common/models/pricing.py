@@ -92,7 +92,7 @@ class PricingQuoteDecision(Base):
     policy_snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     product_source_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     product_source_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    product_price_freshness_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    product_price_freshness_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     quote_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

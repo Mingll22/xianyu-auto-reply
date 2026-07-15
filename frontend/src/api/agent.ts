@@ -148,11 +148,16 @@ export interface AgentRunLog {
 export interface AgentProviderCallLog {
   id: number
   agent_run_id: number | null
+  conversation_id: number | null
+  debug_session_id: string | null
+  provider_preset: string
   model: string
   request_type: string
+  phase: string | null
   attempt: number
   success: boolean
   http_status: number | null
+  finish_reason: string | null
   error_type: string | null
   error_code: string | null
   latency_ms: number | null
@@ -163,16 +168,22 @@ export interface AgentProviderCallLog {
   tool_call_count: number
   credential_version: number
   started_at: string
+  finished_at: string
 }
 
 export interface AgentToolCallLog {
   id: number
   agent_run_id: number
+  conversation_id: number | null
+  debug_session_id: string | null
   sequence_no: number
+  attempt: number
   tool_name: string
+  tool_group: string | null
   success: boolean
   error_code: string | null
   latency_ms: number | null
+  result_count: number | null
   created_at: string
 }
 
@@ -286,7 +297,7 @@ export interface PromptPreview { platform_prompt_version:string; effective_promp
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
 export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
-export interface AgentToolDefinition { id:number;group_id:number;stable_tool_name:string;display_name:string;description:string;tool_kind:string;read_only:boolean;method:'GET';path_template:string;parameter_mapping_json:Record<string,string>;response_mapping_json:Record<string,unknown>;safe_output_schema_json:Record<string,unknown>;timeout_seconds:number;enabled:boolean;version:number;last_test_status:string|null;last_tested_at:string|null }
+export interface AgentToolDefinition { id:number;group_id:number;stable_tool_name:string;display_name:string;description:string;tool_kind:string;read_only:boolean;method:'GET';path_template:string;parameter_mapping_json:Record<string,string>;response_mapping_json:Record<string,unknown>;safe_output_schema_json:Record<string,unknown>;input_schema_json:Record<string,unknown>;output_schema_json:Record<string,unknown>;model_visible_fields:string[];debug_visible_fields:string[];timeout_seconds:number;enabled:boolean;version:number;last_test_status:string|null;last_tested_at:string|null }
 export interface AgentToolGroup { id:number;name:string;group_type:string;provider_source_id:number|null;enabled:boolean;active:boolean;version:number;runtime_mode:string;safety_class:string;allow_all:boolean;tool_overrides:Record<string,boolean>;tools:AgentToolDefinition[] }
 export interface ProductCatalogSourceHealth { id:number; name:string; version:number; config_hash:string; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null }
 export interface ProductCatalogHealth { status:'healthy'; source:ProductCatalogSourceHealth }
@@ -320,7 +331,8 @@ export const deleteProductSource = (id:number) => import('@/utils/request').then
 export const testProductSource = (id:number, capability:'connection'|'categories'|'search'|'detail'|'protected_price', probe: {query?:string;product_id?:string} = {}) => post<ProductSourceTestResult>(`/api/v1/admin/agent-product-sources/${id}/test`, { capability, ...probe })
 export const getAgentToolGroups = () => get<AgentToolGroup[]>('/api/v1/admin/agent-tool-groups')
 export const updateAgentToolPermission = (groupId:number, payload:{allow_all:boolean;tool_overrides:Record<string,boolean>}) => put<AgentToolGroup>(`/api/v1/admin/agent-tool-groups/${groupId}/permission`, payload)
-export const updateAgentToolDefinition = (groupId:number, toolId:number, payload:Omit<AgentToolDefinition,'id'|'group_id'|'stable_tool_name'|'tool_kind'|'version'|'last_test_status'|'last_tested_at'>) => put<AgentToolDefinition>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}`, payload)
+export type AgentToolDefinitionUpdate = Pick<AgentToolDefinition,'display_name'|'description'|'read_only'|'method'|'path_template'|'parameter_mapping_json'|'response_mapping_json'|'safe_output_schema_json'|'timeout_seconds'|'enabled'>
+export const updateAgentToolDefinition = (groupId:number, toolId:number, payload:AgentToolDefinitionUpdate) => put<AgentToolDefinition>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}`, payload)
 const PRODUCT_CATALOG_PREFIX = '/api/v1/admin/agent-product-sources/catalog'
 const catalogQuery = (filters:ProductCatalogFilters) => new URLSearchParams(Object.entries(filters).filter(([,value]) => value !== undefined && value !== null && value !== '').map(([key,value]) => [key, String(value)])).toString()
 export const getProductCatalogHealth = () => get<ProductCatalogHealth>(`${PRODUCT_CATALOG_PREFIX}/health`)

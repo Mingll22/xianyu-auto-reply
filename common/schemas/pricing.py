@@ -59,8 +59,8 @@ class PricingPolicyInput(BaseModel):
             raise ValueError("pricing_policy_invalid")
         if not (
             self.target_profit_rate_max_bps >= self.initial_markup_bps
-            >= self.counter_markup_bps >= self.final_markup_bps
-            >= self.target_profit_rate_min_bps >= self.minimum_profit_rate_bps
+            >= self.counter_markup_bps >= self.target_profit_rate_min_bps
+            >= self.final_markup_bps >= self.minimum_profit_rate_bps
         ):
             raise ValueError("pricing_policy_invalid")
         if len(set(self.selected_cost_fields_json)) != len(self.selected_cost_fields_json):

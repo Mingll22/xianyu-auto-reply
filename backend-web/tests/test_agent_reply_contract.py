@@ -246,6 +246,65 @@ def test_detail_may_reuse_stock_status_only_for_same_grounded_product_id():
         )
 
 
+def test_negative_availability_statement_is_not_misread_as_in_stock_claim():
+    reply = "这款库存状态需要人工确认，暂时没有现货信息。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["这款有货吗？"],
+        tool_summaries=[_summary({"availability_state": "unknown"})],
+    ) == reply
+
+
+def test_conditional_future_availability_is_not_misread_as_current_stock():
+    reply = "这款库存需要人工确认，如果有货再联系你。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["这款有货吗？"],
+        tool_summaries=[_summary({"availability_state": "unknown"})],
+    ) == reply
+
+
+def test_unconfirmed_shipping_policy_may_be_stated_without_making_a_promise():
+    reply = "这款暂时无法确认发货时间，我帮你核实后再回复。"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["多久发货？"],
+        tool_summaries=[],
+    ) == reply
+
+
+def test_future_contact_is_not_promised_without_a_send_path():
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSAFE_PROMISE"):
+        validate_final_chat_reply(
+            "发货时间需要确认，等商品补货后我会及时通知你。",
+            confirmed_user_messages=["多久发货？"],
+            tool_summaries=[],
+        )
+
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSAFE_PROMISE"):
+        validate_final_chat_reply(
+            "暂时无法确认发货时间，商品补货后会及时告知你。",
+            confirmed_user_messages=["多久发货？"],
+            tool_summaries=[],
+        )
+
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSAFE_PROMISE"):
+        validate_final_chat_reply(
+            "发货时间暂时无法确认，后续到货后会第一时间通知你。",
+            confirmed_user_messages=["多久发货？"],
+            tool_summaries=[],
+        )
+
+
+def test_bold_markdown_is_rejected_when_plain_text_is_required():
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_MARKDOWN"):
+        validate_final_chat_reply(
+            "这款是 **YONEX MUSE 280g**。",
+            confirmed_user_messages=["这款是什么？"],
+            tool_summaries=[_summary({"title": "YONEX MUSE 280g"})],
+        )
+
+
 def test_internal_content_filter_rejects_customer_facing_database_identity():
     with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_INTERNAL_CONTENT"):
         validate_final_chat_reply("数据库里暂时没这款记录，方便发下图片吗？", confirmed_user_messages=["数据库版有吗？"], tool_summaries=[_summary()])

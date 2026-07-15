@@ -628,7 +628,7 @@ class AgentObservabilityService:
         start = now - bucket_width * bucket_count
         stmt = select(AgentProviderCallLog).where(
                 AgentProviderCallLog.platform_user_id == platform_user_id,
-                AgentProviderCallLog.request_type == BUSINESS_PROVIDER_REQUEST_TYPE,
+                AgentProviderCallLog.agent_run_id.is_not(None),
                 AgentProviderCallLog.started_at >= start,
             )
         if credential_id is not None:
@@ -671,10 +671,11 @@ class AgentObservabilityService:
             health=await AgentHealthService(self.session).overview(setting),
         )
 
-    async def failures(self, limit: int = 50) -> list[AgentProviderFailureResponse]:
+    async def failures(self, platform_user_id: int, limit: int = 50) -> list[AgentProviderFailureResponse]:
         logs = list((await self.session.execute(
             select(AgentProviderCallLog).where(
-                AgentProviderCallLog.request_type == BUSINESS_PROVIDER_REQUEST_TYPE,
+                AgentProviderCallLog.platform_user_id == platform_user_id,
+                AgentProviderCallLog.agent_run_id.is_not(None),
                 AgentProviderCallLog.success.is_(False),
             ).order_by(AgentProviderCallLog.started_at.desc()).limit(limit)
         )).scalars())

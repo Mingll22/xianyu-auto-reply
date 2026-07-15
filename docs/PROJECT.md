@@ -13,11 +13,11 @@
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip，异常和未就绪状态显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
-- Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、商品数据源、商品查询、价格策略均为独立路由，旧配置 URL 保留兼容重定向。
+- Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为独立路由，旧配置 URL 保留兼容重定向。
 
 ## 3. 当前范围与非目标
 
-当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail` 工具契约、声明式用户商品源、受保护价格映射、用户级定价策略、确定性 Quote Guard、ContextEnvelope 和 Debug 安全执行轨迹。
+当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail`、`pricing.propose_quote` 工具契约、声明式用户商品源、受保护成本映射、版本化 Sales Strategy / Safety Policy、确定性 Quote Guard、Reply Group、ContextEnvelope、owner-scoped 健康矩阵与 Debug 安全执行轨迹。
 
 Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填买家式问题而不自动提交；Agent 输出为手机客服风格的自然中文纯文本，不暴露调试、模型、工具、接口或内部错误语义，不承诺未经证实的库存、价格、包邮、退货和售后事实。
 
@@ -40,8 +40,8 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Debug Session 与 Run 保持服务端分页；Timeline 先渲染 120 个事件并按需继续显示。后台标签页使用低频恢复策略，回到前台后刷新，已完成 Run 不维持高频轮询；大数据切换使用非紧急 React transition，避免阻塞 Composer 与导航交互。
 - 最大化桌面调试台已完成 50 Sessions、100 Runs、300 Events、后台恢复、暗色模式和可访问性验收。Screenshot MCP 的卡死仅记录为工具限制，产品验收以 DOM、布局、Performance、Console、Network 和 Lighthouse 等独立证据收口。
 - 上游商品适配分离为 raw adapter、内部事实、模型安全 DTO 和 Debug 安全 DTO；价格/成本/利润/库存数字/URL/原始响应不进入模型、摘要或 Debug。
-- `common/services/product_source_router.py` 的受保护价格映射仅允许固定内部语义（第一版必须有 `cost_price`），价格值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径；普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
-- `common/agent/pricing.py` 是用户级定价策略、硬底价、阶段目标、报价状态、价格意图与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和 reason code。
+- `common/services/product_source_router.py` 的受保护价格映射只允许 `recprice`、`costprice`、`dprecprice`、`preprice` 原始字段进入受保护 Repository；实际值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径，普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
+- `common/agent/pricing.py` 是 `cost_markup_v1`、硬底价、阶段报价、Quote 状态与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和公开 reason code。多个有效正成本候选使用 `max_positive`，旧 gross-margin 配置必须显式升级且默认不启用。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
 - `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。
@@ -49,13 +49,16 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Provider 输出状态明确区分 `CALL_TOOL`、`CONTINUE`、`ANSWER`、`CORRECT_ANSWER`。完整 `ANSWER` 直接进入安全校验，不再额外调用 final generation；只有工具结果评估没有用户可见正文时才执行独立回答生成，校验修正继续作为独立模型调用。
 - 新 Debug Event 受控保存各 Step 专属的安全数据流快照：模型安全消息与解析输出、稳定工具名与白名单参数/结果、候选回复、token/latency、逐条校验规则及修正证据。平台安全 Prompt 只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
-- Agent 商品配置已拆为模型与凭据、回复策略、商品数据源、商品查询、价格策略五个独立页面；Agent 概览作为监督式问答就绪中心展示 Credential、Prompt、商品源测试、工具授权、价格和 Debug 状态。
+- Agent 商品配置已拆为模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略六个独立页面；Agent 概览同时展示咨询任务、模型调用、工具调用的 1d/7d/30d 数据库聚合健康矩阵。
 - 商品查询页以 sticky 分类树、主搜索和简洁快速筛选为主要交互，高级过滤放入次级面板；URL 可恢复分类、搜索、排序和分页。页面不得展示成本、受保护价格或 raw JSON，“在调试台询问”只预填买家式问题。
-- Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost * minimum_profit_rate_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本、所需利润和运费之和，初次、砍价和最终目标均不得低于硬底价。缺少正式业务参数时策略必须保持 disabled，成本值不进入模型或普通前端。
+- Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
+- Safety Policy 由一个 owner-scoped、versioned 注册表提供系统硬规则和可配置质量规则；Run 保存 version/hash，输出校验事件保存逐条 PASS/FAIL/SKIPPED 安全证据。硬规则不能由管理员关闭。
+- 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～3 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
+- `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源和三个 `product.*` 工具完成 grounded 问答。库存响应没有可确认语义的公开销售价，且没有用户确认的利润参数，因此 Pricing Policy 保持 disabled、`pricing.propose_quote` 未授权，自动报价状态为待业务参数确认。Debug 继续保持不创建 Draft、不进入发送路径；DraftSendAdapter 的完整发送生命周期、在线聊天 Fixture 验收和阶段 7 最终关闭仍未完成，本次收口不代表发送闭环或阶段关闭。
+当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源、三个 `product.*` 工具和 `pricing.propose_quote` 完成 grounded 问答。当前 Sales Strategy 已按 `cost_markup_v1` 配置并启用，但实际商品源 freshness 超过策略窗口时 Quote 必须返回 `manual_review`，不得生成数字价格。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；真实发送、自动回复和阶段 7 最终关闭仍未完成。
 
 ## 6. 关键工程约束
 

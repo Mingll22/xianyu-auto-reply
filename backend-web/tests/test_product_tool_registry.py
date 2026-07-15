@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from common.agent.product_tools import (
     ProductToolRegistry,
     assert_safe_product_payload,
 )
+from common.agent.pricing import PublicQuoteDTO
 from common.schemas.product_intelligence import CategoryOut, InternalProductFacts
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService
 
@@ -73,6 +75,34 @@ def test_authorized_names_fails_closed_for_null_empty_and_legacy_values():
     assert registry.authorized_names(["search_products"], product_configured=True) == set()
     assert registry.authorized_names(["product.search_products"], product_configured=False) == set()
     assert registry.authorized_names(["product.search_products"], product_configured=True) == {"product.search_products"}
+
+
+@pytest.mark.asyncio
+async def test_public_quote_tool_summary_is_json_serializable() -> None:
+    class PricingEngine:
+        async def quote(self, **_kwargs):
+            return PublicQuoteDTO(
+                quote_id="q_public",
+                approved_price_fen=None,
+                decision="manual_review",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+                public_reason_code="price_requires_confirmation",
+            )
+
+    result = await ProductToolRegistry.default().dispatch(
+        "pricing.propose_quote",
+        {"product_id": "p-1"},
+        allowed_tools={"pricing.propose_quote"},
+        context=ProductToolContext(
+            product_service=None,
+            product_configured=True,
+            known_product_ids={"p-1"},
+            pricing_engine=PricingEngine(),
+            platform_user_id=2,
+        ),
+    )
+    assert result.success is True
+    assert isinstance(result.result_summary["expires_at"], str)
 
 
 @pytest.mark.asyncio

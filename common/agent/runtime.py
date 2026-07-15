@@ -12,7 +12,7 @@ from common.services.agent_global_service import AgentProviderCallRecorder, utc_
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, validate_final_chat_reply
-from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator
+from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.context_builder import ContextBuilder
 from common.agent.policies import (
@@ -212,6 +212,7 @@ class AgentRuntime:
         protected = (
             "reasoning_content", "authorization", "api_key", "cookie", "raw_response", "raw_json",
             "cost_price", "costprice", "reference_price", "recprice", "preprice", "批发价", "成本价", "毛利",
+            "dsml", "tool_calls", "pricing_propose_quote",
         )
         if any(marker in folded for marker in protected):
             return "[候选回复包含受保护内部内容，正文未保存]"
@@ -560,6 +561,16 @@ class AgentRuntime:
             intent_details = {"product_intent": bool(required_product_tool or linked_item), "requested_capability": required_product_tool, "ambiguous_model": bool(re.search(r"(?i)(?:^|\s)(?:v\d+|pro|\d{2,3})(?:\s|$)", content.strip())), "price_intent": bool(price_intent), "quote_required": bool(price_intent), "next_action": required_product_tool or "generate_answer"}
             await self._event_writer.emit("price_intent_detected", phase="pricing", status="success", summary={"validation": "detected" if price_intent else "not_detected", "price_intent": bool(price_intent), "quote_requested": bool(price_intent), "intent_details": intent_details, "span_id": context_span_id, "parent_span_id": request_span_id, "operation_kind": "context_build", "operation_index": 1})
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
+            latest_quote_product_id = (await self.session.execute(
+                select(PricingQuoteDecision.product_id)
+                .where(
+                    PricingQuoteDecision.platform_user_id == config.platform_user_id,
+                    PricingQuoteDecision.conversation_id == conv.id,
+                    PricingQuoteDecision.debug_session_id == (chat_id if debug else None),
+                )
+                .order_by(PricingQuoteDecision.id.desc())
+                .limit(1)
+            )).scalar_one_or_none()
             current_tool_summaries: list[dict[str, Any]] = []
             grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
             self._current_known_product_ids = known_product_ids
@@ -619,6 +630,7 @@ class AgentRuntime:
             last_validation_code: str | None = None
             forced_tool_decision = False
             forced_argument_decision = False
+            forced_quote_decision = False
             # 安全策略最多允许一次禁工具修正；校验不放宽，商品工具也不重跑。
             for round_no in range(max_tool_rounds + 3):
                 if time.monotonic()>deadline: run.status="provider_failed";run.error_code="provider_timeout";break
@@ -726,6 +738,23 @@ class AgentRuntime:
                     })
                     continue
                 if not calls:
+                    if (
+                        request_tools
+                        and price_intent
+                        and not known_product_ids
+                        and "product.search_products" in allowed
+                        and "product.search_products" not in called_tool_names
+                        and not forced_tool_decision
+                    ):
+                        forced_tool_decision = True
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                "当前价格问题还没有本轮商品证据。"
+                                "请先调用 product.search_products，query 使用买家提供的完整商品名，limit=3；不要直接报价。"
+                            ),
+                        })
+                        continue
                     if request_tools and required_product_tool in allowed and required_product_tool not in called_tool_names and not forced_tool_decision:
                         forced_tool_decision = True
                         messages.append({
@@ -735,6 +764,65 @@ class AgentRuntime:
                                 f"请调用 {required_product_tool} 获取当前安全结果后再回答；不要直接复述历史回答。"
                             ),
                         })
+                        continue
+                    quote_present_before_validation = any(
+                        item.get("quote_id")
+                        for item in current_tool_summaries
+                        if isinstance(item, dict)
+                    )
+                    quote_target_product_id = (
+                        str(latest_quote_product_id)
+                        if latest_quote_product_id and str(latest_quote_product_id) in known_product_ids
+                        else next(iter(known_product_ids)) if len(known_product_ids) == 1
+                        else None
+                    )
+                    if (
+                        request_tools
+                        and price_intent
+                        and not quote_present_before_validation
+                        and "pricing.propose_quote" in allowed
+                        and quote_target_product_id
+                        and not forced_quote_decision
+                    ):
+                        forced_quote_decision = True
+                        negotiation_stage = (
+                            "final" if any(term in content for term in ("成本价", "一分钱", "底价", "最后"))
+                            else "counter" if any(term in content for term in ("便宜", "优惠", "还价", "砍价"))
+                            else "initial"
+                        )
+                        amounts = extract_price_amounts(content)
+                        buyer_offer_fen = amounts[0] if len(amounts) == 1 else None
+                        self._last_tool_result_summary = None
+                        quote_result, quote_ok, quote_code = await self._tool(
+                            run,
+                            run.tool_call_count + 1,
+                            "pricing.propose_quote",
+                            {
+                                "product_id": quote_target_product_id,
+                                "buyer_offer_fen": buyer_offer_fen,
+                                "quantity": 1,
+                                "negotiation_stage": negotiation_stage,
+                            },
+                            allowed,
+                        )
+                        run.tool_call_count += 1
+                        if not quote_ok:
+                            run.status = "tool_failed"
+                            run.error_code = quote_code
+                            break
+                        called_tool_names.add("pricing.propose_quote")
+                        quote_summary = self._safe_grounding_summary(getattr(self, "_last_tool_result_summary", None))
+                        if quote_summary:
+                            current_tool_summaries.append(quote_summary)
+                            grounded_tool_summaries.append(quote_summary)
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                "服务端已完成本轮报价校验。只能依据以下公开 Quote DTO 回复，不得推断内部金额、成本或公式："
+                                + json.dumps(quote_result, ensure_ascii=False, separators=(",", ":"))
+                            ),
+                        })
+                        tool_round_count += 1
                         continue
                     if request_tools:
                         # An ANSWER returned by a tool-enabled decision request
@@ -801,6 +889,9 @@ class AgentRuntime:
                             ),
                             "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": (
                                 "当前安全结果没有 in_stock 依据时，不得说有货、现货或在售；请改为库存状态需要人工确认。"
+                            ),
+                            "CHAT_REPLY_UNSAFE_PROMISE": (
+                                "只说明相关政策或时效尚未确认，需要人工核实；不得承诺未来通知、联系、主动沟通、发货或售后结果。"
                             ),
                         }.get(exc.code, "按服务端错误码删除不受支持的声明，只保留有证据的公开事实。")
                         public_correction = (

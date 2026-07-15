@@ -13,8 +13,9 @@ from common.agent.policies import (
     public_sales_policy_snapshot,
     validate_safety_policy_rules,
 )
-from common.agent.pricing import PricingError, aggregate_cost_basis_fen, minimum_sale_price_fen
-from common.schemas.product_intelligence import derive_category_semantics
+from common.agent.pricing import PricingError, PricingPolicyEngine, aggregate_cost_basis_fen, minimum_sale_price_fen
+from common.schemas.pricing import PricingPolicyInput
+from common.schemas.product_intelligence import ProductSearchInput, derive_category_semantics
 from common.services.agent_global_service import AgentObservabilityService
 
 
@@ -25,6 +26,80 @@ def test_cost_markup_v1_uses_max_positive_without_float_math() -> None:
     )
     assert result == 10_235
     assert minimum_sale_price_fen(result, 1_000, 5_000, 1_200) == 16_435
+
+
+def test_cost_markup_policy_accepts_required_10_20_30_stage_ordering() -> None:
+    policy = PricingPolicyInput(
+        enabled=True,
+        pricing_basis_mode="cost_markup_v1",
+        selected_cost_fields_json=["recprice", "costprice", "dprecprice", "preprice"],
+        cost_mapping_name="protected_cost_candidates_v1",
+        minimum_profit_rate_bps=1_000,
+        target_profit_rate_min_bps=2_000,
+        target_profit_rate_max_bps=3_000,
+        shipping_cost_fen=0,
+        min_absolute_profit_fen=5_000,
+        initial_target_margin_bps=3_000,
+        counter_target_margin_bps=2_000,
+        final_target_margin_bps=1_000,
+        initial_markup_bps=3_000,
+        counter_markup_bps=2_000,
+        final_markup_bps=1_000,
+        quote_ttl_seconds=900,
+        price_freshness_seconds=86_400,
+        max_quantity=100,
+    )
+    assert policy.initial_markup_bps == 3_000
+    assert policy.counter_markup_bps == 2_000
+    assert policy.final_markup_bps == 1_000
+
+
+@pytest.mark.asyncio
+async def test_stale_price_source_creates_public_manual_review_quote() -> None:
+    policy = SimpleNamespace(
+        platform_user_id=2, version=3, enabled=True, currency="CNY",
+        pricing_basis_mode="cost_markup_v1",
+        selected_cost_fields_json=["recprice"], cost_aggregation_rule="max_positive",
+        cost_mapping_name="protected_cost_candidates_v1",
+        minimum_profit_rate_bps=1_000, target_profit_rate_min_bps=2_000,
+        target_profit_rate_max_bps=3_000, initial_markup_bps=3_000,
+        counter_markup_bps=2_000, final_markup_bps=1_000,
+        min_absolute_profit_fen=5_000, shipping_cost_fen=0,
+        quote_ttl_seconds=900, price_freshness_seconds=86_400,
+        max_quantity=100, max_auto_negotiation_rounds=2,
+        below_floor_action="manual_review", invalid_price_action="manual_review",
+    )
+
+    class Result:
+        def __init__(self, value): self.value = value
+        def scalar_one_or_none(self): return self.value
+
+    class Session:
+        def __init__(self): self.select_values = [policy, None]; self.added = []
+        async def execute(self, statement):
+            return Result(self.select_values.pop(0)) if getattr(statement, "is_select", False) else Result(None)
+        def add(self, value): self.added.append(value)
+        async def flush(self): return None
+
+    now = datetime(2026, 7, 15, tzinfo=timezone.utc)
+    session = Session()
+    engine = PricingPolicyEngine(
+        session,
+        price_resolver=lambda **_kwargs: _async_value({"cost_basis_fen": 10_000, "freshness_at": now - timedelta(days=2)}),
+    )
+    quote = await engine.quote(
+        platform_user_id=2, conversation_id=7, debug_session_id="debug-1", run_id=11,
+        product_id="p-1", quantity=1, negotiation_stage="initial", buyer_offer_fen=None,
+        grounded_product_ids={"p-1"}, source=SimpleNamespace(id=9, enabled=True, version=8), now=now,
+    )
+    assert quote.decision == "manual_review"
+    assert quote.approved_price_fen is None
+    assert quote.public_reason_code == "price_requires_confirmation"
+    assert session.added[0].private_hard_floor_fen is None
+
+
+async def _async_value(value):
+    return value
 
 
 @pytest.mark.parametrize("values", [{}, {"recprice": "0"}, {"recprice": "-1"}, {"recprice": None}])
@@ -75,6 +150,14 @@ def test_reply_group_is_one_canonical_turn_with_bounded_segments() -> None:
     assert group.segments == ("这款有现货", "价格需要进一步确认", "请问你需要几支？")
     assert group.segment_count == 3
     assert group.source_run_id == 9
+
+    sentence_split = normalize_reply_group(
+        "这是第一句用于说明当前业务事实并保持自然客服语气，不做未经确认的承诺。"
+        "这是第二句用于说明后续需要人工核实并在确认后回复买家。",
+        source_run_id=10,
+    )
+    assert sentence_split.segment_count == 2
+    assert "；" in sentence_split.canonical_text
 
 
 @pytest.mark.parametrize("text", ["！！！", "a；b；c；d", "x" * 61, "正常；" + "x" * 61])
@@ -127,6 +210,12 @@ def test_category_semantics_uses_compact_path_and_complete_name() -> None:
     assert semantics.category_path == "BABOLAT百保力 / babolat网球拍"
     assert semantics.primary_category == "BABOLAT百保力"
     assert semantics.secondary_category == "babolat网球拍"
+
+
+def test_admin_product_catalog_accepts_fixed_twenty_item_page() -> None:
+    value = ProductSearchInput(query="", limit=20, offset=40)
+    assert value.limit == 20
+    assert value.offset == 40
 
 
 def test_health_matrix_has_exact_bucket_contracts() -> None:
