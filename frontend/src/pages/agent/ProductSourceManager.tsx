@@ -143,6 +143,7 @@ export function ProductSourceManager() {
   const [selectedTool, setSelectedTool] = useState<AgentToolDefinition | null>(
     null,
   );
+  const [toolTab,setToolTab]=useState<'basic'|'input'|'output'|'mapping'|'test'>('basic');
   const [editing, setEditing] = useState<ProductSource | null | "new">(null);
   const [form, setForm] = useState<ProductSourceInput>(blank);
   const [parameters, setParameters] = useState<ParameterMapping>(
@@ -516,7 +517,7 @@ export function ProductSourceManager() {
                     type="button"
                     key={tool.id}
                     className="flex w-full items-center justify-between gap-3 px-2 py-3 text-left hover:bg-slate-50"
-                    onClick={() => setSelectedTool(tool)}
+                    onClick={() => {setSelectedTool(tool);setToolTab('basic')}}
                   >
                     <span>
                       <strong className="block text-sm">
@@ -587,8 +588,9 @@ export function ProductSourceManager() {
                 <X size={18} />
               </button>
             </header>
+            <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2" aria-label="工具定义标签">{([['basic','基本信息'],['input','输入字段'],['output','输出字段'],['mapping','技术映射'],['test','测试结果']] as const).map(([key,label])=><button type="button" key={key} className={`rounded-md px-3 py-2 text-sm font-semibold ${toolTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>setToolTab(key)}>{label}</button>)}</nav>
             <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
-              <div className="grid gap-4 md:grid-cols-2">
+              {toolTab==='basic' && <div className="grid gap-4 md:grid-cols-2">
                 <label className="text-sm font-medium">
                   用户可读名称
                   <input
@@ -619,8 +621,8 @@ export function ProductSourceManager() {
                 </label>
                 <label className="text-sm font-medium md:col-span-2">
                   描述
-                  <input
-                    className={agentFieldClass}
+                  <textarea
+                    className={`${agentFieldClass} min-h-32 resize-y`}
                     value={selectedTool.description}
                     onChange={(event) =>
                       setSelectedTool((current) =>
@@ -672,34 +674,11 @@ export function ProductSourceManager() {
                 <span className="text-sm text-slate-500">
                   只读：是 · 版本 v{selectedTool.version}
                 </span>
-              </div>
-              <section>
-                <h4 className="font-semibold">参数映射</h4>
-                <div className="mt-2">
-                  <SafeJsonViewer
-                    value={selectedTool.parameter_mapping_json}
-                    label="参数映射"
-                  />
-                </div>
-              </section>
-              <section>
-                <h4 className="font-semibold">响应映射</h4>
-                <div className="mt-2">
-                  <SafeJsonViewer
-                    value={selectedTool.response_mapping_json}
-                    label="响应映射"
-                  />
-                </div>
-              </section>
-              <section>
-                <h4 className="font-semibold">安全输出 Schema</h4>
-                <div className="mt-2">
-                  <SafeJsonViewer
-                    value={selectedTool.safe_output_schema_json}
-                    label="安全输出 Schema"
-                  />
-                </div>
-              </section>
+              </div>}
+              {toolTab==='input' && <SafeJsonViewer value={selectedTool.parameter_mapping_json} label="输入字段定义" />}
+              {toolTab==='output' && <SafeJsonViewer value={selectedTool.safe_output_schema_json} label="输出字段定义与模型可见性" />}
+              {toolTab==='mapping' && <div className="space-y-4"><SafeJsonViewer value={selectedTool.parameter_mapping_json} label="Request mapping"/><SafeJsonViewer value={selectedTool.response_mapping_json} label="Response mapping"/></div>}
+              {toolTab==='test' && (result?<SafeJsonViewer value={result.sample} label="安全测试结果"/>:<p className="text-sm text-slate-500">尚无测试结果。</p>)}
             </div>
             <footer className="flex justify-end gap-2 border-t border-slate-200 p-4">
               <button

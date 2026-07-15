@@ -15,13 +15,19 @@ import {
 import {
   getAgentCredentials,
   getAgentMetrics,
+  getAgentProviderCalls,
   getAgentRuns,
+  getAgentToolCalls,
   getAgentSettings,
   getLegacyConfigSummary,
   updateAgentSettings,
   type AgentCredential,
   type AgentMetrics,
+  type MetricsBucket,
+  type MetricsRange,
   type AgentRunLog,
+  type AgentProviderCallLog,
+  type AgentToolCallLog,
   type AgentSettings,
   type LegacyConfigSummary,
 } from "@/api/agent";
@@ -55,6 +61,20 @@ const sourceLabel = (value: string) =>
   value === "debug_console" ? "调试台" : "消息触发";
 const formatDuration = (value?: number | null) => value == null ? "—" : value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(1)}s`;
 function HeaderValue({ label, value }: { label:string; value:string }) { return <span className="whitespace-nowrap"><span className="text-slate-500">{label}</span><strong className="ml-1 text-slate-900 dark:text-white">{value}</strong></span>; }
+
+export function successRateColor(rate:number|null) {
+  if (rate == null) return "hsl(215 16% 82%)";
+  const percent=Math.max(0,Math.min(100,rate*100));
+  const hue=percent<=50?percent*.36:percent<=80?18+(percent-50)*.9:45+(percent-80)*3.75;
+  return `hsl(${hue} 68% 47%)`;
+}
+
+function MetricMatrix({title,kind,buckets}:{title:string;kind:'run'|'provider'|'tool';buckets:MetricsBucket[]}) {
+  const rate=(bucket:MetricsBucket)=>kind==='run'?bucket.agent_success_rate:kind==='provider'?bucket.provider_success_rate:bucket.tool_success_rate;
+  const count=(bucket:MetricsBucket)=>kind==='run'?bucket.agent_runs:kind==='provider'?bucket.provider_calls:bucket.tool_calls;
+  const detail=(bucket:MetricsBucket)=>kind==='run'?`Run ${bucket.agent_runs} · 成功 ${bucket.agent_success_count} · 失败 ${bucket.agent_failed_count} · 平均 ${formatDuration(bucket.agent_average_latency_ms)} · P95 ${formatDuration(bucket.agent_p95_latency_ms)}`:kind==='provider'?`调用 ${bucket.provider_calls} · 输入 ${bucket.prompt_tokens} · 输出 ${bucket.completion_tokens} · 缓存 ${bucket.cached_prompt_tokens} · 缓存率 ${bucket.cache_rate==null?'—':`${(bucket.cache_rate*100).toFixed(1)}%`}`:`调用 ${bucket.tool_calls} · 结果 ${bucket.tool_result_count} · 平均 ${formatDuration(bucket.tool_average_latency_ms)}`;
+  return <AgentSectionCard><div className="flex items-center justify-between"><h3 className="font-semibold text-slate-950">{title}</h3><span className="text-xs text-slate-500">{buckets.length} buckets</span></div><div className="mt-4 grid gap-1" style={{gridTemplateColumns:`repeat(${buckets.length},minmax(0,1fr))`}}>{buckets.map((bucket,index)=>{const label=`${title} 第 ${index+1} 个时段：${detail(bucket)}`;return <button key={bucket.start_at} type="button" aria-label={label} title={label} className="group relative h-8 rounded-sm outline-none transition-transform hover:z-10 hover:-translate-y-0.5 hover:scale-110 focus-visible:z-10 focus-visible:-translate-y-0.5 focus-visible:scale-110 focus-visible:ring-2 focus-visible:ring-blue-500" style={{backgroundColor:successRateColor(rate(bucket)),opacity:count(bucket)?1:.65}}><span className="sr-only">{detail(bucket)}</span></button>})}</div></AgentSectionCard>
+}
 
 function useAgentDashboard() {
   const [settings, setSettings] = useState<AgentSettings | null>(null);
@@ -95,6 +115,10 @@ export function AgentOverviewPage() {
   const { settings, credentials, metrics, error, loading, load } =
     useAgentDashboard();
   const active = credentials.find((item) => item.active);
+  const [metricRange,setMetricRange]=useState<MetricsRange>('24h');
+  const [matrixMetrics,setMatrixMetrics]=useState<AgentMetrics|null>(null);
+  useEffect(()=>{if(metrics&&metricRange==='24h')setMatrixMetrics(metrics)},[metrics,metricRange]);
+  const changeRange=async(next:MetricsRange)=>{setMetricRange(next);setMatrixMetrics(await getAgentMetrics(next))};
   const readiness = [
     {
       title: "配置模型与 Key",
@@ -342,6 +366,12 @@ export function AgentOverviewPage() {
           </div>
         )}
       </AgentSectionCard>
+      <section aria-label="Agent 业务健康矩阵" className="space-y-4">
+        <div className="flex items-center justify-between"><h2 className="text-lg font-semibold text-slate-950">业务健康矩阵</h2><div className="inline-flex rounded-lg border border-slate-200 bg-white p-1">{(['24h','7d','30d'] as MetricsRange[]).map((range)=><button type="button" key={range} className={`rounded-md px-3 py-1.5 text-sm font-semibold ${metricRange===range?'bg-slate-900 text-white':'text-slate-600'}`} onClick={()=>void changeRange(range)}>{range==='24h'?'1d':range}</button>)}</div></div>
+        <MetricMatrix title="咨询任务" kind="run" buckets={matrixMetrics?.buckets||[]}/>
+        <MetricMatrix title="模型调用" kind="provider" buckets={matrixMetrics?.buckets||[]}/>
+        <MetricMatrix title="工具调用" kind="tool" buckets={matrixMetrics?.buckets||[]}/>
+      </section>
     </AgentPageShell>
   );
 }
@@ -1012,6 +1042,9 @@ export function AgentRunsPage() {
   const { user } = useAuthStore();
   const dashboard = useAgentDashboard();
   const [rows, setRows] = useState<AgentRunLog[]>([]);
+  const [providerRows,setProviderRows]=useState<AgentProviderCallLog[]>([]);
+  const [toolRows,setToolRows]=useState<AgentToolCallLog[]>([]);
+  const [tab,setTab]=useState<'runs'|'providers'|'tools'>('runs');
   const [status, setStatus] = useState("");
   const [source, setSource] = useState("");
   const [range, setRange] = useState("24h");
@@ -1026,16 +1059,16 @@ export function AgentRunsPage() {
       setLoading(true);
       const hours = range === "24h" ? 24 : range === "7d" ? 24 * 7 : 24 * 30;
       const startTime = new Date(Date.now() - hours * 3_600_000).toISOString();
-      const result = await getAgentRuns({ page: pageNumber, page_size: 25, status, source, start_time: startTime, q: query.trim() });
-      setRows(result.items);
-      setTotal(result.total);
+      if(tab==='runs') { const result = await getAgentRuns({ page: pageNumber, page_size: 20, status, source, start_time: startTime, q: query.trim() }); setRows(result.items); setTotal(result.total); }
+      else if(tab==='providers') { const result=await getAgentProviderCalls({page:pageNumber,page_size:20,status:status||undefined,start_time:startTime});setProviderRows(result.items);setTotal(result.total); }
+      else { const result=await getAgentToolCalls({page:pageNumber,page_size:20,status:status||undefined,start_time:startTime,tool_name:query.trim()||undefined});setToolRows(result.items);setTotal(result.total); }
       setError(null);
     } catch (cause) {
       setError(getApiErrorMessage(cause, "运行记录暂时不可用"));
     } finally {
       setLoading(false);
     }
-  }, [pageNumber, query, range, source, status]);
+  }, [pageNumber, query, range, source, status, tab]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -1054,6 +1087,7 @@ export function AgentRunsPage() {
         actions={<div className="grid grid-cols-3 gap-x-5 gap-y-1 text-xs lg:grid-cols-6"><HeaderValue label="当前 Agent" value={user?.username || "当前用户"}/><HeaderValue label="作用域" value="当前平台用户"/><HeaderValue label="Agent 状态" value={dashboard.settings?.enabled ? "启用" : "停用"}/><HeaderValue label="触发方式" value={dashboard.settings?.trigger_mode === "incoming_draft" ? "消息草稿" : "手动调试"}/><HeaderValue label="Credential" value={dashboard.credentials.find(item => item.active)?.last_test_status === "healthy" ? "健康" : "异常"}/><HeaderValue label="商品服务" value={dashboard.settings?.active_product_source_id ? "已配置" : "未配置"}/></div>}
       />
       <AgentSectionCard className="overflow-hidden p-0">
+        <div className="flex gap-1 border-b border-slate-200 p-2" role="tablist">{([['runs','任务记录'],['providers','模型调用记录'],['tools','工具调用记录']] as const).map(([key,label])=><button key={key} type="button" role="tab" aria-selected={tab===key} className={`rounded-lg px-4 py-2 text-sm font-semibold ${tab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>{setPageNumber(1);setTab(key)}}>{label}</button>)}</div>
         <div className="flex flex-wrap items-end gap-3 border-b border-slate-200 p-4 dark:border-slate-700">
           <label className="text-sm font-medium">
             状态
@@ -1110,7 +1144,7 @@ export function AgentRunsPage() {
           code="agent_runs_load_failed"
         />
       )}
-        {loading ? (
+        {tab !== 'runs' ? (loading?<p className="p-6 text-sm text-slate-600">正在加载调用记录…</p>:<div className="h-[520px] overflow-auto"><table className="w-full min-w-[1100px] text-sm"><thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500"><tr>{(tab==='providers'?['Provider Call ID','Run','phase / attempt','Provider / Model','状态','输入 Token','输出 Token','缓存 Token','缓存率','latency','完成时间']:['Tool Call ID','Run','稳定工具名','状态','attempt','latency','result count','error code','完成时间']).map((label)=><th className="px-4 py-3" key={label}>{label}</th>)}</tr></thead><tbody>{tab==='providers'?providerRows.map((row)=><tr className="border-t" key={row.id}><td className="px-4 py-3">#{row.id}</td><td className="px-4 py-3"><button className="font-semibold text-emerald-700" onClick={()=>{setTab('runs');setQuery(String(row.agent_run_id||''))}}>#{row.agent_run_id||'—'}</button></td><td className="px-4 py-3">{row.request_type} / {row.attempt}</td><td className="px-4 py-3">DeepSeek / {row.model}</td><td className="px-4 py-3">{row.success?'成功':'失败'}</td><td className="px-4 py-3">{row.prompt_tokens??'—'}</td><td className="px-4 py-3">{row.completion_tokens??'—'}</td><td className="px-4 py-3">{row.cached_prompt_tokens??'—'}</td><td className="px-4 py-3">{row.prompt_tokens?`${(((row.cached_prompt_tokens||0)/row.prompt_tokens)*100).toFixed(1)}%`:'—'}</td><td className="px-4 py-3">{formatDuration(row.latency_ms)}</td><td className="px-4 py-3">{date(row.started_at)}</td></tr>):toolRows.map((row)=><tr className="border-t" key={row.id}><td className="px-4 py-3">#{row.id}</td><td className="px-4 py-3"><button className="font-semibold text-emerald-700" onClick={()=>{setTab('runs');setQuery(String(row.agent_run_id))}}>#{row.agent_run_id}</button></td><td className="px-4 py-3 font-mono text-xs">{row.tool_name}</td><td className="px-4 py-3">{row.success?'成功':'失败'}</td><td className="px-4 py-3">{row.sequence_no}</td><td className="px-4 py-3">{formatDuration(row.latency_ms)}</td><td className="px-4 py-3">—</td><td className="px-4 py-3">{row.error_code||'—'}</td><td className="px-4 py-3">{date(row.created_at)}</td></tr>)}</tbody></table></div>) : loading ? (
           <p className="p-6 text-sm text-slate-600 dark:text-slate-300">
             正在加载 Run…
           </p>
@@ -1195,7 +1229,7 @@ export function AgentRunsPage() {
             </table>
           </div>
         )}
-        <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-sm dark:border-slate-700"><span>共 {total} 条</span><div className="flex items-center gap-2"><button type="button" className={agentSecondaryButtonClass} disabled={pageNumber === 1} onClick={() => setPageNumber(value => value - 1)}>上一页</button><span>第 {pageNumber} 页</span><button type="button" className={agentSecondaryButtonClass} disabled={pageNumber * 25 >= total} onClick={() => setPageNumber(value => value + 1)}>下一页</button></div></div>
+        <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-sm dark:border-slate-700"><span>共 {total} 条 · 第 {pageNumber} / {Math.max(1,Math.ceil(total/20))} 页</span><div className="flex items-center gap-2"><button type="button" className={agentSecondaryButtonClass} disabled={pageNumber === 1} onClick={() => setPageNumber(value => value - 1)}>上一页</button><span>第 {pageNumber} 页</span><button type="button" className={agentSecondaryButtonClass} disabled={pageNumber * 20 >= total} onClick={() => setPageNumber(value => value + 1)}>下一页</button></div></div>
       </AgentSectionCard>
       {selected && (
         <div

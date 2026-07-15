@@ -12,12 +12,13 @@ describe('Agent Sidebar information architecture', () => {
     expect(agentGroup && isNavGroup(agentGroup)).toBe(true)
     if (!agentGroup || !isNavGroup(agentGroup)) throw new Error('Agent navigation group is missing')
     expect(agentGroup.children.map(item => item.section)).toEqual([
-      '总览', '配置', '配置', '商品能力', '商品能力', '商品能力', '运行验证', '运行验证',
+      '总览', '配置', '配置', '配置', '商品能力', '商品能力', '配置', '运行验证', '运行验证',
     ])
     expect(agentGroup.children.map(item => item.path)).toEqual([
       '/admin/agent/overview',
       '/admin/agent/model',
       '/admin/agent/reply-policy',
+      '/admin/agent/safety',
       '/admin/agent/product-sources',
       '/admin/agent/products',
       '/admin/agent/pricing',
@@ -47,7 +48,8 @@ describe('Agent Sidebar information architecture', () => {
     expect(routeTitles['/admin/agent/reply-policy']).toBe('回复策略')
     expect(routeTitles['/admin/agent/product-sources']).toBe('商品数据源')
     expect(routeTitles['/admin/agent/products']).toBe('商品查询')
-    expect(routeTitles['/admin/agent/pricing']).toBe('价格策略')
+    expect(routeTitles['/admin/agent/pricing']).toBe('销售策略')
+    expect(routeTitles['/admin/agent/safety']).toBe('安全策略')
     expect(routeTitles['/admin/agent/debug']).toBe('Agent 调试')
     expect(routeTitles['/admin/agent/runs']).toBe('运行记录')
   })

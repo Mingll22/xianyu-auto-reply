@@ -8,7 +8,6 @@ import {
   ExternalLink,
   FilterX,
   ImageOff,
-  PackageSearch,
   PanelLeftClose,
   Search,
   SlidersHorizontal,
@@ -39,7 +38,7 @@ import {
   agentSecondaryButtonClass,
 } from "./AgentPageLayout";
 
-const PAGE_SIZE = 10;
+const PAGE_SIZE = 20;
 const text = (value: string | null | undefined) => value?.trim() || "未提供";
 const stockLabel = (value: ProductCatalogItem["availability_state"]) =>
   value === "in_stock"
@@ -50,11 +49,15 @@ const stockLabel = (value: ProductCatalogItem["availability_state"]) =>
 
 function flattenCategories(
   rows: ProductCatalogCategory[],
+  expanded: Set<string>,
+  searchActive: boolean,
   depth = 0,
 ): Array<ProductCatalogCategory & { depth: number }> {
   return rows.flatMap((row) => [
     { ...row, depth },
-    ...flattenCategories(row.children || [], depth + 1),
+    ...(searchActive || expanded.has(row.category_id)
+      ? flattenCategories(row.children || [], expanded, searchActive, depth + 1)
+      : []),
   ]);
 }
 
@@ -70,6 +73,7 @@ export function ProductCatalogPage() {
   const [copied, setCopied] = useState(false);
   const [categoryQuery, setCategoryQuery] = useState("");
   const [categoryCollapsed, setCategoryCollapsed] = useState(false);
+  const [expandedCategories,setExpandedCategories]=useState<Set<string>>(()=>new Set());
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const filters = useMemo<ProductCatalogFilters>(
     () => ({
@@ -153,8 +157,8 @@ export function ProductCatalogPage() {
     };
   }, [load]);
   const categoryRows = useMemo(
-    () => flattenCategories(categories),
-    [categories],
+    () => flattenCategories(categories,expandedCategories,Boolean(categoryQuery.trim())),
+    [categories,expandedCategories,categoryQuery],
   );
   const visibleCategories = useMemo(
     () =>
@@ -192,6 +196,8 @@ export function ProductCatalogPage() {
       `/admin/agent/debug?question=${encodeURIComponent(`${item.title}还有货吗？`)}`,
     );
   };
+  const currentPage = Math.floor(Number(filters.offset || 0) / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil((page?.total || 0) / PAGE_SIZE));
 
   return (
     <AgentPageShell>
@@ -277,22 +283,16 @@ export function ProductCatalogPage() {
                   全部分类
                 </button>
                 {visibleCategories.map((row) => (
-                  <button
-                    type="button"
+                  <div
                     key={row.category_id}
-                    className={`flex w-full items-center justify-between rounded py-1.5 pr-2 text-left text-sm ${filters.category_typeid === row.category_id ? "bg-emerald-50 font-semibold text-emerald-800" : "hover:bg-slate-50"}`}
+                    className={`flex w-full items-center rounded text-sm ${filters.category_typeid === row.category_id ? "bg-emerald-50 font-semibold text-emerald-800" : "hover:bg-slate-50"}`}
                     style={{
                       paddingLeft: `${8 + Math.min(row.depth, 5) * 14}px`,
                     }}
-                    onClick={() => update({ category_typeid: row.category_id })}
                   >
-                    <span className="truncate">{row.category_name}</span>
-                    {row.child_count > 0 && (
-                      <span className="text-[10px] text-slate-400">
-                        {row.child_count}
-                      </span>
-                    )}
-                  </button>
+                    {row.children?.length ? <button type="button" className="p-1" aria-label={`${expandedCategories.has(row.category_id)?'折叠':'展开'} ${row.category_name}`} onClick={()=>setExpandedCategories((current)=>{const next=new Set(current);if(next.has(row.category_id))next.delete(row.category_id);else next.add(row.category_id);return next})}><ChevronRight className={expandedCategories.has(row.category_id)?'rotate-90':''} size={13}/></button>:<span className="w-[21px]"/>}
+                    <button type="button" className="flex min-w-0 flex-1 items-center justify-between py-1.5 pr-2 text-left" onClick={() => update({ category_typeid: row.category_id })}><span className="truncate">{row.category_name}</span><span className="text-[10px] text-slate-400">{row.child_count}</span></button>
+                  </div>
                 ))}
               </div>
             </>
@@ -456,24 +456,13 @@ export function ProductCatalogPage() {
             )}
           </AgentSectionCard>
           <AgentSectionCard className="overflow-hidden rounded-t-none p-0">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-700">
-              <div>
-                <h2 className="font-semibold">真实商品结果</h2>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-300">
-                  共 {page?.total ?? 0} 条 · 当前显示 {page?.items.length ?? 0}{" "}
-                  条
-                </p>
-              </div>
-              <PackageSearch className="text-emerald-600" size={20} />
-            </div>
             {page?.items.length ? (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] text-sm">
+              <div>
+                <table className="w-full min-w-[840px] text-sm">
                   <thead className="bg-slate-50 text-left text-xs text-slate-500 dark:bg-slate-950/35 dark:text-slate-300">
                     <tr>
                       {[
                         "商品",
-                        "品牌 / 型号",
                         "SKU",
                         "分类",
                         "库存",
@@ -502,18 +491,12 @@ export function ProductCatalogPage() {
                               )}
                             </div>
                             <div className="max-w-[360px]">
-                              <p className="font-semibold">{item.title}</p>
+                              <p className="font-semibold">{item.display_name || item.title}</p>
                               <p className="mt-1 truncate font-mono text-[11px] text-slate-400">
                                 {item.product_id}
                               </p>
                             </div>
                           </div>
-                        </td>
-                        <td className="px-5 py-4">
-                          <p>{text(item.brand)}</p>
-                          <p className="mt-1 text-xs text-slate-500 dark:text-slate-300">
-                            {text(item.model)}
-                          </p>
                         </td>
                         <td className="px-5 py-4 font-mono text-xs">
                           {text(item.sku)}
@@ -570,7 +553,7 @@ export function ProductCatalogPage() {
             )}
             <div className="flex items-center justify-between border-t border-slate-200 px-5 py-4 dark:border-slate-700">
               <span className="text-xs text-slate-500 dark:text-slate-300">
-                第 {Math.floor(Number(filters.offset || 0) / PAGE_SIZE) + 1} 页
+                共 {page?.total ?? 0} 条 · 第 {Math.floor(Number(filters.offset || 0) / PAGE_SIZE) + 1} / {Math.max(1,Math.ceil((page?.total||0)/PAGE_SIZE))} 页
               </span>
               <div className="flex gap-2">
                 <button
@@ -592,6 +575,11 @@ export function ProductCatalogPage() {
                   <ChevronLeft size={15} />
                   上一页
                 </button>
+                {currentPage > 2 && <button type="button" className={agentSecondaryButtonClass} onClick={()=>update({offset:0},false)}>1</button>}
+                {currentPage > 3 && <span className="px-1 py-2 text-slate-400">…</span>}
+                <span className="rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white">{currentPage}</span>
+                {currentPage < totalPages - 2 && <span className="px-1 py-2 text-slate-400">…</span>}
+                {currentPage < totalPages - 1 && <button type="button" className={agentSecondaryButtonClass} onClick={()=>update({offset:(totalPages-1)*PAGE_SIZE},false)}>{totalPages}</button>}
                 <button
                   type="button"
                   className={agentSecondaryButtonClass}

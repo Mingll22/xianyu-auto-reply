@@ -998,7 +998,7 @@ export function AgentDebugPage() {
             </div>
           </div>
           <section
-            className="grid max-w-[980px] shrink grid-cols-4 gap-x-5 gap-y-1.5 overflow-hidden lg:grid-cols-6 2xl:grid-cols-8"
+            className="flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-3 overflow-hidden"
             aria-label="调试运行状态"
           >
             <HeaderFact
@@ -1033,7 +1033,7 @@ export function AgentDebugPage() {
               label="工具"
               value={String(settings?.allowed_tools?.length || 0)}
             />
-            <HeaderFact label="价格策略" value="服务端校验" />
+            <HeaderFact label="销售/价格策略" value="服务端校验" />
             {selectedSession && (
               <HeaderFact label="Session" value={selectedSession.slice(0, 8)} />
             )}{" "}
@@ -1331,9 +1331,11 @@ export function AgentDebugPage() {
                         <span>Run #{message.agent_run_id}</span>
                       )}
                     </div>
-                    <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-slate-900 dark:text-slate-100">
-                      {normalizeChatPlainText(message.content)}
-                    </p>
+                    {message.role === "assistant" && message.reply_group ? (
+                      <div className="mt-2 space-y-1.5" aria-label={`Agent 回复组，共 ${message.reply_group.segment_count} 条短消息`}>
+                        {message.reply_group.segments.map((segment,index)=><p key={`${message.reply_group!.reply_group_id}:${index}`} className="w-fit max-w-full rounded-2xl rounded-bl-md bg-white px-3 py-2 text-sm leading-6 text-slate-900 shadow-sm ring-1 ring-slate-200 dark:bg-slate-900 dark:text-slate-100 dark:ring-slate-700">{normalizeChatPlainText(segment)}</p>)}
+                      </div>
+                    ) : <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-slate-900 dark:text-slate-100">{normalizeChatPlainText(message.content)}</p>}
                     <div
                       className={`mt-1 flex gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 ${message.role === "user" ? "justify-end" : ""}`}
                     >

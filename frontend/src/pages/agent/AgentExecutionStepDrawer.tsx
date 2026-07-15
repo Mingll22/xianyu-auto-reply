@@ -647,9 +647,10 @@ export function AgentExecutionStepDrawer({
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
+  const [activeTab,setActiveTab]=useState<'flow'|'business'|'metrics'|'error'|'technical'>(()=>step?.status==='failed'&&step.kind!=='output_validation'?'error':'business');
   useEffect(() => {
     if (!step) return;
-    closeRef.current?.focus();
+    closeRef.current?.focus(); setActiveTab(step.status==='failed'&&step.kind!=='output_validation'?'error':'business');
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
@@ -769,8 +770,9 @@ export function AgentExecutionStepDrawer({
             <X size={20} />
           </button>
         </header>
+        <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-950" aria-label="步骤详情标签">{([['flow','数据流'],['business','业务详情'],['metrics','指标'],...(error?[['error','错误与处置'] as const]:[]),['technical','技术信息']] as const).map(([key,label])=><button type="button" key={key} className={`whitespace-nowrap rounded-md px-3 py-2 text-sm font-semibold ${activeTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`} onClick={()=>setActiveTab(key)}>{label}</button>)}</nav>
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
-          <Section title="数据流">
+          {activeTab==='flow' && <Section title="数据流">
             <Rows
               values={[
                 ["输入", detail.data_flow?.input],
@@ -778,10 +780,9 @@ export function AgentExecutionStepDrawer({
                 ["输出", detail.data_flow?.output || step.summary],
               ]}
             />
-          </Section>
-          <div className="my-5 border-t border-slate-300 dark:border-slate-700" />
-          {detailView}
-          <Section title="指标">
+          </Section>}
+          {activeTab==='business' && detailView}
+          {activeTab==='metrics' && <Section title="指标">
             <Rows
               values={[
                 ["耗时", executionStepDuration(step)],
@@ -792,8 +793,8 @@ export function AgentExecutionStepDrawer({
                 ["结果数", detail.result_count],
               ]}
             />
-          </Section>
-          {error ? (
+          </Section>}
+          {activeTab==='error' && error ? (
             <Section title="错误与处置">
               <Rows
                 values={[
@@ -806,14 +807,7 @@ export function AgentExecutionStepDrawer({
               />
             </Section>
           ) : null}
-          <details className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-800">
-            <summary className="cursor-pointer text-sm font-semibold text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:text-white">
-              技术信息
-            </summary>
-            <div className="mt-3">
-              <SafeJsonViewer label="安全技术投影" value={technical} />
-            </div>
-          </details>
+          {activeTab==='technical' && <SafeJsonViewer label="安全技术投影" value={technical} />}
         </div>
       </aside>
     </div>

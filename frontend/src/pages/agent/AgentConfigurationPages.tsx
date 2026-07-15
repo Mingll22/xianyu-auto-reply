@@ -16,6 +16,7 @@ import {
   getAgentToolGroups,
   getBusinessPromptTemplate,
   getPricingPolicy,
+  getSafetyPolicy,
   getProductCatalogCategories,
   getProductCatalogHealth,
   getProductCatalogProduct,
@@ -24,11 +25,14 @@ import {
   updateAgentSettings,
   updateAgentToolPermission,
   updatePricingPolicy,
+  updateSafetyPolicy,
   type AgentCredential,
   type AgentSettings,
   type AgentToolGroup,
   type PricingPolicy,
   type PricingPolicyInput,
+  type ProtectedCostField,
+  type SafetyPolicy,
   type ProductCatalogHealth,
   type ProductSource,
 } from "@/api/agent";
@@ -534,21 +538,22 @@ export function AgentProductSourcesPage() {
 
 export function AgentPricingPage() {
   const [policy, setPolicy] = useState<PricingPolicy | null>(null);
-  const [form, setForm] = useState<Record<string, string | boolean>>({
+  const [form, setForm] = useState<Record<string, string | boolean | string[]>>({
     enabled: false,
-    cost_mapping_name: "",
-    minimum_profit_rate: "",
-    target_profit_rate_min: "",
-    target_profit_rate_max: "",
-    min_absolute_profit: "",
-    shipping_cost: "",
+    selected_cost_fields: ["recprice", "costprice", "dprecprice", "preprice"],
+    minimum_profit_rate: "10",
+    target_profit_rate_min: "20",
+    target_profit_rate_max: "30",
+    min_absolute_profit: "50",
+    shipping_cost: "0",
     shipping_included: false,
-    initial_target: "",
-    counter_target: "",
-    final_target: "",
-    quote_ttl: "",
-    price_freshness: "",
-    max_quantity: "1",
+    initial_target: "30",
+    counter_target: "20",
+    final_target: "10",
+    max_rounds: "2",
+    below_floor_action: "manual_review",
+    quote_ttl: "15",
+    price_freshness: "24",
   });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -560,7 +565,7 @@ export function AgentPricingPage() {
         if (!value) return;
         setForm({
           enabled: value.enabled,
-          cost_mapping_name: value.cost_mapping_name || "",
+          selected_cost_fields: value.selected_cost_fields_json,
           minimum_profit_rate:
             value.minimum_profit_rate_bps == null
               ? ""
@@ -579,12 +584,13 @@ export function AgentPricingPage() {
               ? ""
               : String(value.shipping_cost_fen / 100),
           shipping_included: value.shipping_included,
-          initial_target: String(value.initial_target_margin_bps / 100),
-          counter_target: String(value.counter_target_margin_bps / 100),
-          final_target: String(value.final_target_margin_bps / 100),
-          quote_ttl: String(value.quote_ttl_seconds),
-          price_freshness: String(value.price_freshness_seconds),
-          max_quantity: String(value.max_quantity),
+          initial_target: String((value.initial_markup_bps ?? value.initial_target_margin_bps) / 100),
+          counter_target: String((value.counter_markup_bps ?? value.counter_target_margin_bps) / 100),
+          final_target: String((value.final_markup_bps ?? value.final_target_margin_bps) / 100),
+          max_rounds: String(value.max_auto_negotiation_rounds),
+          below_floor_action: value.below_floor_action,
+          quote_ttl: String(value.quote_ttl_seconds / 60),
+          price_freshness: String(value.price_freshness_seconds / 3600),
         });
       })
       .catch((cause) =>
@@ -594,25 +600,8 @@ export function AgentPricingPage() {
   const text = (key: string) => String(form[key] ?? "");
   const number = (key: string, scale = 1) =>
     text(key) === "" ? null : Math.round(Number(text(key)) * scale);
-  const required = [
-    "cost_mapping_name",
-    "minimum_profit_rate",
-    "target_profit_rate_min",
-    "target_profit_rate_max",
-    "min_absolute_profit",
-    "shipping_cost",
-    "initial_target",
-    "counter_target",
-    "final_target",
-    "quote_ttl",
-    "price_freshness",
-    "max_quantity",
-  ];
-  const complete = required.every(
-    (key) =>
-      text(key) !== "" &&
-      Number.isFinite(key === "cost_mapping_name" ? 0 : Number(text(key))),
-  );
+  const selected = form.selected_cost_fields as ProtectedCostField[];
+  const complete = selected.length > 0 && ["minimum_profit_rate","target_profit_rate_min","target_profit_rate_max","min_absolute_profit","shipping_cost","initial_target","counter_target","final_target","max_rounds","quote_ttl","price_freshness"].every((key) => text(key) !== "" && Number.isFinite(Number(text(key))));
   const save = async () => {
     if (!complete) {
       setMessage("请完整填写正式业务参数；在此之前价格策略保持禁用。");
@@ -621,7 +610,10 @@ export function AgentPricingPage() {
     const payload: PricingPolicyInput = {
       enabled: Boolean(form.enabled),
       currency: "CNY",
-      cost_mapping_name: "cost_price",
+      pricing_basis_mode: "cost_markup_v1",
+      selected_cost_fields_json: selected,
+      cost_aggregation_rule: "max_positive",
+      cost_mapping_name: "protected_cost_candidates_v1",
       minimum_profit_rate_bps: number("minimum_profit_rate", 100),
       target_profit_rate_min_bps: number("target_profit_rate_min", 100),
       target_profit_rate_max_bps: number("target_profit_rate_max", 100),
@@ -631,9 +623,21 @@ export function AgentPricingPage() {
       initial_target_margin_bps: number("initial_target", 100)!,
       counter_target_margin_bps: number("counter_target", 100)!,
       final_target_margin_bps: number("final_target", 100)!,
-      quote_ttl_seconds: number("quote_ttl")!,
-      price_freshness_seconds: number("price_freshness")!,
-      max_quantity: number("max_quantity")!,
+      initial_markup_bps: number("initial_target", 100),
+      counter_markup_bps: number("counter_target", 100),
+      final_markup_bps: number("final_target", 100),
+      max_auto_negotiation_rounds: number("max_rounds")!,
+      below_floor_action: text("below_floor_action") as "reject"|"manual_review",
+      invalid_price_action: "manual_review",
+      shipping_policy: "unconfirmed",
+      shipping_bearer: "unconfirmed",
+      fixed_shipping_fen: null,
+      dispatch_policy: "unconfirmed",
+      after_sales_policy: "manual_confirmation",
+      return_policy: "manual_confirmation",
+      quote_ttl_seconds: number("quote_ttl", 60)!,
+      price_freshness_seconds: number("price_freshness", 3600)!,
+      max_quantity: 100,
     };
     try {
       setSaving(true);
@@ -646,14 +650,14 @@ export function AgentPricingPage() {
       setSaving(false);
     }
   };
-  const set = (key: string, value: string | boolean) =>
+  const set = (key: string, value: string | boolean | string[]) =>
     setForm((current) => ({ ...current, [key]: value }));
   return (
     <AgentPageShell>
       <AgentPageHeader
-        eyebrow="商品能力"
-        title="价格策略"
-        description="公开报价由服务端使用整数 fen 与 bps 复核；成本值不会进入模型或商品页面。"
+        eyebrow="配置"
+        title="销售策略"
+        actions={<SectionHelp label="销售策略说明">公开政策可进入 Agent 上下文；成本、利润、硬底价和计算过程始终只在服务端受保护边界内使用。</SectionHelp>}
       />
       {error && (
         <SafeErrorPanel
@@ -665,7 +669,7 @@ export function AgentPricingPage() {
       <AgentSectionCard>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="font-semibold">报价策略</h2>
+            <h2 className="font-semibold">利润设置</h2>
             <SectionHelp label="价格公式说明">
               最低售价 = 成本 + max(向上取整的成本乘最低利润率, 最低绝对利润) +
               运费。各阶段目标报价不得低于最低售价。
@@ -681,7 +685,7 @@ export function AgentPricingPage() {
               disabled={!complete}
               onChange={(event) => set("enabled", event.target.checked)}
             />
-            启用价格策略
+            启用自动报价
           </label>
         </div>
         {!complete && (
@@ -690,31 +694,17 @@ export function AgentPricingPage() {
           </div>
         )}
         <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          <label className="text-sm font-medium">
-            成本字段来源
-            <select
-              id="agent-pricing-cost-mapping"
-              name="cost_mapping_name"
-              className={agentFieldClass}
-              value={text("cost_mapping_name")}
-              onChange={(event) => set("cost_mapping_name", event.target.value)}
-            >
-              <option value="">请选择受保护映射</option>
-              <option value="cost_price">成本价格映射</option>
-            </select>
-          </label>
+          <fieldset className="md:col-span-2 xl:col-span-3">
+            <legend className="text-sm font-medium">受保护成本候选字段</legend>
+            <div className="mt-2 flex flex-wrap gap-2">{(["recprice","costprice","dprecprice","preprice"] as ProtectedCostField[]).map((field) => <label key={field} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm"><input type="checkbox" checked={selected.includes(field)} onChange={(event) => set("selected_cost_fields", event.target.checked ? [...selected,field] : selected.filter((item) => item !== field))}/><code>{field}</code></label>)}</div>
+            <p className="mt-2 text-xs text-slate-500">聚合：max_positive（只显示字段语义，不显示任何实际成本值）</p>
+          </fieldset>
           {[
             ["minimum_profit_rate", "最低利润率（%）"],
             ["target_profit_rate_min", "目标利润率下限（%）"],
             ["target_profit_rate_max", "目标利润率上限（%）"],
             ["min_absolute_profit", "最低绝对利润（元）"],
             ["shipping_cost", "运费（元）"],
-            ["initial_target", "初次报价目标（%）"],
-            ["counter_target", "砍价报价目标（%）"],
-            ["final_target", "最终报价目标（%）"],
-            ["quote_ttl", "Quote TTL（秒）"],
-            ["price_freshness", "成本新鲜度（秒）"],
-            ["max_quantity", "最大数量"],
           ].map(([key, label]) => (
             <label className="text-sm font-medium" key={key}>
               {label}
@@ -737,18 +727,6 @@ export function AgentPricingPage() {
               />
             </label>
           ))}
-          <label className="flex items-center gap-2 self-end pb-2 text-sm font-medium">
-            <input
-              id="agent-pricing-shipping-included"
-              name="shipping_included"
-              type="checkbox"
-              checked={Boolean(form.shipping_included)}
-              onChange={(event) =>
-                set("shipping_included", event.target.checked)
-              }
-            />
-            公开报价包含运费
-          </label>
         </div>
         <div className="mt-5 flex items-center gap-3">
           <button
@@ -762,7 +740,7 @@ export function AgentPricingPage() {
             ) : (
               <Save size={16} />
             )}
-            保存价格策略
+            保存销售策略
           </button>
           <span className="text-xs text-slate-500">
             只展示公开报价结果；不展示成本或硬底价。
@@ -770,8 +748,23 @@ export function AgentPricingPage() {
         </div>
         {message && <p className="mt-3 text-sm text-slate-600">{message}</p>}
       </AgentSectionCard>
+      <AgentSectionCard>
+        <div className="flex items-center gap-2"><h2 className="font-semibold">砍价策略</h2><SectionHelp label="砍价安全边界">模型不能绕过硬底价；价格缺失、过期或异常一律进入人工确认。</SectionHelp></div>
+        <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-5">{[["initial_target","首次报价（%）"],["counter_target","正常还价（%）"],["final_target","最终底线（%）"],["max_rounds","最多自动议价轮数"]].map(([key,label]) => <label key={key} className="text-sm font-medium">{label}<input className={agentFieldClass} type="number" value={text(key)} onChange={(event)=>set(key,event.target.value)}/></label>)}<label className="text-sm font-medium">低于硬底价<select className={agentFieldClass} value={text("below_floor_action")} onChange={(event)=>set("below_floor_action",event.target.value)}><option value="manual_review">人工确认</option><option value="reject">拒绝</option></select></label></div>
+      </AgentSectionCard>
+      <div className="grid gap-4 lg:grid-cols-2">
+        {[['运费与包邮',['包邮：未确认','运费承担：未确认','固定运费：未设置']],['发货政策',['发货时效：未确认']],['售后政策',['售后范围：人工确认']],['退货政策',['退货政策：人工确认']]].map(([title,items]) => <AgentSectionCard key={title as string}><div className="flex items-center gap-2"><h2 className="font-semibold">{title}</h2><SectionHelp label={`${title}说明`}>未确认的业务事实不会被 Agent 承诺。</SectionHelp></div><ul className="mt-4 space-y-2 text-sm text-slate-700">{(items as string[]).map((item)=><li key={item}>{item}</li>)}</ul></AgentSectionCard>)}
+      </div>
     </AgentPageShell>
   );
+}
+
+export function AgentSafetyPage() {
+  const [policy,setPolicy]=useState<SafetyPolicy|null>(null); const [message,setMessage]=useState<string|null>(null);
+  useEffect(()=>{ void getSafetyPolicy().then(setPolicy).catch((cause)=>setMessage(getApiErrorMessage(cause,"安全策略加载失败"))) },[]);
+  const toggle=(code:string,enabled:boolean)=>setPolicy((current)=>current?{...current,rules:current.rules.map((rule)=>rule.code===code?{...rule,enabled}:rule)}:current);
+  const save=async()=>{if(!policy)return;try{const next=await updateSafetyPolicy(policy.rules);setPolicy(next);setMessage(`安全策略已保存为 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,"安全策略保存失败"))}};
+  return <AgentPageShell><AgentPageHeader eyebrow="配置" title="安全策略" actions={<SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp>}/>{message&&<p className="rounded-lg bg-slate-50 p-3 text-sm">{message}</p>}<AgentSectionCard><div className="flex items-center justify-between"><h2 className="font-semibold">规则注册表</h2><span className="text-xs text-slate-500">{policy?`${policy.registry_version} · v${policy.version}`:"加载中"}</span></div><div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="text-xs text-slate-500"><tr>{['规则名称','Rule code','作用范围','级别','类型','启用'].map((item)=><th key={item} className="px-3 py-2">{item}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{policy?.rules.map((rule)=><tr key={rule.code}><td className="px-3 py-3"><strong>{rule.name}</strong><p className="mt-1 max-w-md text-xs text-slate-500">{rule.description}</p></td><td className="px-3 py-3 font-mono text-xs">{rule.code}</td><td className="px-3 py-3">{rule.scope}</td><td className="px-3 py-3">{rule.severity}</td><td className="px-3 py-3">{rule.hard_rule?<span className="inline-flex items-center gap-1"><ShieldCheck size={14}/>硬规则</span>:"业务规则"}</td><td className="px-3 py-3"><input aria-label={`${rule.name}启用状态`} type="checkbox" checked={rule.enabled} disabled={rule.hard_rule} onChange={(event)=>toggle(rule.code,event.target.checked)}/></td></tr>)}</tbody></table></div><button className={`${agentPrimaryButtonClass} mt-5`} type="button" disabled={!policy} onClick={()=>void save()}><Save size={16}/>保存安全策略</button></AgentSectionCard></AgentPageShell>
 }
 
 type LiveChecks = {

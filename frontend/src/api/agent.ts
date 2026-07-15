@@ -58,6 +58,7 @@ export interface HealthCheckSummary {
 
 export interface MetricsBucket {
   start_at: string
+  end_at: string | null
   provider_calls: number
   provider_success_count: number
   provider_failed_count: number
@@ -67,12 +68,22 @@ export interface MetricsBucket {
   agent_failed_count: number
   agent_success_rate: number | null
   tool_calls: number
+  tool_success_count: number
+  tool_failed_count: number
   tool_success_rate: number | null
+  tool_result_count: number
+  tool_name_summary: Record<string,number>
   prompt_tokens: number
   completion_tokens: number
   cached_prompt_tokens: number
+  cache_rate: number | null
   total_tokens: number
   average_latency_ms: number | null
+  provider_average_latency_ms:number|null
+  tool_average_latency_ms:number|null
+  agent_average_latency_ms:number|null
+  agent_p95_latency_ms:number|null
+  last_completed_at:string|null
 }
 
 export interface AgentMetrics extends MetricsBucket {
@@ -139,6 +150,7 @@ export interface AgentProviderCallLog {
   agent_run_id: number | null
   model: string
   request_type: string
+  attempt: number
   success: boolean
   http_status: number | null
   error_type: string | null
@@ -146,6 +158,7 @@ export interface AgentProviderCallLog {
   latency_ms: number | null
   prompt_tokens: number | null
   completion_tokens: number | null
+  cached_prompt_tokens: number | null
   total_tokens: number | null
   tool_call_count: number
   credential_version: number
@@ -254,7 +267,7 @@ export interface DebugSession {
   archived: boolean
   item_id: string | null
   linked_item?: DebugLinkedItem | null
-  messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string }>
+  messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string; reply_group?:{reply_group_id:string;segments:string[];segment_count:number;delimiter_version:string}|null }>
   page:number
   page_size:number
   total_messages:number
@@ -278,7 +291,7 @@ export interface AgentToolGroup { id:number;name:string;group_type:string;provid
 export interface ProductCatalogSourceHealth { id:number; name:string; version:number; config_hash:string; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null }
 export interface ProductCatalogHealth { status:'healthy'; source:ProductCatalogSourceHealth }
 export interface ProductCatalogCategory { category_id:string; category_name:string; parent_id:string|null; path:string|null; level:number|null; child_count:number; children:ProductCatalogCategory[] }
-export interface ProductCatalogItem { product_id:string; title:string; brand:string|null; model:string|null; sku:string|null; model_or_sku:string|null; category_id:string|null; category_name:string|null; category_path:string|null; availability_state:ProductAvailabilityState; specification:string|null; description:string|null; image_available:boolean; updated_at:string|null }
+export interface ProductCatalogItem { product_id:string; title:string; display_name:string|null;brand:string|null; model:string|null; sku:string|null; model_or_sku:string|null; category_id:string|null; category_name:string|null; category_path:string|null;primary_category:string|null;secondary_category:string|null; availability_state:ProductAvailabilityState; specification:string|null; description:string|null; image_available:boolean; updated_at:string|null }
 export interface ProductCatalogPage { items:ProductCatalogItem[]; total:number; limit:number; offset:number; has_more:boolean }
 export interface ProductCatalogFilters { q?:string; category_re?:string; brand?:string; usercode?:string; fullname?:string; category_typeid?:string; include_children?:boolean; only_in_stock?:boolean; only_updated?:boolean; updated_after?:string; sort?:string; limit?:number; offset?:number }
 export interface LegacyConfigSummary {
@@ -314,10 +327,15 @@ export const getProductCatalogHealth = () => get<ProductCatalogHealth>(`${PRODUC
 export const getProductCatalogCategories = () => get<{items:ProductCatalogCategory[]}>(`${PRODUCT_CATALOG_PREFIX}/categories`)
 export const getProductCatalogProducts = (filters:ProductCatalogFilters) => get<ProductCatalogPage>(`${PRODUCT_CATALOG_PREFIX}/products?${catalogQuery(filters)}`)
 export const getProductCatalogProduct = (productId:string) => get<ProductCatalogItem>(`${PRODUCT_CATALOG_PREFIX}/products/${encodeURIComponent(productId)}`)
-export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY'; cost_mapping_name:'cost_price'|null;minimum_profit_rate_bps:number|null;target_profit_rate_min_bps:number|null;target_profit_rate_max_bps:number|null;shipping_cost_fen:number|null;shipping_included:boolean;min_absolute_profit_fen:number;initial_target_margin_bps:number;counter_target_margin_bps:number;final_target_margin_bps:number;quote_ttl_seconds:number;price_freshness_seconds:number;max_quantity:number;version:number;created_at:string;updated_at:string }
+export type ProtectedCostField = 'recprice'|'costprice'|'dprecprice'|'preprice'
+export interface PricingPolicy { id:number; platform_user_id:number; enabled:boolean; currency:'CNY';pricing_basis_mode:'legacy_gross_margin_v1'|'cost_markup_v1';selected_cost_fields_json:ProtectedCostField[];cost_aggregation_rule:'max_positive';cost_mapping_name:'cost_price'|'protected_cost_candidates_v1'|null;minimum_profit_rate_bps:number|null;target_profit_rate_min_bps:number|null;target_profit_rate_max_bps:number|null;shipping_cost_fen:number|null;shipping_included:boolean;min_absolute_profit_fen:number;initial_target_margin_bps:number;counter_target_margin_bps:number;final_target_margin_bps:number;initial_markup_bps:number|null;counter_markup_bps:number|null;final_markup_bps:number|null;max_auto_negotiation_rounds:number;below_floor_action:'reject'|'manual_review';invalid_price_action:'manual_review';shipping_policy:'unconfirmed'|'free_shipping'|'buyer_paid'|'seller_paid';shipping_bearer:'unconfirmed'|'buyer'|'seller';fixed_shipping_fen:number|null;dispatch_policy:'unconfirmed';after_sales_policy:'manual_confirmation';return_policy:'manual_confirmation';quote_ttl_seconds:number;price_freshness_seconds:number;max_quantity:number;version:number;created_at:string;updated_at:string }
 export type PricingPolicyInput = Omit<PricingPolicy, 'id'|'platform_user_id'|'version'|'created_at'|'updated_at'>
 export const getPricingPolicy = () => get<PricingPolicy | null>('/api/v1/admin/agent-pricing/policy')
 export const updatePricingPolicy = (payload:PricingPolicyInput) => put<PricingPolicy>('/api/v1/admin/agent-pricing/policy', payload)
+export interface SafetyPolicyRule { code:string;name:string;description:string;scope:string;severity:'critical'|'high'|'medium'|'low';hard_rule:boolean;enabled:boolean }
+export interface SafetyPolicy { platform_user_id:number;version:number;registry_version:string;policy_hash:string;rules:SafetyPolicyRule[] }
+export const getSafetyPolicy = () => get<SafetyPolicy>('/api/v1/admin/agent-settings/safety-policy')
+export const updateSafetyPolicy = (rules:SafetyPolicyRule[]) => put<SafetyPolicy>('/api/v1/admin/agent-settings/safety-policy', { rules })
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
 export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)
@@ -328,11 +346,12 @@ export const deleteAgentCredential = (id:number) => import('@/utils/request').th
 export const activateAgentCredential = (id:number) => post<AgentCredential>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/activate`)
 export const testAgentCredential = (id:number) => post<ApiResponse>(`${ADMIN_SETTINGS_PREFIX}/credentials/${id}/test`)
 export const getAgentRuns = (filters: {page?:number;page_size?:number;status?:string;source?:string;start_time?:string;end_time?:string;q?:string} = {}) => {
-  const query = new URLSearchParams(Object.entries({page:1,page_size:50,...filters}).filter(([,value]) => value !== undefined && value !== '') as Array<[string,string]>).toString()
+  const query = new URLSearchParams(Object.entries({page:1,page_size:20,...filters}).filter(([,value]) => value !== undefined && value !== '') as Array<[string,string]>).toString()
   return get<AgentLogPage<AgentRunLog>>(`${OBSERVABILITY_PREFIX}/runs?${query}`)
 }
-export const getAgentProviderCalls = () => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?page=1&page_size=50`)
-export const getAgentToolCalls = () => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?page=1&page_size=50`)
+const logQuery = (filters:Record<string,string|number|undefined>) => new URLSearchParams(Object.entries({page:1,page_size:20,...filters}).filter(([,value]) => value !== undefined && String(value).length > 0).map(([key,value]) => [key,String(value)])).toString()
+export const getAgentProviderCalls = (filters:Record<string,string|number|undefined>={}) => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?${logQuery(filters)}`)
+export const getAgentToolCalls = (filters:Record<string,string|number|undefined>={}) => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?${logQuery(filters)}`)
 export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
 export const getBusinessPromptTemplate = () => get<{template:string;template_version:string}>(`${ADMIN_SETTINGS_PREFIX}/business-prompt-template`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
