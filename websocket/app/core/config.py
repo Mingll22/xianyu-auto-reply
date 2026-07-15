@@ -49,6 +49,18 @@ class WebSocketConfig(BaseConfig):
     captcha_drissionpage_headless: bool = Field(
         default=True, alias="CAPTCHA_DRISSIONPAGE_HEADLESS"
     )
+    risk_recovery_base_delay_seconds: float = Field(
+        default=30.0, alias="RISK_RECOVERY_BASE_DELAY_SECONDS"
+    )
+    risk_recovery_max_delay_seconds: float = Field(
+        default=900.0, alias="RISK_RECOVERY_MAX_DELAY_SECONDS"
+    )
+    risk_recovery_max_failures: int = Field(
+        default=3, alias="RISK_RECOVERY_MAX_FAILURES"
+    )
+    captcha_risk_total_timeout_seconds: float = Field(
+        default=90.0, alias="CAPTCHA_RISK_TOTAL_TIMEOUT_SECONDS"
+    )
     
     # 服务间通信URL
     backend_web_service_url: str = Field(

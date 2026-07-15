@@ -74,6 +74,7 @@ export interface Account {
 }
 
 export interface AccountDetail extends Account {
+  online_state?: 'online' | 'offline' | 'unknown' | 'risk_cooldown' | 'authentication_required'
   keywords?: Keyword[]
   keywordCount?: number
   aiEnabled?: boolean

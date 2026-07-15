@@ -42,6 +42,8 @@ class DashboardStatsService:
 
     # Online account-id set cache: (timestamp, frozenset[account_id])
     _online_ids_cache: tuple[float, frozenset[str]] | None = None
+    _online_ids_status_cache: tuple[float, str] | None = None
+    _online_account_states_cache: tuple[float, dict[str, str]] | None = None
     _ONLINE_IDS_CACHE_TTL = 10  # seconds
 
     INACTIVE_ACCOUNT_STATUSES = ("inactive", "disabled", "suspended", "deleted")
@@ -317,17 +319,19 @@ class DashboardStatsService:
             logger.warning(f"获取在线账号数失败: {e}")
         return 0
 
-    async def get_online_account_ids(self) -> frozenset[str]:
-        """实时获取真实 WebSocket 在线账号 ID 集合（10 秒 TTL 缓存）。
+    async def get_websocket_account_state_snapshot(self) -> tuple[frozenset[str], str, dict[str, str]]:
+        """实时获取在线账号 ID 及 Registry 可用性（10 秒 TTL 缓存）。
 
         口径与仪表盘“在线账号”一致：取 websocket 服务 connection-stats 的
-        connected_account_ids（真正建立 WebSocket 连接的账号）。失败返回空集合。
+        connected_account_ids（真正建立 WebSocket 连接的账号）。成功空集合表示
+        离线；Registry 不可用明确返回 unavailable，不能误报为离线。
         """
         now = time.time()
-        if self.__class__._online_ids_cache is not None:
+        if self.__class__._online_ids_cache is not None and self.__class__._online_ids_status_cache is not None:
             ts, ids = self.__class__._online_ids_cache
             if now - ts < self._ONLINE_IDS_CACHE_TTL:
-                return ids
+                states = self.__class__._online_account_states_cache
+                return ids, self.__class__._online_ids_status_cache[1], (states[1] if states else {})
 
         try:
             settings = get_settings()
@@ -337,13 +341,31 @@ class DashboardStatsService:
             if isinstance(response, dict) and response.get("success"):
                 raw_ids = (response.get("data") or {}).get("connected_account_ids") or []
                 ids = frozenset(str(x) for x in raw_ids)
+                raw_states = (response.get("data") or {}).get("account_states") or {}
+                states = {
+                    str(account_id): str((entry or {}).get("state") or "unknown")
+                    for account_id, entry in raw_states.items()
+                    if isinstance(entry, dict)
+                }
                 self.__class__._online_ids_cache = (now, ids)
-                return ids
+                self.__class__._online_ids_status_cache = (now, "available")
+                self.__class__._online_account_states_cache = (now, states)
+                return ids, "available", states
         except Exception as e:
             logger.warning(f"获取在线账号ID列表失败: {e}")
         # 失败也缓存（空集合，10 秒）：避免 websocket 异常时每次账号列表请求都重试拖慢响应
         self.__class__._online_ids_cache = (now, frozenset())
-        return frozenset()
+        self.__class__._online_ids_status_cache = (now, "unavailable")
+        self.__class__._online_account_states_cache = (now, {})
+        return frozenset(), "unavailable", {}
+
+    async def get_online_account_ids_with_status(self) -> tuple[frozenset[str], str]:
+        ids, status, _states = await self.get_websocket_account_state_snapshot()
+        return ids, status
+
+    async def get_online_account_ids(self) -> frozenset[str]:
+        ids, _status = await self.get_online_account_ids_with_status()
+        return ids
 
     async def get_admin_dashboard_stats(self, *, current_user_id: int) -> dict[str, int | None]:
         """获取管理员首页全局统计。"""

@@ -11,6 +11,7 @@ Cookie/Token管理模块
 """
 
 import asyncio
+import hashlib
 import json
 import time
 import aiohttp
@@ -19,11 +20,12 @@ from typing import Optional
 from loguru import logger
 
 from common.db.session import async_session_maker
-from common.services.captcha.concurrency import run_browser_task
+from common.services.captcha.concurrency import BrowserTaskTimeoutError, run_isolated_browser_task
 from common.services.captcha.token_refetch import request_fresh_captcha_url
 from common.utils.cookie_refresh import get_account_by_identity, update_account_cookies_in_db
 from common.utils.xianyu_utils import trans_cookies, generate_sign
 from common.utils.time_utils import get_beijing_now_naive, random_token_cache_expiry
+from .risk_recovery import RiskRecoveryPolicy, x5_cookie_changes
 
 
 class CookieTokenManager:
@@ -37,6 +39,57 @@ class CookieTokenManager:
             parent: XianyuLive实例，用于访问共享资源
         """
         self.parent = parent
+        self._pending_risk_log_id: int | None = None
+        from app.core.config import get_settings
+        settings = get_settings()
+        self._risk_recovery = RiskRecoveryPolicy(
+            base_delay_seconds=max(1.0, settings.risk_recovery_base_delay_seconds),
+            max_delay_seconds=max(1.0, settings.risk_recovery_max_delay_seconds),
+            max_failures=max(1, settings.risk_recovery_max_failures),
+        )
+
+    def _credential_fingerprint(self) -> str:
+        """Compare credential versions without retaining or logging cookie values."""
+        return hashlib.sha256((self.cookies_str or "").encode("utf-8")).hexdigest()
+
+    def _update_risk_log(self, log_id: int | None, status: str, result: str, **kwargs) -> None:
+        if not log_id:
+            return
+        try:
+            from common.db.compat import db_manager
+            db_manager.update_risk_control_log(
+                log_id=log_id,
+                processing_status=status,
+                processing_result=result,
+                **kwargs,
+            )
+        except Exception as exc:
+            logger.warning(f"【{self.cookie_id}】更新风控日志失败: {self._safe_str(exc)}")
+
+    def _settle_pending_risk_log(self, status: str, result: str) -> None:
+        log_id = self._pending_risk_log_id
+        self._pending_risk_log_id = None
+        self._update_risk_log(log_id, status, result)
+
+    def _enter_risk_cooldown(self, reason: str) -> None:
+        now = time.time()
+        delay = self._risk_recovery.register_failure(
+            now=now,
+            credential_fingerprint=self._credential_fingerprint(),
+        )
+        self.parent.risk_cooldown_until = self._risk_recovery.cooldown_until
+        self.parent.risk_failure_count = self._risk_recovery.failure_count
+        self.parent.risk_failure_reason = reason
+        exhausted = self._risk_recovery.requires_manual_recovery(
+            credential_fingerprint=self._credential_fingerprint()
+        )
+        self.parent.risk_recovery_state = "authentication_required" if exhausted else "risk_cooldown"
+        self.last_token_refresh_status = self.parent.risk_recovery_state
+        logger.warning(
+            f"【{self.cookie_id}】风险恢复失败，"
+            f"{'停止自动重试并等待凭据变化或人工启动' if exhausted else f'进入冷却 {delay:.0f} 秒'}"
+            f"（连续失败 {self._risk_recovery.failure_count}/{self._risk_recovery.max_failures}）"
+        )
     
     # ==================== 属性代理 ====================
     
@@ -272,10 +325,7 @@ class CookieTokenManager:
                     if hasattr(self.parent, 'user_id') and self.parent.user_id:
                         current_user_id = self.parent.user_id
 
-                    # 打印要保存的x5sec值
-                    cookies_dict = trans_cookies(self.cookies_str)
-                    logger.warning(f"【{self.cookie_id}】update_config_cookies保存的x5sec: {cookies_dict.get('x5sec', '无')[:80]}...")
-                    
+                    logger.info(f"【{self.cookie_id}】保存 Cookie 更新（值已脱敏）")
                     # 使用 update_cookie_account_info 避免覆盖其他字段
                     success = await update_account_cookies_in_db(
                         self.cookie_id, 
@@ -305,12 +355,9 @@ class CookieTokenManager:
             if not isinstance(res_json, dict):
                 return False
 
-            # 记录res_json内容到日志
-            res_json_str = json.dumps(res_json, ensure_ascii=False, separators=(',', ':'))
-            logger.debug(f"【{self.cookie_id}】检查滑块验证响应: {res_json_str[:500]}")
-
             # 检查返回的错误信息
             ret_value = res_json.get('ret', [])
+            logger.debug(f"【{self.cookie_id}】检查滑块验证响应: ret={list(ret_value)[:3]}")
             if not ret_value:
                 return False
 
@@ -339,7 +386,7 @@ class CookieTokenManager:
             if isinstance(data, dict) and 'url' in data:
                 url = data.get('url', '')
                 if 'punish' in url or 'captcha' in url or 'validate' in url:
-                    logger.info(f"【{self.cookie_id}】检测到验证URL: {url}")
+                    logger.info(f"【{self.cookie_id}】检测到验证链接（内容已脱敏）")
                     return True
 
             return False
@@ -465,7 +512,7 @@ class CookieTokenManager:
                 logger.info(f"【{self.cookie_id}】未找到验证URL，认为不需要滑块验证")
                 return None
 
-            logger.info(f"【{self.cookie_id}】验证URL: {verification_url}")
+            logger.info(f"【{self.cookie_id}】已收到滑块验证链接（内容已脱敏）")
             
             # 记录风控日志
             log_id = None
@@ -475,7 +522,7 @@ class CookieTokenManager:
                 log_id = db_manager.add_risk_control_log(
                     cookie_id=self.cookie_id,
                     event_type='slider_captcha',
-                    event_description=f'触发场景: Token刷新, URL: {verification_url}',
+                    event_description='触发场景: Token刷新（验证链接已脱敏）',
                     processing_status='processing'
                 )
                 if log_id:
@@ -495,21 +542,36 @@ class CookieTokenManager:
                 # 配置了则优先走远程接口；远程超时/不可用时回退本机逻辑。
                 remote_config = await self._load_remote_captcha_config()
 
-                # 在浏览器任务专用线程池中运行同步的 Playwright 代码（不能用 asyncio.to_thread，
-                # 否则会占用默认线程池、饿死 aiohttp 的 DNS 解析，导致所有 token 请求集体超时）
+                # 风控浏览器运行在独立子进程。ThreadPoolExecutor 不能中止正在执行的
+                # Playwright/DrissionPage 调用；子进程超时或取消时会连同浏览器子进程树
+                # 一起结束，避免继续占用账号锁、并发槽位或服务线程池。
                 # run_slider_verification_with_fallback: 远程(可选)→真人/主引擎(Playwright)→DrissionPage 兜底
                 # 返回 (是否成功, cookies, 通过引擎: remote/real_mouse/playwright/drissionpage/None)
-                success, cookies, captcha_engine = await run_browser_task(
-                    run_slider_verification_with_fallback,
-                    f"{self.cookie_id}",
-                    verification_url,
-                    True,   # enable_learning
-                    False,  # headless（主引擎）
-                    20,     # browser_timeout（主引擎）
-                    self.cookies_str,  # existing_cookies_str，供 DrissionPage 兜底注入
-                    self._request_captcha_url_sync,  # url_provider：浏览器就绪后重新取链接，规避过期
-                    remote_config,  # 远程过滑块配置 (url, secret) | None
-                )
+                from app.core.config import get_settings
+                total_timeout = max(1.0, get_settings().captcha_risk_total_timeout_seconds)
+                try:
+                    success, cookies, captcha_engine = await run_isolated_browser_task(
+                        run_slider_verification_with_fallback,
+                        f"{self.cookie_id}",
+                        verification_url,
+                        True,   # enable_learning
+                        False,  # headless（主引擎）
+                        20,     # browser_timeout（主引擎）
+                        self.cookies_str,  # existing_cookies_str，供 DrissionPage 兜底注入
+                        None,   # 子进程不可安全调用父进程的数据库/Token 回调
+                        remote_config,  # 远程过滑块配置 (url, secret) | None
+                        timeout=total_timeout,
+                        account_id=str(self.cookie_id),
+                    )
+                except BrowserTaskTimeoutError:
+                    captcha_duration = time.time() - captcha_start_time
+                    logger.error(f"【{self.cookie_id}】滑块验证总超时（{total_timeout:.0f}秒）")
+                    self._update_risk_log(
+                        log_id,
+                        "timed_out",
+                        f"滑块验证总超时（{total_timeout:.0f}秒），任务已结束，耗时: {captcha_duration:.2f}秒",
+                    )
+                    return None
 
                 # 重取链接时发现 token 已可用（风控解除，无需滑块）：直接采用，跳过滑块结果处理。
                 # 合并接口可能下发的刷新 cookie，并返回 cookies_str，让上层 refresh_token
@@ -526,50 +588,22 @@ class CookieTokenManager:
                         logger.warning(f"【{self.cookie_id}】合并重取 cookie 失败（可忽略）: {self._safe_str(merge_e)}")
 
                     captcha_duration = time.time() - captcha_start_time
-                    if log_id:
-                        try:
-                            from common.db.compat import db_manager
-                            db_manager.update_risk_control_log(
-                                log_id=log_id,
-                                processing_status='success',
-                                processing_result=(
-                                    f'重取验证链接时风控已解除，token 直接可用，无需滑块，'
-                                    f'耗时: {captcha_duration:.2f}秒'
-                                ),
-                            )
-                        except Exception as update_e:
-                            logger.error(f"【{self.cookie_id}】更新风控日志失败: {update_e}")
+                    self._update_risk_log(
+                        log_id,
+                        'processing',
+                        f'重取验证链接时检测到可用会话，等待 Token 验证，耗时: {captcha_duration:.2f}秒',
+                    )
+                    self._pending_risk_log_id = log_id
 
                     self._refetch_token_ok = False
                     return self.cookies_str
 
                 if success and cookies:
-                    logger.info(f"【{self.cookie_id}】滑块验证成功，获取到新的cookies")
-                    # 打印滑块验证返回的全部cookies
-                    logger.warning(f"【{self.cookie_id}】滑块验证返回的全部cookies: {cookies}")
-                    
-                    # 更新风控日志为成功状态
+                    logger.info(f"【{self.cookie_id}】滑块视觉验证完成，开始校验凭据变化")
                     captcha_duration = time.time() - captcha_start_time
-                    if log_id:
-                        try:
-                            from common.db.compat import db_manager
-                            engine_label_map = {
-                                'drissionpage': '兜底引擎(DrissionPage)',
-                                'real_mouse': '真人鼠标引擎(RealMouse)',
-                                'remote': '远程接口(Remote)',
-                                'playwright': '主引擎(Playwright)',
-                            }
-                            engine_label = engine_label_map.get(captcha_engine, '主引擎(Playwright)')
-                            db_manager.update_risk_control_log(
-                                log_id=log_id,
-                                processing_status='success',
-                                captcha_engine=captcha_engine,
-                                processing_result=f'滑块验证成功（{engine_label}），耗时: {captcha_duration:.2f}秒'
-                            )
-                        except Exception as update_e:
-                            logger.error(f"【{self.cookie_id}】更新风控日志失败: {update_e}")
 
-                    # 只提取x5sec相关的cookie值进行更新
+                    # 只提取 x5sec 相关 cookie。视觉动作完成并不等于风控解除；
+                    # 必须至少有一个 x5 值实际改变，且稍后的 Token API 验证成功。
                     updated_cookies = self.cookies.copy()
                     new_cookie_count = 0
                     updated_cookie_count = 0
@@ -580,7 +614,11 @@ class CookieTokenManager:
                         if cookie_name_lower.startswith('x5') or 'x5sec' in cookie_name_lower:
                             x5sec_cookies[cookie_name] = cookie_value
 
-                    logger.info(f"【{self.cookie_id}】找到{len(x5sec_cookies)}个x5相关cookies")
+                    changed_x5_names = x5_cookie_changes(self.cookies, x5sec_cookies)
+                    logger.info(
+                        f"【{self.cookie_id}】滑块返回 {len(x5sec_cookies)} 个 x5 名称，"
+                        f"实际变化 {len(changed_x5_names)} 个"
+                    )
 
                     # 滑块视觉验证通过但未下发任何 x5* cookie：服务端实际并未放行（典型场景为
                     # 浏览器/HTTP 出口 IP 不一致或风控环境异常）。若仍按"成功"返回 cookies_str，
@@ -609,6 +647,18 @@ class CookieTokenManager:
                                 logger.error(f"【{self.cookie_id}】更新风控日志失败: {update_e}")
                         return None
 
+                    if not changed_x5_names:
+                        logger.warning(
+                            f"【{self.cookie_id}】滑块视觉完成但 x5 凭据未变化，风控尚未解除"
+                        )
+                        self._update_risk_log(
+                            log_id,
+                            'failed',
+                            f'滑块动作完成但 x5 凭据未变化，风控未解除，耗时: {captcha_duration:.2f}秒',
+                            captcha_engine=captcha_engine,
+                        )
+                        return None
+
                     for cookie_name, cookie_value in x5sec_cookies.items():
                         if cookie_name in updated_cookies:
                             if updated_cookies[cookie_name] != cookie_value:
@@ -628,22 +678,39 @@ class CookieTokenManager:
                         self.cookies_str = cookies_str
                         self.cookies = updated_cookies
                         
-                        # 打印更新后的x5sec值
-                        logger.warning(f"【{self.cookie_id}】准备保存到数据库的x5sec: {updated_cookies.get('x5sec', '无')}")
-
                         await self.update_config_cookies()
-                        logger.info(f"【{self.cookie_id}】滑块验证成功后，数据库cookies已自动更新")
-                        logger.info(f"【{self.cookie_id}】滑块验证成功: 新增{new_cookie_count}个x5, 更新{updated_cookie_count}个x5")
-
-                        await self.send_token_refresh_notification(
-                            f"滑块验证成功，cookies已自动更新到数据库",
-                            "captcha_success_auto_update"
+                        logger.info(
+                            f"【{self.cookie_id}】x5 凭据已保存: 新增{new_cookie_count}个, 更新{updated_cookie_count}个；"
+                            "等待 Token 验证"
                         )
+                        engine_label_map = {
+                            'drissionpage': '兜底引擎(DrissionPage)',
+                            'real_mouse': '真人鼠标引擎(RealMouse)',
+                            'remote': '远程接口(Remote)',
+                            'playwright': '主引擎(Playwright)',
+                        }
+                        engine_label = engine_label_map.get(captcha_engine, '主引擎(Playwright)')
+                        self._update_risk_log(
+                            log_id,
+                            'processing',
+                            (
+                                f'滑块动作完成（{engine_label}），x5 凭据已变化；'
+                                f'开始 Token 验证，耗时: {captcha_duration:.2f}秒'
+                            ),
+                            captcha_engine=captcha_engine,
+                        )
+                        self._pending_risk_log_id = log_id
 
                     except Exception as update_e:
                         logger.error(f"【{self.cookie_id}】自动更新数据库cookies失败: {self._safe_str(update_e)}")
                         self.cookies_str = old_cookies_str
                         self.cookies = old_cookies_dict
+                        self._update_risk_log(
+                            log_id,
+                            'error',
+                            f'滑块动作完成但凭据保存失败，耗时: {captcha_duration:.2f}秒',
+                        )
+                        return None
 
                     return cookies_str
                 else:
@@ -796,6 +863,24 @@ class CookieTokenManager:
             
             logger.info(f"【{self.cookie_id}】开始刷新token... (滑块验证重试次数: {captcha_retry_count})")
             self.last_token_refresh_status = "started"
+
+            credential_fingerprint = self._credential_fingerprint()
+            if not self._risk_recovery.can_attempt(
+                now=time.time(), credential_fingerprint=credential_fingerprint
+            ):
+                self.parent.risk_cooldown_until = self._risk_recovery.cooldown_until
+                self.parent.risk_failure_count = self._risk_recovery.failure_count
+                if self._risk_recovery.requires_manual_recovery(
+                    credential_fingerprint=credential_fingerprint
+                ):
+                    self.parent.risk_recovery_state = "authentication_required"
+                    self.last_token_refresh_status = "authentication_required"
+                    logger.warning(f"【{self.cookie_id}】风险恢复达到上限，等待凭据变化或人工启动")
+                else:
+                    self.parent.risk_recovery_state = "risk_cooldown"
+                    self.last_token_refresh_status = "risk_cooldown"
+                    logger.info(f"【{self.cookie_id}】风险恢复冷却中，跳过本次 Token 请求")
+                return None
             
             # 检查数据库Token缓存（仅首次调用时，滑块重试/令牌过期重试时跳过）
             if captcha_retry_count == 0 and token_expiry_retry_count == 0:
@@ -822,7 +907,7 @@ class CookieTokenManager:
                     "captcha_max_retries_exceeded"
                 )
                 notification_sent = True
-                self.last_token_refresh_status = "failed_captcha_max_retries"
+                self._enter_risk_cooldown("failed_captcha_max_retries")
                 return None
 
             # 检查消息接收冷却时间
@@ -948,6 +1033,15 @@ class CookieTokenManager:
                                 logger.warning(f"【{self.cookie_id}】Token刷新成功，已重置消息接收时间标识")
                                 logger.info(f"【{self.cookie_id}】Token刷新成功（Token长度={len(new_token)}）")
                                 self.last_token_refresh_status = "success"
+                                self._risk_recovery.reset()
+                                self.parent.risk_recovery_state = "ready"
+                                self.parent.risk_cooldown_until = 0.0
+                                self.parent.risk_failure_count = 0
+                                self.parent.risk_failure_reason = None
+                                self._settle_pending_risk_log(
+                                    "success",
+                                    "Token 验证成功，风控已解除并取得有效 IM Token",
+                                )
                                 # 缓存token和device_id到数据库
                                 await self._set_cached_token(new_token, self.device_id)
                                 return new_token
@@ -955,6 +1049,10 @@ class CookieTokenManager:
                     # 检查是否需要滑块验证
                     if self.need_captcha_verification(res_json):
                         logger.warning(f"【{self.cookie_id}】检测到需要滑块验证，开始处理...")
+                        self._settle_pending_risk_log(
+                            "failed",
+                            "Token 验证后仍被风控拒绝，未取得有效 IM Token",
+                        )
                         
                         try:
                             captcha_start_time = time.time()
@@ -969,14 +1067,14 @@ class CookieTokenManager:
                             else:
                                 logger.error(f"【{self.cookie_id}】滑块验证失败")
                                 notification_sent = True
-                                self.last_token_refresh_status = "failed_captcha"
+                                self._enter_risk_cooldown("failed_captcha")
                                 self.current_token = None
                                 await self._delete_cached_token()
                                 return None
                         except Exception as captcha_e:
                             logger.error(f"【{self.cookie_id}】滑块验证处理异常: {self._safe_str(captcha_e)}")
                             notification_sent = True
-                            self.last_token_refresh_status = "failed_captcha_exception"
+                            self._enter_risk_cooldown("failed_captcha_exception")
                             self.current_token = None
                             await self._delete_cached_token()
                             return None
@@ -1038,31 +1136,48 @@ class CookieTokenManager:
                     except Exception as retry_e:
                         logger.warning(f"【{self.cookie_id}】令牌过期重试判断异常: {self._safe_str(retry_e)}")
 
-                    logger.error(f"【{self.cookie_id}】Token刷新失败: {res_json}")
+                    safe_ret = list(res_json.get('ret', []) or [])[:3] if isinstance(res_json, dict) else []
+                    logger.error(f"【{self.cookie_id}】Token刷新失败: ret={safe_ret}")
                     self.current_token = None
                     self.last_token_refresh_status = "failed_api"
+                    self._settle_pending_risk_log(
+                        "failed",
+                        "Token 验证失败，未取得有效 IM Token，风控未解除",
+                    )
                     await self._delete_cached_token()
 
                     if not notification_sent:
-                        await self.send_token_refresh_notification(f"Token刷新失败: {res_json}", "token_refresh_failed")
+                        await self.send_token_refresh_notification("Token 刷新业务校验失败", "token_refresh_failed")
                     return None
 
         except asyncio.TimeoutError:
             logger.error(f"【{self.cookie_id}】Token刷新API请求超时（30秒）")
             self.current_token = None
             self.last_token_refresh_status = "failed_timeout"
+            self._settle_pending_risk_log(
+                "timed_out",
+                "Token 验证超时，无法确认风控是否解除",
+            )
             # 超时属于网络问题，不代表 token 失效，保留数据库缓存 token 供下次重试，避免误删后被迫走滑块
             return None
         except aiohttp.ClientError as e:
             logger.error(f"【{self.cookie_id}】Token刷新网络错误: {type(e).__name__}: {e}")
             self.current_token = None
             self.last_token_refresh_status = "failed_network"
+            self._settle_pending_risk_log(
+                "failed",
+                "Token 验证网络失败，无法确认风控是否解除",
+            )
             # 网络错误同样不删数据库缓存 token，保留供下次重试
             return None
         except Exception as e:
             logger.error(f"【{self.cookie_id}】Token刷新异常: {type(e).__name__}: {self._safe_str(e)}")
             self.current_token = None
             self.last_token_refresh_status = "failed_exception"
+            self._settle_pending_risk_log(
+                "failed",
+                "Token 验证异常，无法确认风控是否解除",
+            )
             await self._delete_cached_token()
 
             if not notification_sent:
@@ -1156,8 +1271,7 @@ class CookieTokenManager:
             try:
                 from common.services.cookie_renew_api_service import cookie_renew_api_service
                 logger.info(f"【{self.cookie_id}】先尝试接口续期（silentHasLogin + setLoginSettings）...")
-                # 记录续期前的全量cookies
-                logger.info(f"【{self.cookie_id}】[续期前全量Cookies] {self.cookies_str}")
+                logger.info(f"【{self.cookie_id}】开始 Cookie 续期（凭据内容已脱敏）")
                 renew_result = await cookie_renew_api_service.renew(self.cookies_str, self.cookie_id)
 
                 # 不管续期是否成功，只要有Cookie字段更新就先写入数据库
@@ -1171,8 +1285,7 @@ class CookieTokenManager:
                         f"{', '.join(renew_result.updated_cookie_names)}"
                     )
 
-                # 记录续期后的全量cookies（不管成功失败都打印）
-                logger.info(f"【{self.cookie_id}】[续期后全量Cookies] {self.cookies_str}")
+                logger.info(f"【{self.cookie_id}】Cookie 续期结束（凭据内容已脱敏）")
 
                 if renew_result.success:
                     # 续期成功（可能是接口续期或浏览器续期），跳过密码登录
@@ -1298,7 +1411,7 @@ class CookieTokenManager:
                 
                 new_cookies_str = '; '.join([f"{k}={v}" for k, v in result.items()])
                 # 记录密码登录获取到的新cookies
-                logger.info(f"【{self.cookie_id}】[密码登录获取的新Cookies] {new_cookies_str}")
+                logger.info(f"【{self.cookie_id}】密码登录已获取新的 Cookie（凭据内容已脱敏）")
                 
                 # 记录密码登录时间
                 if hasattr(self.parent, '_last_password_login_time'):
@@ -1482,6 +1595,6 @@ class CookieTokenManager:
             result['details'].append(f"图片上传API: 调用异常(可能非Cookie问题)")
         
         result['details'] = '; '.join(result['details'])
-        logger.info(f"【{self.cookie_id}】Cookie有效性验证完成: {result}")
+        logger.info(f"【{self.cookie_id}】Cookie有效性验证完成（结果内容已脱敏）")
         return result
 

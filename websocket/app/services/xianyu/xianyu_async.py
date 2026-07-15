@@ -150,6 +150,10 @@ class XianyuAsync:
         # 添加缺失的属性（CookieTokenManager需要）
         self.last_token_refresh_status = "not_started"
         self.max_captcha_verification_count = 3
+        self.risk_cooldown_until = 0.0
+        self.risk_failure_count = 0
+        self.risk_failure_reason = None
+        self.risk_recovery_state = "ready"
         self.last_message_received_time = 0
         self.message_cookie_refresh_cooldown = 300
         self.restarted_in_browser_refresh = False
@@ -2519,6 +2523,8 @@ class XianyuAsync:
                                 'failed_captcha',
                                 'failed_captcha_exception',
                                 'failed_captcha_max_retries',
+                                'risk_cooldown',
+                                'authentication_required',
                                 'skipped_cooldown',
                             )
 
@@ -2557,7 +2563,14 @@ class XianyuAsync:
                             #   占用 token API 配额。
                             # - 其他场景（滑块、网络故障、API 业务失败）：保持 5 秒快速重试，
                             #   避免延误账号恢复。
-                            sleep_duration = 300 if refresh_status == 'skipped_cooldown' else 5
+                            if refresh_status == 'risk_cooldown':
+                                sleep_duration = max(1.0, self.risk_cooldown_until - time.time())
+                            elif refresh_status == 'authentication_required':
+                                # 已达到风控连续失败上限：只保留可取消的低频检查，
+                                # 不再重新创建滑块任务；人工重启或凭据更新会创建新链路。
+                                sleep_duration = 300
+                            else:
+                                sleep_duration = 300 if refresh_status == 'skipped_cooldown' else 5
                             await self._interruptible_sleep(sleep_duration)
                             continue
                     else:

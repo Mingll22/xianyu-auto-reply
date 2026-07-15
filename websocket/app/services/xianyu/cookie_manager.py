@@ -6,6 +6,7 @@ Cookie任务管理器
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -448,12 +449,26 @@ class CookieManager:
             elif hasattr(instance, 'connection_state'):
                 connection_state = instance.connection_state.value
                 is_connected = connection_state == "connected"
+
+            cooldown_until = float(getattr(instance, "risk_cooldown_until", 0) or 0)
+            risk_state = getattr(instance, "risk_recovery_state", "ready")
+            if risk_state == "authentication_required":
+                connection_state = "authentication_required"
+                is_connected = False
+            elif cooldown_until > time.time():
+                connection_state = "risk_cooldown"
+                is_connected = False
+        else:
+            cooldown_until = 0.0
         
         return {
-            "status": "running" if not task.done() else "stopped",
+            "status": connection_state if connection_state in {"risk_cooldown", "authentication_required"} else ("running" if not task.done() else "stopped"),
             "running": not task.done(),
             "connection_state": connection_state,
             "is_connected": is_connected,
+            "risk_cooldown_until": cooldown_until or None,
+            "risk_failure_count": getattr(instance, "risk_failure_count", 0) if instance else 0,
+            "risk_failure_reason": getattr(instance, "risk_failure_reason", None) if instance else None,
         }
 
     def get_connection_stats(self) -> dict:
@@ -467,6 +482,7 @@ class CookieManager:
         """
         by_state: dict = {}
         connected_ids = []
+        account_states: dict[str, dict[str, Any]] = {}
         total = 0
         for cookie_id, instance in list(self.instances.items()):
             total += 1
@@ -475,7 +491,18 @@ class CookieManager:
                 state = conn_mgr.connection_state.value
             else:
                 state = "unknown"
+            cooldown_until = float(getattr(instance, "risk_cooldown_until", 0) or 0)
+            risk_state = getattr(instance, "risk_recovery_state", "ready")
+            if risk_state == "authentication_required":
+                state = "authentication_required"
+            elif cooldown_until > time.time():
+                state = "risk_cooldown"
             by_state[state] = by_state.get(state, 0) + 1
+            account_states[str(cookie_id)] = {
+                "state": state,
+                "risk_cooldown_until": cooldown_until or None,
+                "risk_failure_count": int(getattr(instance, "risk_failure_count", 0) or 0),
+            }
             if state == "connected":
                 connected_ids.append(cookie_id)
 
@@ -484,6 +511,7 @@ class CookieManager:
             "connected": by_state.get("connected", 0),  # 真实 WebSocket 已连接数
             "by_state": by_state,               # 各连接状态明细
             "connected_account_ids": connected_ids,
+            "account_states": account_states,
         }
 
     async def start_all_tasks(self):

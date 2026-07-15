@@ -2226,12 +2226,20 @@ export function Accounts() {
                     </td>
                     <td>
                       <span className={`inline-flex items-center gap-1.5 text-xs font-medium px-2 py-1 rounded ${
-                        account.online
+                        account.online_state === 'unknown' || account.online_state === 'risk_cooldown' || account.online_state === 'authentication_required'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                          : account.online
                           ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
                           : 'bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400'
                       }`}>
-                        <span className={`status-dot ${account.online ? 'status-dot-success' : 'status-dot-danger'}`} />
-                        {account.online ? '在线' : '离线'}
+                        <span className={`status-dot ${account.online_state === 'unknown' || account.online_state === 'risk_cooldown' || account.online_state === 'authentication_required' ? 'status-dot-warning' : account.online ? 'status-dot-success' : 'status-dot-danger'}`} />
+                        {account.online_state === 'unknown'
+                          ? '状态未知'
+                          : account.online_state === 'risk_cooldown'
+                            ? '风控冷却中'
+                            : account.online_state === 'authentication_required'
+                              ? '需人工认证'
+                              : account.online ? '在线' : '离线'}
                       </span>
                     </td>
                     <td>
