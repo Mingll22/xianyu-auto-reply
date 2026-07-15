@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.services.account_limit_service import AccountLimitService
 from common.models.xy_account import XYAccount
-from common.utils.cookie_refresh import clear_cookie_refresh_snapshot
+from common.utils.cookie_refresh import mark_account_reauthenticated
 
 # UTC时区常量
 UTC = timezone.utc
@@ -338,6 +338,7 @@ class AccountService:
             show_browser=False,
             unb=unb,
             last_login_at=datetime.now(tz=UTC),
+            metadata_json=mark_account_reauthenticated(None),
         )
         self.session.add(account)
         await self.session.commit()
@@ -346,7 +347,7 @@ class AccountService:
 
     async def update_cookie(self, account: XYAccount, value: str) -> None:
         account.cookie = value
-        account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
+        account.metadata_json = mark_account_reauthenticated(account.metadata_json)
         self.session.add(account)
         await self.session.commit()
 
@@ -460,7 +461,7 @@ class AccountService:
         created = False
         if account:
             account.cookie = cookies
-            account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
+            account.metadata_json = mark_account_reauthenticated(account.metadata_json)
             account.status = "active"
             account.disable_reason = None  # 清空禁用原因
             account.login_method = login_method
@@ -482,6 +483,7 @@ class AccountService:
                 pause_duration=10,
                 show_browser=False,
                 unb=unb,
+                metadata_json=mark_account_reauthenticated(None),
                 last_login_at=datetime.now(tz=UTC),
                 created_at=datetime.now(tz=UTC),
                 updated_at=datetime.now(tz=UTC),

@@ -11,6 +11,7 @@
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source，并幂等映射为受管理的数据源工具组；HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
+- IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip，异常和未就绪状态显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为独立路由，旧配置 URL 保留兼容重定向。

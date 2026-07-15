@@ -94,7 +94,7 @@ class VerificationChecker:
                 return res
             return {}
         except Exception as e:
-            logger.info(f"【{self.pure_user_id}】读取 cookies 失败: {e}")
+            logger.info(f"【{self.pure_user_id}】读取 cookies 失败: {type(e).__name__}")
             return {}
 
     def _is_punish_url(self, url: str) -> bool:
@@ -120,7 +120,7 @@ class VerificationChecker:
 
             return is_scratch
         except Exception as e:
-            logger.info(f"【{self.pure_user_id}】检测刮刮乐类型时出错: {e}")
+            logger.info(f"【{self.pure_user_id}】检测刮刮乐类型时出错: {type(e).__name__}")
             return False
 
     def calculate_slide_distance(
@@ -176,7 +176,10 @@ class VerificationChecker:
 
                     return precise_distance + random.uniform(-2.0, 2.0)
             except Exception as e:
-                logger.info(f"【{self.pure_user_id}】JavaScript精确计算失败，使用后备方案: {e}")
+                logger.info(
+                    f"【{self.pure_user_id}】JavaScript精确计算失败，使用后备方案: "
+                    f"{type(e).__name__}"
+                )
 
             # 后备方案：使用bounding_box计算
             slide_distance = track_box["width"] - button_box["width"]
@@ -192,7 +195,7 @@ class VerificationChecker:
             return slide_distance
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】计算滑动距离时出错: {str(e)}")
+            logger.error(f"【{self.pure_user_id}】计算滑动距离时出错: {type(e).__name__}")
             return 0
 
     def check_verification_success_fast(
@@ -280,7 +283,7 @@ class VerificationChecker:
             return False
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】检查验证结果时出错: {e}")
+            logger.error(f"【{self.pure_user_id}】检查验证结果时出错: {type(e).__name__}")
             return False
 
     def _confirm_success_after_visual(self, max_confirm_wait: Optional[float] = None) -> bool:
@@ -331,7 +334,7 @@ class VerificationChecker:
 
             logger.info(
                 f"【{self.pure_user_id}】二次确认 t={waited:.1f}s: "
-                f"in_punish={in_punish}, x5sec_new={x5sec_seen_new}, url={last_url[:120]}"
+                f"in_punish={in_punish}, x5sec_new={x5sec_seen_new}, url=<redacted>"
             )
 
             if not in_punish and x5sec_seen_new:
@@ -343,7 +346,8 @@ class VerificationChecker:
         # 超时后仍在 punish：肯定没过
         if self._is_punish_url(last_url):
             logger.warning(
-                f"【{self.pure_user_id}】❌ 视觉通过但风控未放行，URL 仍在 punish: {last_url[:120]}"
+                f"【{self.pure_user_id}】❌ 视觉通过但风控未放行，"
+                "URL 仍在 punish（链接已脱敏）"
             )
             return False
 
@@ -356,8 +360,8 @@ class VerificationChecker:
         # 最终取 cookie 阶段同样要求必须含 x5sec，这里提前判失败可让
         # 上层继续重试，而非因假阳性提前结束、白白耗掉一次重试机会。
         logger.warning(
-            f"【{self.pure_user_id}】❌ URL 已离开 punish 但始终未下发新 x5sec"
-            f"（{last_url[:120]}），判定未通过，交由上层重试"
+            f"【{self.pure_user_id}】❌ URL 已离开 punish 但始终未下发新 x5sec，"
+            "判定未通过，交由上层重试（链接已脱敏）"
         )
         return False
 
@@ -396,5 +400,5 @@ class VerificationChecker:
             error_msg = str(e).lower()
             if 'detached' in error_msg or 'disconnected' in error_msg:
                 return (False, False)
-            logger.warning(f"【{self.pure_user_id}】检查容器状态时出错: {e}")
+            logger.warning(f"【{self.pure_user_id}】检查容器状态时出错: {type(e).__name__}")
             return (True, True)

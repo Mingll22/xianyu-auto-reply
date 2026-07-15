@@ -47,10 +47,40 @@ class CookieTokenManager:
             max_delay_seconds=max(1.0, settings.risk_recovery_max_delay_seconds),
             max_failures=max(1, settings.risk_recovery_max_failures),
         )
+        self._credential_generation: str | None = None
+        self._risk_credential_fingerprint = hashlib.sha256(
+            (self.cookies_str or "").encode("utf-8")
+        ).hexdigest()
 
     def _credential_fingerprint(self) -> str:
-        """Compare credential versions without retaining or logging cookie values."""
-        return hashlib.sha256((self.cookies_str or "").encode("utf-8")).hexdigest()
+        """Return the frozen version for this trusted login generation."""
+        return self._risk_credential_fingerprint
+
+    def _observe_credential_generation(self, generation: str | None) -> bool:
+        """Re-arm recovery only after a successful QR/password login generation changes."""
+        normalized = str(generation or "").strip()
+        if not normalized:
+            return False
+        if self._credential_generation is None:
+            self._credential_generation = normalized
+            self._risk_credential_fingerprint = hashlib.sha256(
+                normalized.encode("utf-8")
+            ).hexdigest()
+            return False
+        if self._credential_generation == normalized:
+            return False
+
+        self._credential_generation = normalized
+        self._risk_credential_fingerprint = hashlib.sha256(
+            normalized.encode("utf-8")
+        ).hexdigest()
+        self._risk_recovery.reset()
+        self.parent.risk_recovery_state = "ready"
+        self.parent.risk_cooldown_until = 0.0
+        self.parent.risk_failure_count = 0
+        self.parent.risk_failure_reason = None
+        logger.info(f"【{self.cookie_id}】检测到新的人工登录代次，允许重新验证 IM Token")
+        return True
 
     def _update_risk_log(self, log_id: int | None, status: str, result: str, **kwargs) -> None:
         if not log_id:
@@ -172,6 +202,8 @@ class CookieTokenManager:
     # ==================== 辅助方法代理 ====================
     
     def _safe_str(self, obj):
+        if isinstance(obj, BaseException):
+            return type(obj).__name__
         return self.parent._safe_str(obj)
     
     async def create_session(self):
@@ -203,11 +235,17 @@ class CookieTokenManager:
         account = await self._load_account_record()
         if not account:
             return None
+        from common.utils.cookie_refresh import get_account_credential_generation
+
+        credential_generation = get_account_credential_generation(account.metadata_json)
+        if not credential_generation and account.last_login_at:
+            credential_generation = account.last_login_at.isoformat()
         return {
             'cookie_value': account.cookie,
             'username': account.username,
             'password': account.login_password,
             'show_browser': account.show_browser,
+            'credential_generation': credential_generation,
         }
 
 
@@ -253,7 +291,7 @@ class CookieTokenManager:
                 else:
                     logger.info(f"【{self.cookie_id}】Token缓存未命中: user_id={self.myid}")
         except Exception as e:
-            logger.warning(f"【{self.cookie_id}】获取Token缓存失败: {e}")
+            logger.warning(f"【{self.cookie_id}】获取Token缓存失败: {type(e).__name__}")
         return None
 
     async def _set_cached_token(self, token: str, device_id: str):
@@ -294,7 +332,7 @@ class CookieTokenManager:
                 await session.commit()
                 logger.info(f"【{self.cookie_id}】Token已缓存到数据库 (过期时间={expire_at.strftime('%Y-%m-%d %H:%M:%S')}, TTL={ttl_hours:.1f}小时)")
         except Exception as e:
-            logger.warning(f"【{self.cookie_id}】缓存Token到数据库失败: {e}")
+            logger.warning(f"【{self.cookie_id}】缓存Token到数据库失败: {type(e).__name__}")
 
     async def _delete_cached_token(self):
         """删除数据库中缓存的token"""
@@ -310,7 +348,7 @@ class CookieTokenManager:
                 await session.commit()
                 logger.info(f"【{self.cookie_id}】已清除Token缓存: user_id={self.myid}")
         except Exception as e:
-            logger.warning(f"【{self.cookie_id}】清除Token缓存失败: {e}")
+            logger.warning(f"【{self.cookie_id}】清除Token缓存失败: {type(e).__name__}")
 
     # ==================== Cookie更新 ====================
 
@@ -338,14 +376,18 @@ class CookieTokenManager:
                         logger.warning(f"已更新Cookie到数据库: {self.cookie_id}")
                 except Exception as e:
                     logger.error(f"更新数据库Cookie失败: {self._safe_str(e)}")
-                    await self.send_token_refresh_notification(f"数据库Cookie更新失败: {str(e)}", "db_update_failed")
+                    await self.send_token_refresh_notification(
+                        f"数据库Cookie更新失败: {type(e).__name__}", "db_update_failed"
+                    )
             else:
                 logger.warning("Cookie ID不存在，无法更新数据库")
                 await self.send_token_refresh_notification("Cookie ID不存在，无法更新数据库", "cookie_id_missing")
 
         except Exception as e:
             logger.error(f"更新Cookie失败: {self._safe_str(e)}")
-            await self.send_token_refresh_notification(f"Cookie更新失败: {str(e)}", "cookie_update_failed")
+            await self.send_token_refresh_notification(
+                f"Cookie更新失败: {type(e).__name__}", "cookie_update_failed"
+            )
 
     # ==================== 滑块验证检测 ====================
 
@@ -528,7 +570,7 @@ class CookieTokenManager:
                 if log_id:
                     logger.info(f"【{self.cookie_id}】风控日志记录成功，ID: {log_id}")
             except Exception as log_e:
-                logger.error(f"【{self.cookie_id}】记录风控日志失败: {log_e}")
+                logger.error(f"【{self.cookie_id}】记录风控日志失败: {type(log_e).__name__}")
 
             try:
                 from app.services.captcha.slider_stealth import run_slider_verification_with_fallback
@@ -644,7 +686,7 @@ class CookieTokenManager:
                                     ),
                                 )
                             except Exception as update_e:
-                                logger.error(f"【{self.cookie_id}】更新风控日志失败: {update_e}")
+                                logger.error(f"【{self.cookie_id}】更新风控日志失败: {type(update_e).__name__}")
                         return None
 
                     if not changed_x5_names:
@@ -727,12 +769,12 @@ class CookieTokenManager:
                                 processing_result=f'滑块验证失败，耗时: {captcha_duration:.2f}秒'
                             )
                         except Exception as update_e:
-                            logger.error(f"【{self.cookie_id}】更新风控日志失败: {update_e}")
+                            logger.error(f"【{self.cookie_id}】更新风控日志失败: {type(update_e).__name__}")
                     
                     return None
 
             except ImportError as import_e:
-                logger.error(f"【{self.cookie_id}】滑块验证导入失败: {import_e}")
+                logger.error(f"【{self.cookie_id}】滑块验证导入失败: {type(import_e).__name__}")
                 
                 # 更新风控日志为异常状态
                 if log_id:
@@ -864,6 +906,28 @@ class CookieTokenManager:
             logger.info(f"【{self.cookie_id}】开始刷新token... (滑块验证重试次数: {captcha_retry_count})")
             self.last_token_refresh_status = "started"
 
+            # 风控断路只允许由可信登录事件解锁。普通 MTOP 失败响应也会轮换
+            # Cookie 并写库，不能把任意 Cookie 字符串变化当作重新认证。
+            account_info = None
+            try:
+                account_info = await self._load_account_info()
+                if account_info:
+                    self._observe_credential_generation(
+                        account_info.get("credential_generation")
+                    )
+                    if captcha_retry_count == 0 and account_info.get("cookie_value"):
+                        new_cookies_str = account_info["cookie_value"]
+                        if new_cookies_str != self.cookies_str:
+                            logger.info(f"【{self.cookie_id}】检测到数据库中的cookie已更新，重新加载cookie")
+                            self.cookies_str = new_cookies_str
+                            self.cookies = trans_cookies(self.cookies_str)
+                            logger.warning(f"【{self.cookie_id}】Cookie已从数据库重新加载")
+            except Exception as reload_e:
+                logger.warning(
+                    f"【{self.cookie_id}】从数据库读取认证代次或Cookie失败，"
+                    f"继续使用当前凭据: {self._safe_str(reload_e)}"
+                )
+
             credential_fingerprint = self._credential_fingerprint()
             if not self._risk_recovery.can_attempt(
                 now=time.time(), credential_fingerprint=credential_fingerprint
@@ -921,22 +985,10 @@ class CookieTokenManager:
                 self.last_token_refresh_status = "skipped_cooldown"
                 return None
 
-            # 从数据库重新加载最新的cookie（滑块验证重试时跳过，使用内存中已更新的Cookie）
+            # 数据库 Cookie 已在断路判断前加载，以便新的人工登录代次可以解锁。
             logger.info(f"【{self.cookie_id}】开始执行Cookie刷新任务...")
             if captcha_retry_count > 0:
                 logger.warning(f"【{self.cookie_id}】滑块验证重试中，跳过从数据库重新加载Cookie，使用内存中已更新的Cookie")
-            else:
-                try:
-                    account_info = await self._load_account_info()
-                    if account_info and account_info.get('cookie_value'):
-                        new_cookies_str = account_info.get('cookie_value')
-                        if new_cookies_str != self.cookies_str:
-                            logger.info(f"【{self.cookie_id}】检测到数据库中的cookie已更新，重新加载cookie")
-                            self.cookies_str = new_cookies_str
-                            self.cookies = trans_cookies(self.cookies_str)
-                            logger.warning(f"【{self.cookie_id}】Cookie已从数据库重新加载")
-                except Exception as reload_e:
-                    logger.warning(f"【{self.cookie_id}】从数据库重新加载cookie失败，继续使用当前cookie: {self._safe_str(reload_e)}")
 
             # 生成时间戳
             timestamp = str(int(time.time() * 1000))
@@ -1161,7 +1213,7 @@ class CookieTokenManager:
             # 超时属于网络问题，不代表 token 失效，保留数据库缓存 token 供下次重试，避免误删后被迫走滑块
             return None
         except aiohttp.ClientError as e:
-            logger.error(f"【{self.cookie_id}】Token刷新网络错误: {type(e).__name__}: {e}")
+            logger.error(f"【{self.cookie_id}】Token刷新网络错误: {type(e).__name__}")
             self.current_token = None
             self.last_token_refresh_status = "failed_network"
             self._settle_pending_risk_log(
@@ -1181,7 +1233,9 @@ class CookieTokenManager:
             await self._delete_cached_token()
 
             if not notification_sent:
-                await self.send_token_refresh_notification(f"Token刷新异常: {str(e)}", "token_refresh_exception")
+                await self.send_token_refresh_notification(
+                    f"Token刷新异常: {type(e).__name__}", "token_refresh_exception"
+                )
             return None
 
     # ==================== 密码登录刷新 ====================
@@ -1382,7 +1436,7 @@ class CookieTokenManager:
                     )
                     future.result(timeout=10)  # 等待最多10秒
                 except Exception as e:
-                    logger.warning(f"【{self.cookie_id}】发送通知失败: {e}")
+                    logger.warning(f"【{self.cookie_id}】发送通知失败: {type(e).__name__}")
             
             # 把构造函数和登录都放到线程中，避免阻塞事件循环
             def _do_password_login():
@@ -1456,7 +1510,7 @@ class CookieTokenManager:
                 _is_baxia_punish = False
             
             if _is_baxia_punish:
-                punish_msg = self._safe_str(refresh_e)
+                punish_msg = "BaxiaPunishCaptchaException：需要人工完成图形验证"
                 logger.warning(
                     f"【{self.cookie_id}】检测到 baxia-punish 风控图形滑块验证："
                     f"{punish_msg}；账号本身正常，仅设置冷却期，不禁用账号"
@@ -1488,16 +1542,17 @@ class CookieTokenManager:
                 return False
             # ============== baxia-punish 处理结束 ==============
             
-            error_msg = self._safe_str(refresh_e)
-            logger.error(f"【{self.cookie_id}】Cookie刷新或实例重启失败: {error_msg}")
+            raw_error_msg = str(refresh_e)
 
             # 检测账密错误，禁用账号并设置冷却期
             # 关键字命中只决定是否设置 5 小时冷却（避免被风控），其他类型错误（如冻结）不需要冷却
             is_bad_credentials = (
-                '账密错误' in error_msg
-                or '账号密码错误' in error_msg
-                or '用户名或密码错误' in error_msg
+                '账密错误' in raw_error_msg
+                or '账号密码错误' in raw_error_msg
+                or '用户名或密码错误' in raw_error_msg
             )
+            error_msg = "账号密码错误" if is_bad_credentials else type(refresh_e).__name__
+            logger.error(f"【{self.cookie_id}】Cookie刷新或实例重启失败: {error_msg}")
             if is_bad_credentials:
                 # 直接使用原始错误文案作为禁用原因（不加前缀），与内层 _disable_account_on_timeout 保持一致
                 disable_reason = error_msg if error_msg else "账号密码错误"
@@ -1529,7 +1584,7 @@ class CookieTokenManager:
             _record_login_log(
                 "failed",
                 "bad_credentials" if is_bad_credentials else "exception",
-                error_msg or repr(refresh_e),
+                error_msg,
             )
             return False
 

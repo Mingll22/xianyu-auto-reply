@@ -1,11 +1,21 @@
 import asyncio
+import inspect
 import time
+
+from loguru import logger
 
 from common.services.captcha.concurrency import (
     BrowserTaskTimeoutError,
     account_browser_lock_manager,
     get_browser_stats,
     run_isolated_browser_task,
+)
+from common.services.captcha.slider_stealth import PlaywrightSliderService
+from common.services.captcha.verification_checker import VerificationChecker
+from common.utils.cookie_refresh import (
+    COOKIE_REFRESH_SNAPSHOT_KEY,
+    get_account_credential_generation,
+    mark_account_reauthenticated,
 )
 from app.services.xianyu.cookie_manager import CookieManager
 from app.services.xianyu.cookie_token_manager import CookieTokenManager
@@ -16,6 +26,124 @@ def test_x5_cookie_changes_requires_a_new_or_changed_x5_value():
     assert x5_cookie_changes({"x5sec": "old"}, {"x5sec": "old", "other": "value"}) == []
     assert x5_cookie_changes({"x5sec": "old"}, {"x5sec": "new"}) == ["x5sec"]
     assert x5_cookie_changes({}, {"x5sectag": "new"}) == ["x5sectag"]
+
+
+def test_reauthentication_generation_is_unique_even_within_the_same_second():
+    first = mark_account_reauthenticated(
+        {"keep": "value", COOKIE_REFRESH_SNAPSHOT_KEY: [{"name": "old"}]}
+    )
+    second = mark_account_reauthenticated(first)
+
+    assert get_account_credential_generation(first)
+    assert get_account_credential_generation(second)
+    assert get_account_credential_generation(first) != get_account_credential_generation(second)
+    assert COOKIE_REFRESH_SNAPSHOT_KEY not in first
+    assert second["keep"] == "value"
+
+
+def test_playwright_challenge_context_receives_current_backend_cookies():
+    class _Context:
+        def __init__(self):
+            self.added = []
+            self.cleared = []
+
+        def clear_cookies(self, **filters):
+            self.cleared.append(filters)
+
+        def add_cookies(self, cookies):
+            self.added.extend(cookies)
+
+    slider = PlaywrightSliderService.__new__(PlaywrightSliderService)
+    slider.pure_user_id = "account-1"
+    slider.context = _Context()
+
+    messages = []
+    sink_id = logger.add(lambda message: messages.append(str(message)))
+    try:
+        slider._inject_cookies_from_string(
+            "unb=account-1; x5secdata=challenge-current; __Host-unsafe=skip-me"
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert slider.context.added == [
+        {
+            "name": "unb",
+            "value": "account-1",
+            "domain": ".goofish.com",
+            "path": "/",
+            "secure": True,
+        },
+        {
+            "name": "x5secdata",
+            "value": "challenge-current",
+            "domain": ".goofish.com",
+            "path": "/",
+            "secure": True,
+        },
+    ]
+    assert len(slider.context.cleared) == 1
+    assert slider.context.cleared[0]["name"].match("unb")
+    assert slider.context.cleared[0]["name"].match("x5secdata")
+    assert not slider.context.cleared[0]["name"].match("__Host-unsafe")
+    assert slider.context.cleared[0]["domain"].match(".goofish.com")
+    assert "challenge-current" not in "".join(messages)
+    assert "skip-me" not in "".join(messages)
+
+
+def test_slider_and_verification_logs_redact_cookie_and_challenge_url(monkeypatch):
+    class _VerificationState:
+        def set_pre_x5sec(self, _value):
+            return None
+
+        def set_cookies_reader(self, _reader):
+            return None
+
+    slider = PlaywrightSliderService.__new__(PlaywrightSliderService)
+    slider.pure_user_id = "account-1"
+    slider._read_x5sec_value = lambda: "x5-cookie-secret"
+    slider._read_all_cookies_dict = lambda: {}
+    slider.verification_checker = _VerificationState()
+
+    page = type("_Page", (), {"url": "https://example.invalid/punish?x5secdata=url-secret"})()
+    checker = VerificationChecker(page, "account-1")
+    checker.set_cookies_reader(lambda: {})
+    monkeypatch.setattr("common.services.captcha.verification_checker.time.sleep", lambda _seconds: None)
+
+    messages = []
+    sink_id = logger.add(lambda message: messages.append(str(message)))
+    try:
+        assert slider.solve_slider(max_retries=0) is False
+        assert checker._confirm_success_after_visual(max_confirm_wait=1) is False
+    finally:
+        logger.remove(sink_id)
+
+    rendered = "".join(messages)
+    assert "x5-cookie-secret" not in rendered
+    assert "url-secret" not in rendered
+    assert "str(e)" not in inspect.getsource(PlaywrightSliderService.run)
+
+
+def test_slider_orchestrator_forwards_current_cookies_to_primary_browser(monkeypatch):
+    from common.services.captcha import orchestrator
+
+    captured = {}
+
+    def fake_primary(*_args, existing_cookies_str="", **_kwargs):
+        captured["cookies"] = existing_cookies_str
+        return True, {"x5sec": "new"}
+
+    monkeypatch.setattr(orchestrator, "run_slider_verification", fake_primary)
+    monkeypatch.setattr(orchestrator, "_real_mouse_enabled", lambda: False)
+
+    result = orchestrator.run_slider_verification_with_fallback(
+        "account-1",
+        "https://example.invalid/punish",
+        existing_cookies_str="unb=account-1; x5secdata=challenge-current",
+    )
+
+    assert result == (True, {"x5sec": "new"}, "playwright")
+    assert captured["cookies"] == "unb=account-1; x5secdata=challenge-current"
 
 
 def test_risk_recovery_policy_exponentially_cools_down_and_resets_for_new_credentials():
@@ -59,6 +187,75 @@ class _Parent:
 
     async def restart_instance(self, _reason=None):
         return None
+
+
+def test_failed_token_response_cookie_rotation_does_not_reset_failure_budget():
+    parent = _Parent()
+    parent.cookies = {"unb": "account-1", "_m_h5_tk": "old"}
+    parent.cookies_str = "unb=account-1; _m_h5_tk=old"
+    manager = CookieTokenManager(parent)
+    manager._observe_credential_generation("2026-07-15T20:00:00+08:00")
+    fingerprint = manager._credential_fingerprint()
+
+    manager._risk_recovery.register_failure(now=0, credential_fingerprint=fingerprint)
+    parent.cookies = {"unb": "account-1", "_m_h5_tk": "new", "x5secdata": "challenge-new"}
+    parent.cookies_str = "unb=account-1; _m_h5_tk=new; x5secdata=challenge-new"
+    manager._risk_recovery.register_failure(
+        now=1,
+        credential_fingerprint=manager._credential_fingerprint(),
+    )
+
+    assert manager._credential_fingerprint() == fingerprint
+    assert manager._risk_recovery.failure_count == 2
+
+
+def test_missing_login_generation_keeps_worker_fingerprint_frozen():
+    parent = _Parent()
+    parent.cookies = {"unb": "legacy-account", "_m_h5_tk": "old"}
+    parent.cookies_str = "unb=legacy-account; _m_h5_tk=old"
+    manager = CookieTokenManager(parent)
+    fingerprint = manager._credential_fingerprint()
+    assert not manager._observe_credential_generation(None)
+
+    manager._risk_recovery.register_failure(now=0, credential_fingerprint=fingerprint)
+    parent.cookies = {"unb": "legacy-account", "_m_h5_tk": "new"}
+    parent.cookies_str = "unb=legacy-account; _m_h5_tk=new"
+    manager._risk_recovery.register_failure(
+        now=1,
+        credential_fingerprint=manager._credential_fingerprint(),
+    )
+
+    assert manager._credential_fingerprint() == fingerprint
+    assert manager._risk_recovery.failure_count == 2
+
+
+def test_token_manager_never_projects_exception_text_to_logs_or_notifications():
+    parent = _Parent()
+    parent.cookies = {"unb": "account-1"}
+    parent.cookies_str = "unb=account-1"
+    parent._safe_str = lambda value: str(value)
+    manager = CookieTokenManager(parent)
+
+    secret = "x5secdata=url-secret; Cookie=session-secret"
+    assert manager._safe_str(RuntimeError(secret)) == "RuntimeError"
+
+
+def test_successful_login_generation_change_rearms_risk_recovery():
+    parent = _Parent()
+    parent.cookies = {"unb": "account-1"}
+    parent.cookies_str = "unb=account-1"
+    manager = CookieTokenManager(parent)
+    manager._observe_credential_generation("2026-07-15T20:00:00+08:00")
+    original_fingerprint = manager._credential_fingerprint()
+    manager._risk_recovery.register_failure(
+        now=0,
+        credential_fingerprint=original_fingerprint,
+    )
+
+    assert manager._observe_credential_generation("2026-07-15T21:00:00+08:00")
+    assert manager._credential_fingerprint() != original_fingerprint
+    assert manager._risk_recovery.failure_count == 0
+    assert parent.risk_recovery_state == "ready"
 
 
 class _RiskLog:

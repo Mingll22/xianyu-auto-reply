@@ -322,7 +322,7 @@ def _save_login_result(
     from common.core.config import BaseConfig
     from common.models.xy_account import XYAccount
     from common.services.account_limit_service import AccountLimitExceededError, AccountLimitService
-    from common.utils.cookie_refresh import clear_cookie_refresh_snapshot
+    from common.utils.cookie_refresh import mark_account_reauthenticated
     from common.utils.xianyu_utils import trans_cookies
     
     try:
@@ -355,7 +355,7 @@ def _save_login_result(
                     if existing_account:
                         # 更新现有账号
                         existing_account.cookie = cookies_str
-                        existing_account.metadata_json = clear_cookie_refresh_snapshot(existing_account.metadata_json)
+                        existing_account.metadata_json = mark_account_reauthenticated(existing_account.metadata_json)
                         existing_account.username = account
                         existing_account.login_password = password
                         existing_account.show_browser = show_browser
@@ -384,6 +384,7 @@ def _save_login_result(
                             pause_duration=10,
                             unb=unb,
                             last_login_at=now,
+                            metadata_json=mark_account_reauthenticated(None),
                         )
                         session.add(new_account)
                         is_new_account = True

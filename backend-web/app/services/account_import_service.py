@@ -26,6 +26,7 @@ from common.models.default_reply import DefaultReply
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.confirm_receipt_message import ConfirmReceiptMessage
 from common.models.auto_rate_config import AutoRateConfig
+from common.utils.cookie_refresh import mark_account_reauthenticated
 from common.utils.time_utils import get_beijing_now_naive
 
 
@@ -200,6 +201,7 @@ class AccountImportService:
             if existing:
                 # 更新
                 existing.cookie = cookie
+                existing.metadata_json = mark_account_reauthenticated(existing.metadata_json)
                 existing.status = status
                 existing.remark = _parse_str(row.get("备注")) or existing.remark
                 existing.username = _parse_str(row.get("用户名")) or existing.username
@@ -230,6 +232,7 @@ class AccountImportService:
                     owner_id=self.owner_id,
                     account_id=account_id,
                     cookie=cookie,
+                    metadata_json=mark_account_reauthenticated(None),
                     login_method="import",
                     status=status,
                     remark=_parse_str(row.get("备注")),
