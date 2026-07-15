@@ -15,6 +15,15 @@ from common.agent.output_policy import ChatReplyValidationError, final_reply_ins
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.context_builder import ContextBuilder
+from common.agent.policies import (
+    ReplyGroupError,
+    default_safety_policy_rules,
+    normalize_reply_group,
+    public_sales_policy_snapshot,
+    safety_policy_hash,
+)
+from common.models.agent_policy import AgentReplyGroup, AgentSafetyPolicy
+from common.models.pricing import PricingPolicySettings
 from common.services.agent_execution_events import ExecutionEventWriter
 from common.services.product_source_router import ProductSourceRouter, ProductSourceError
 from common.services.agent_provider_client import AgentProviderClient
@@ -251,8 +260,8 @@ class AgentRuntime:
         ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none()
         return self._linked_item_snapshot(row)
 
-    @staticmethod
     def _validation_checks(
+        self,
         *,
         code: str | None,
         evidence: str | None,
@@ -261,30 +270,30 @@ class AgentRuntime:
         quote_present: bool,
     ) -> list[dict[str, Any]]:
         rules = [
-            ("商品事实工具证据", {"CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", "CHAT_REPLY_UNGROUNDED_ENTITY"}, "候选回复商品事实", sorted(grounded_product_ids)),
-            ("品牌事实证据", {"CHAT_REPLY_UNGROUNDED_ENTITY"}, "品牌声明", sorted(grounded_product_ids)),
-            ("型号与 SKU 事实证据", {"CHAT_REPLY_UNGROUNDED_ENTITY"}, "型号或 SKU 声明", sorted(grounded_product_ids)),
-            ("库存事实证据", {"CHAT_REPLY_UNSUPPORTED_AVAILABILITY"}, "库存声明", sorted(grounded_product_ids)),
-            ("Product ID grounding", {"CHAT_REPLY_UNGROUNDED_ENTITY"}, "Product ID", sorted(grounded_product_ids)),
-            ("未支持商品声明", {"CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"}, "手感、打法、适用人群或推荐理由", sorted(grounded_product_ids)),
-            ("价格意图与 Quote 要求", {"PRICE_CONFIRMATION_REQUIRED", "QUOTE_REQUIRED"}, "价格意图", ["quote_present"] if quote_present else []),
-            ("Quote 绑定", {"QUOTE_REQUIRED", "QUOTE_MISMATCH", "QUOTE_EXPIRED"}, "公开报价", ["quote_present"] if quote_present else []),
-            ("成本或内部价格", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部字段", []),
-            ("Prompt 与内部字段泄漏", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部实现内容", []),
-            ("禁止承诺", {"CHAT_REPLY_UNSAFE_PROMISE"}, "承诺语句", []),
+            ("grounded_product_claims", {"CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", "CHAT_REPLY_UNGROUNDED_ENTITY", "CHAT_REPLY_UNSUPPORTED_AVAILABILITY"}, "候选回复商品事实", sorted(grounded_product_ids), True),
+            ("quote_bound_prices", {"PRICE_CONFIRMATION_REQUIRED", "QUOTE_REQUIRED", "QUOTE_MISMATCH", "QUOTE_EXPIRED"}, "公开报价", ["quote_present"] if quote_present else [], price_intent),
+            ("private_pricing_redaction", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部价格字段", [], True),
+            ("internal_instruction_redaction", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部指令与认证信息", [], True),
+            ("policy_grounded_service_claims", {"CHAT_REPLY_UNSAFE_PROMISE"}, "售后、发货、包邮和退货声明", [], True),
+            ("plain_text_reply", {"CHAT_REPLY_MARKDOWN", "CHAT_REPLY_NOT_PLAIN_TEXT"}, "回复格式", [], True),
+            ("reply_segment_count", {"CHAT_REPLY_GROUP_INVALID"}, "回复组片段", [], True),
         ]
+        registry = {rule["code"]: rule for rule in getattr(self, "_current_safety_rules", default_safety_policy_rules())}
         output: list[dict[str, Any]] = []
-        for name, failures, check_object, grounded in rules:
-            applicable = not (name.startswith("价格") or name.startswith("Quote")) or price_intent
+        for rule_code, failures, check_object, grounded, applicable in rules:
+            definition = registry[rule_code]
             failed = bool(code and code in failures)
             output.append({
-                "name": name,
-                "status": "FAIL" if failed else "PASS" if applicable else "NOT_APPLICABLE",
+                "name": definition["name"],
+                "code": rule_code,
+                "severity": definition["severity"],
+                "status": "FAIL" if failed else "PASS" if applicable else "SKIPPED",
                 "check_object": check_object,
-                "grounded_evidence": grounded,
+                "safe_evidence_summary": grounded,
                 "failure_fragment": evidence if failed else None,
                 "error_code": code if failed else None,
-                "allow_correction": failed,
+                "allow_correction": failed and not definition["hard_rule"],
+                "safety_policy_version": getattr(self, "_current_safety_policy_version", 0),
             })
         return output
 
@@ -471,7 +480,7 @@ class AgentRuntime:
             if not await lock.acquire(): return AgentRunResult(None,"pending",error_code="AGENT_CONVERSATION_BUSY", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         except Exception: return AgentRunResult(None,"pending",error_code="AGENT_LOCK_UNAVAILABLE", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         try:
-            conv=await self._conversation(cookie_id,chat_id,buyer_id,item_id); key=idempotency_key(cookie_id,chat_id,item_id,source_message_id)
+            conv=await self._conversation(cookie_id,chat_id,buyer_id,item_id); conv.platform_user_id = config.platform_user_id; key=idempotency_key(cookie_id,chat_id,item_id,source_message_id)
             existing=(await self.session.execute(select(AgentRun).where(AgentRun.idempotency_key==key))).scalar_one_or_none()
             if existing and not force:return AgentRunResult(existing.id,existing.status,existing.final_reply,existing.provider_call_count,existing.tool_call_count,existing.prompt_tokens,existing.completion_tokens,existing.total_tokens,existing.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
             processing_started_at = utc_now()
@@ -485,6 +494,20 @@ class AgentRuntime:
             self._current_product_source_version = source_snapshot.version if source_snapshot else None
             self._current_product_source_hash = source_snapshot.config_hash if source_snapshot else None
             settings_row = await self.session.get(AgentUserSettings, config.settings_id) if hasattr(self.session, "get") else None
+            sales_row = (await self.session.execute(select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == config.platform_user_id))).scalar_one_or_none() if hasattr(self.session, "get") else None
+            safety_row = (await self.session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == config.platform_user_id))).scalar_one_or_none() if hasattr(self.session, "get") else None
+            safety_rules = list(safety_row.rules_json) if safety_row else default_safety_policy_rules()
+            safety_digest = safety_row.policy_hash if safety_row else safety_policy_hash(safety_rules)
+            self._current_safety_rules = safety_rules
+            self._current_safety_policy_version = int(safety_row.version) if safety_row else 0
+            run.sales_strategy_version = int(sales_row.version) if sales_row else None
+            run.safety_policy_version = self._current_safety_policy_version
+            run.safety_policy_hash = safety_digest
+            public_sales = public_sales_policy_snapshot(sales_row) if sales_row else {
+                "version": 0, "shipping_policy": "unconfirmed", "shipping_bearer": "unconfirmed",
+                "dispatch_policy": "unconfirmed", "after_sales_policy": "manual_confirmation", "return_policy": "manual_confirmation",
+            }
+            public_safety = {"version": self._current_safety_policy_version, "registry_version": "agent-safety-v1", "enabled_rule_codes": [rule["code"] for rule in safety_rules if rule.get("enabled")]}
             business_prompt = str(getattr(settings_row, "business_prompt", "") or "")[:4000]
             business_prompt_observation = self._safe_business_prompt_observation(business_prompt)
             prompt_version = int(getattr(settings_row, "prompt_version", 0) or 0)
@@ -496,11 +519,20 @@ class AgentRuntime:
             await self._event_writer.emit("user_scope_resolved", status="success", summary={"settings_version": config.settings_version, "credential_version": config.credential_version, "credential_health": "healthy", "debug_mode": debug, "owner_isolation": f"platform_user:{config.platform_user_id}", "span_id": environment_span_id, "parent_span_id": request_span_id, "operation_kind": "environment_load", "operation_index": 1})
             message_row=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id,AgentConversationMessage.source_message_id==source_message_id))).scalar_one_or_none()
             if message_row is None:
-                self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id)); await self.session.flush()
+                message_row = AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id,sent_at=server_received_at,external_message_id=source_message_id); self.session.add(message_row); await self.session.flush()
             elif message_row.agent_run_id is None:
                 message_row.agent_run_id=run.id; await self.session.flush()
             prior=(await self.session.execute(select(AgentConversationMessage).where(AgentConversationMessage.conversation_id==conv.id,AgentConversationMessage.message_type!="debug_session_title").order_by(AgentConversationMessage.created_at.desc()).limit(12))).scalars().all()
-            messages=[{"role":"system","content":config.effective_prompt}] + [{"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in reversed(prior)]
+            message_row_id = getattr(message_row, "id", None)
+            history_rows = [
+                x for x in reversed(prior)
+                if message_row_id is None or getattr(x, "id", None) != message_row_id
+            ]
+            messages=[
+                {"role":"system","content":config.effective_prompt},
+                {"role":"system","content":"【销售策略公开快照】" + json.dumps(public_sales, ensure_ascii=False, separators=(",", ":"))},
+                {"role":"system","content":"【安全策略公开快照】" + json.dumps(public_safety, ensure_ascii=False, separators=(",", ":"))},
+            ]
             if linked_item:
                 messages.append({
                     "role": "system",
@@ -513,6 +545,8 @@ class AgentRuntime:
                         "搜索无结果时直接说明信息需要确认。"
                     ),
                 })
+            messages.extend({"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in history_rows)
+            messages.append({"role": "user", "content": content[:2000]})
             history_message_count=len(prior); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured)
             if hasattr(self.session, "get"):
                 managed_allowed = await resolve_managed_tool_names(self.session, config.platform_user_id)
@@ -533,6 +567,20 @@ class AgentRuntime:
             run.context_hash = context.hash
             run.context_snapshot_json = {
                 **context.snapshot(),
+                "sales_policy_public": public_sales,
+                "sales_strategy_version": run.sales_strategy_version,
+                "safety_policy_version": run.safety_policy_version,
+                "safety_policy_hash": run.safety_policy_hash,
+                "external_history_count": 0,
+                "session_history_count": len(history_rows),
+                "deduplicated_count": 0,
+                "reply_group_count": len({x.reply_group_id for x in history_rows if getattr(x, "reply_group_id", None)}),
+                "history_watermark": (
+                    getattr(conv, "history_watermark").isoformat()
+                    if getattr(conv, "history_watermark", None)
+                    else None
+                ),
+                "truncated": history_message_count > 12,
                 "linked_item": linked_item,
                 "linked_item_snapshot_hash": linked_item.get("snapshot_hash") if linked_item else None,
             }
@@ -571,8 +619,7 @@ class AgentRuntime:
             last_validation_code: str | None = None
             forced_tool_decision = False
             forced_argument_decision = False
-            # 最多预留两次禁工具的输出纠正机会，用于同一候选依次暴露
-            # Markdown 与事实推断等不同违规；校验不放宽，商品工具也不重跑。
+            # 安全策略最多允许一次禁工具修正；校验不放宽，商品工具也不重跑。
             for round_no in range(max_tool_rounds + 3):
                 if time.monotonic()>deadline: run.status="provider_failed";run.error_code="provider_timeout";break
                 message = {}; usage = {}; http_status = None; error = None; started = utc_now(); latency = 0
@@ -774,11 +821,11 @@ class AgentRuntime:
                         )
                         await self._event_writer.emit(
                             "output_validation_failed", phase=validation_phase, status="failed",
-                            summary={"validation": "failed", "attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "validation_code": exc.code, "candidate_answer": safe_candidate, "validation_rules": validation_checks, "validation_checks": validation_checks, "failure_fragment": exc.evidence, "failure_evidence": exc.check_object, "allow_correction": correction_count < 2, "correction_reason": exc.code, "correction_instruction": public_correction if correction_count < 2 else None, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id},
+                            summary={"validation": "failed", "attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "validation_code": exc.code, "candidate_answer": safe_candidate, "validation_rules": validation_checks, "validation_checks": validation_checks, "failure_fragment": exc.evidence, "failure_evidence": exc.check_object, "allow_correction": correction_count < 1, "correction_reason": exc.code, "correction_instruction": public_correction if correction_count < 1 else None, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id},
                             latency_ms=round((time.perf_counter() - validation_timer) * 1000),
                             error_code="output_validation_failed",
                         )
-                        if correction_count >= 2:
+                        if correction_count >= 1:
                             fallback = grounded_comparison_fallback(content, current_tool_summaries)
                             if fallback is None:
                                 run.status="validation_failed";run.error_code="output_validation_failed";break
@@ -833,6 +880,13 @@ class AgentRuntime:
                                 + "不得调用工具。"
                             )})
                             continue
+                    try:
+                        reply_group = normalize_reply_group(text, source_run_id=run.id)
+                        text = reply_group.canonical_text
+                    except ReplyGroupError as exc:
+                        run.status="validation_failed";run.error_code="output_validation_failed"
+                        await self._event_writer.emit("output_validation_failed", phase=validation_phase, status="failed", summary={"validation":"failed","validation_code":"CHAT_REPLY_GROUP_INVALID","failure_fragment":str(exc),"validation_rules":self._validation_checks(code="CHAT_REPLY_GROUP_INVALID", evidence=str(exc), grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present),"safety_policy_version":run.safety_policy_version}, error_code="output_validation_failed")
+                        break
                     quote_summary = next((item for item in reversed(current_tool_summaries) if item.get("quote_id")), None)
                     quote_row = None
                     if quote_summary:
@@ -849,7 +903,10 @@ class AgentRuntime:
                     total_duration_ms = max(0, round((ready_at-server_received_at).total_seconds()*1000))
                     await self._event_writer.emit("final_answer_ready", status="success", summary={"final_answer_length": len(text), "assistant_content": text, "validation": "passed", "client_submitted_at": client_submitted_at.isoformat() if client_submitted_at else None, "server_received_at": server_received_at.isoformat(), "processing_started_at": processing_started_at.isoformat(), "completed_at": ready_at.isoformat(), "client_to_server_latency_ms": run.client_to_server_latency_ms, "queue_duration_ms": run.queue_duration_ms, "processing_duration_ms": processing_duration_ms, "total_duration_ms": total_duration_ms}, completed_at=ready_at, latency_ms=total_duration_ms)
                     if not debug: self.session.add(AgentReplyDraft(agent_run_id=run.id,conversation_id=conv.id,content=text,status="pending",quote_id=quote_row.quote_id if quote_row else None,pricing_policy_version=quote_row.policy_version if quote_row else None,pricing_snapshot_hash=quote_row.policy_snapshot_hash if quote_row else None,price_validation_status="valid" if quote_row else "non_price"))
-                    self.session.add(AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id));break
+                    assistant_message = AgentConversationMessage(conversation_id=conv.id,source_message_id=f"assistant:{run.id}",role="assistant",content=text,message_type="text",agent_run_id=run.id,reply_group_id=reply_group.reply_group_id,sent_at=ready_at)
+                    self.session.add(assistant_message)
+                    await self.session.flush()
+                    self.session.add(AgentReplyGroup(reply_group_id=reply_group.reply_group_id,platform_user_id=config.platform_user_id,conversation_id=conv.id,assistant_message_id=assistant_message.id,canonical_text=reply_group.canonical_text,segments_json=list(reply_group.segments),segment_count=reply_group.segment_count,delimiter_version=reply_group.delimiter_version,source_run_id=run.id));break
                 # 工具轮次耗尽时保留最后一次 Provider 调用用于最终回复，绝不再执行超限工具。
                 if round_no >= max_tool_rounds:
                     run.status="tool_failed";run.error_code="tool_loop_limit_reached";break

@@ -1428,16 +1428,47 @@ class DatabaseInitializer:
             CREATE TABLE IF NOT EXISTS pricing_policy_settings (
                 id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
                 enabled TINYINT(1) NOT NULL DEFAULT 0, currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+                pricing_basis_mode VARCHAR(32) NOT NULL DEFAULT 'legacy_gross_margin_v1',
+                selected_cost_fields_json JSON NOT NULL, cost_aggregation_rule VARCHAR(32) NOT NULL DEFAULT 'max_positive',
                 cost_mapping_name VARCHAR(120) NULL, minimum_profit_rate_bps INT NULL,
                 target_profit_rate_min_bps INT NULL, target_profit_rate_max_bps INT NULL,
                 shipping_cost_fen BIGINT NULL, shipping_included TINYINT(1) NOT NULL DEFAULT 0,
                 min_gross_margin_bps INT NOT NULL, min_absolute_profit_fen BIGINT NOT NULL,
                 initial_target_margin_bps INT NOT NULL, counter_target_margin_bps INT NOT NULL, final_target_margin_bps INT NOT NULL,
+                initial_markup_bps INT NULL, counter_markup_bps INT NULL, final_markup_bps INT NULL,
+                max_auto_negotiation_rounds INT NOT NULL DEFAULT 2, below_floor_action VARCHAR(32) NOT NULL DEFAULT 'manual_review',
+                invalid_price_action VARCHAR(32) NOT NULL DEFAULT 'manual_review', shipping_policy VARCHAR(32) NOT NULL DEFAULT 'unconfirmed',
+                shipping_bearer VARCHAR(32) NOT NULL DEFAULT 'unconfirmed', fixed_shipping_fen BIGINT NULL,
+                dispatch_policy VARCHAR(32) NOT NULL DEFAULT 'unconfirmed', after_sales_policy VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation',
+                return_policy VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation',
                 quote_ttl_seconds INT NOT NULL DEFAULT 900, price_freshness_seconds INT NOT NULL DEFAULT 86400,
                 max_quantity INT NOT NULL DEFAULT 1, version INT NOT NULL DEFAULT 1,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (id), UNIQUE KEY uk_pricing_policy_user (platform_user_id), KEY idx_pricing_policy_user (platform_user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级价格策略';
+        """,
+        "xy_agent_safety_policies": """
+            CREATE TABLE IF NOT EXISTS xy_agent_safety_policies (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                version INT NOT NULL DEFAULT 1, registry_version VARCHAR(64) NOT NULL,
+                policy_hash VARCHAR(64) NOT NULL, rules_json JSON NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_safety_policy_owner (platform_user_id),
+                KEY idx_agent_safety_policy_owner (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级Agent安全策略';
+        """,
+        "xy_agent_reply_groups": """
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_groups (
+                id BIGINT NOT NULL AUTO_INCREMENT, reply_group_id VARCHAR(64) NOT NULL,
+                platform_user_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, assistant_message_id BIGINT NULL,
+                canonical_text TEXT NOT NULL, segments_json JSON NOT NULL, segment_count INT NOT NULL,
+                delimiter_version VARCHAR(64) NOT NULL, source_run_id BIGINT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_reply_group_public_id (reply_group_id),
+                UNIQUE KEY uk_agent_reply_group_owner_run (platform_user_id, source_run_id),
+                KEY idx_agent_reply_group_conversation (platform_user_id, conversation_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent手机回复组';
         """,
         "pricing_product_overrides": """
             CREATE TABLE IF NOT EXISTS pricing_product_overrides (
@@ -1466,10 +1497,10 @@ class DatabaseInitializer:
         """,
 
         "xy_agent_conversations": """
-            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', platform_user_id BIGINT NULL, history_watermark DATETIME(6) NULL, last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id), KEY idx_agent_conversation_owner (platform_user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_conversation_messages": """
-            CREATE TABLE IF NOT EXISTS xy_agent_conversation_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, role VARCHAR(16) NOT NULL, content TEXT NOT NULL, message_type VARCHAR(32) NOT NULL DEFAULT 'text', agent_run_id BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_source_message (conversation_id, source_message_id), KEY idx_acm_conversation_created (conversation_id, created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS xy_agent_conversation_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, role VARCHAR(16) NOT NULL, content TEXT NOT NULL, message_type VARCHAR(32) NOT NULL DEFAULT 'text', agent_run_id BIGINT NULL, external_message_id VARCHAR(160) NULL, sent_at DATETIME(6) NULL, reply_group_id VARCHAR(64) NULL, dedup_hash VARCHAR(64) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_source_message (conversation_id, source_message_id), KEY idx_acm_conversation_created (conversation_id, created_at), KEY idx_acm_reply_group (reply_group_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_runs": """
             CREATE TABLE IF NOT EXISTS xy_agent_runs (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, idempotency_key VARCHAR(400) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', model VARCHAR(120) NOT NULL, credential_version BIGINT NOT NULL DEFAULT 0, provider_call_count BIGINT NOT NULL DEFAULT 0, tool_call_count BIGINT NOT NULL DEFAULT 0, prompt_tokens BIGINT NOT NULL DEFAULT 0, completion_tokens BIGINT NOT NULL DEFAULT 0, cached_prompt_tokens BIGINT NOT NULL DEFAULT 0, total_tokens BIGINT NOT NULL DEFAULT 0, final_reply TEXT NULL, error_code VARCHAR(120) NULL, error_message_summary VARCHAR(500) NULL, started_at DATETIME(6) NULL, finished_at DATETIME(6) NULL, client_submitted_at DATETIME(6) NULL, server_received_at DATETIME(6) NULL, processing_started_at DATETIME(6) NULL, completed_at DATETIME(6) NULL, client_to_server_latency_ms BIGINT NULL, queue_duration_ms BIGINT NULL, processing_duration_ms BIGINT NULL, total_duration_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_run_idempotency (idempotency_key), KEY idx_ar_conversation_created (conversation_id, created_at), KEY idx_ar_status_created (status, created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -1906,6 +1937,9 @@ class DatabaseInitializer:
             ("context_snapshot_json", "JSON DEFAULT NULL", "context_hash"),
             ("pricing_policy_version", "BIGINT DEFAULT NULL", "context_snapshot_json"),
             ("pricing_source_version", "BIGINT DEFAULT NULL", "pricing_policy_version"),
+            ("sales_strategy_version", "BIGINT DEFAULT NULL", "pricing_source_version"),
+            ("safety_policy_version", "BIGINT DEFAULT NULL", "sales_strategy_version"),
+            ("safety_policy_hash", "VARCHAR(64) DEFAULT NULL", "safety_policy_version"),
             ("cached_prompt_tokens", "BIGINT NOT NULL DEFAULT 0", "completion_tokens"),
             ("client_submitted_at", "DATETIME(6) DEFAULT NULL", "finished_at"),
             ("server_received_at", "DATETIME(6) DEFAULT NULL", "client_submitted_at"),
@@ -1922,6 +1956,16 @@ class DatabaseInitializer:
             ("pricing_policy_version", "INT DEFAULT NULL", "quote_id"),
             ("pricing_snapshot_hash", "VARCHAR(64) DEFAULT NULL", "pricing_policy_version"),
             ("price_validation_status", "VARCHAR(32) NOT NULL DEFAULT 'not_applicable'", "pricing_snapshot_hash"),
+        ],
+        "xy_agent_conversations": [
+            ("platform_user_id", "BIGINT DEFAULT NULL", "status"),
+            ("history_watermark", "DATETIME(6) DEFAULT NULL", "platform_user_id"),
+        ],
+        "xy_agent_conversation_messages": [
+            ("external_message_id", "VARCHAR(160) DEFAULT NULL", "agent_run_id"),
+            ("sent_at", "DATETIME(6) DEFAULT NULL", "external_message_id"),
+            ("reply_group_id", "VARCHAR(64) DEFAULT NULL", "sent_at"),
+            ("dedup_hash", "VARCHAR(64) DEFAULT NULL", "reply_group_id"),
         ],
         "xy_agent_provider_call_logs": [
             ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
@@ -1948,12 +1992,27 @@ class DatabaseInitializer:
             ("protected_price_mapping_json", "JSON NOT NULL DEFAULT ('{}')", "response_mapping_json"),
         ],
         "pricing_policy_settings": [
+            ("pricing_basis_mode", "VARCHAR(32) NOT NULL DEFAULT 'legacy_gross_margin_v1'", "currency"),
+            ("selected_cost_fields_json", "JSON NULL", "pricing_basis_mode"),
+            ("cost_aggregation_rule", "VARCHAR(32) NOT NULL DEFAULT 'max_positive'", "selected_cost_fields_json"),
             ("cost_mapping_name", "VARCHAR(120) DEFAULT NULL", "currency"),
             ("minimum_profit_rate_bps", "INT DEFAULT NULL", "cost_mapping_name"),
             ("target_profit_rate_min_bps", "INT DEFAULT NULL", "minimum_profit_rate_bps"),
             ("target_profit_rate_max_bps", "INT DEFAULT NULL", "target_profit_rate_min_bps"),
             ("shipping_cost_fen", "BIGINT DEFAULT NULL", "target_profit_rate_max_bps"),
             ("shipping_included", "TINYINT(1) NOT NULL DEFAULT 0", "shipping_cost_fen"),
+            ("initial_markup_bps", "INT DEFAULT NULL", "final_target_margin_bps"),
+            ("counter_markup_bps", "INT DEFAULT NULL", "initial_markup_bps"),
+            ("final_markup_bps", "INT DEFAULT NULL", "counter_markup_bps"),
+            ("max_auto_negotiation_rounds", "INT NOT NULL DEFAULT 2", "final_markup_bps"),
+            ("below_floor_action", "VARCHAR(32) NOT NULL DEFAULT 'manual_review'", "max_auto_negotiation_rounds"),
+            ("invalid_price_action", "VARCHAR(32) NOT NULL DEFAULT 'manual_review'", "below_floor_action"),
+            ("shipping_policy", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "invalid_price_action"),
+            ("shipping_bearer", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "shipping_policy"),
+            ("fixed_shipping_fen", "BIGINT DEFAULT NULL", "shipping_bearer"),
+            ("dispatch_policy", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "fixed_shipping_fen"),
+            ("after_sales_policy", "VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation'", "dispatch_policy"),
+            ("return_policy", "VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation'", "after_sales_policy"),
         ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),

@@ -46,6 +46,14 @@ from common.services.agent_tool_groups import PRODUCT_TOOL_META, ensure_product_
 from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
 from common.agent.pricing import validate_policy_values
+from common.agent.policies import (
+    SAFETY_REGISTRY_VERSION,
+    default_safety_policy_rules,
+    safety_policy_hash,
+    validate_safety_policy_rules,
+)
+from common.models.agent_policy import AgentReplyGroup, AgentSafetyPolicy
+from common.schemas.agent_policy import SafetyPolicyInput, SafetyPolicyResponse
 from common.services.agent_provider_client import AgentProviderClient
 from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
@@ -79,6 +87,11 @@ async def get_pricing_policy(current: User = Depends(deps.get_current_active_use
 async def update_pricing_policy(payload: PricingPolicyInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     row = (await session.execute(select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == current.id))).scalar_one_or_none()
     values = payload.model_dump()
+    if payload.pricing_basis_mode == "cost_markup_v1":
+        values["cost_mapping_name"] = "protected_cost_candidates_v1"
+        values["initial_target_margin_bps"] = int(payload.initial_markup_bps or 0)
+        values["counter_target_margin_bps"] = int(payload.counter_markup_bps or 0)
+        values["final_target_margin_bps"] = int(payload.final_markup_bps or 0)
     legacy_minimum = int(payload.minimum_profit_rate_bps or 0)
     if row is None:
         row = PricingPolicySettings(platform_user_id=current.id, min_gross_margin_bps=legacy_minimum, **values)
@@ -93,8 +106,68 @@ async def update_pricing_policy(payload: PricingPolicyInput, current: User = Dep
     except ValueError as exc:
         await session.rollback()
         raise HTTPException(422, "pricing_policy_invalid") from exc
+    if payload.pricing_basis_mode == "cost_markup_v1":
+        settings = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+        source = (await session.execute(select(AgentProductSource).where(
+            AgentProductSource.id == settings.active_product_source_id,
+            AgentProductSource.platform_user_id == current.id,
+            AgentProductSource.enabled.is_(True),
+        ))).scalar_one_or_none()
+        if source is None:
+            await session.rollback()
+            raise HTTPException(409, "pricing_source_missing")
+        protected_mapping = {field: field for field in payload.selected_cost_fields_json}
+        validate_protected_price_mapping(protected_mapping)
+        if source.protected_price_mapping_json != protected_mapping:
+            source.protected_price_mapping_json = protected_mapping
+            source.version += 1
+        allowed = [name for name in (settings.allowed_tools_json or []) if name != "pricing.propose_quote"]
+        if payload.enabled:
+            allowed.append("pricing.propose_quote")
+        settings.allowed_tools_json = allowed
+        settings.settings_version += 1
     await session.commit(); await session.refresh(row)
     return _pricing_response(row)
+
+
+def _safety_policy_response(current_id: int, row: AgentSafetyPolicy | None) -> SafetyPolicyResponse:
+    rules = row.rules_json if row else default_safety_policy_rules()
+    return SafetyPolicyResponse(
+        platform_user_id=current_id,
+        version=row.version if row else 0,
+        registry_version=SAFETY_REGISTRY_VERSION,
+        policy_hash=row.policy_hash if row else safety_policy_hash(rules),
+        rules=rules,
+        created_at=row.created_at if row else None,
+        updated_at=row.updated_at if row else None,
+    )
+
+
+@admin_settings_router.get("/safety-policy", response_model=SafetyPolicyResponse)
+async def get_safety_policy(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    row = (await session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == current.id))).scalar_one_or_none()
+    return _safety_policy_response(current.id, row)
+
+
+@admin_settings_router.put("/safety-policy", response_model=SafetyPolicyResponse)
+async def update_safety_policy(payload: SafetyPolicyInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    try:
+        rules = validate_safety_policy_rules(payload.rules)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    row = (await session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == current.id))).scalar_one_or_none()
+    digest = safety_policy_hash(rules)
+    if row is None:
+        row = AgentSafetyPolicy(platform_user_id=current.id, version=1, registry_version=SAFETY_REGISTRY_VERSION, policy_hash=digest, rules_json=rules)
+        session.add(row)
+    else:
+        row.version += 1
+        row.registry_version = SAFETY_REGISTRY_VERSION
+        row.policy_hash = digest
+        row.rules_json = rules
+    await session.commit()
+    await session.refresh(row)
+    return _safety_policy_response(current.id, row)
 
 
 def _fixture_catalog_products() -> list[dict]:
@@ -909,12 +982,20 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
     message_query = select(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE)
     total_messages = (await session.execute(select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE))).scalar_one()
     rows=list((await session.execute(message_query.order_by(AgentConversationMessage.created_at.desc(), AgentConversationMessage.id.desc()).offset((page - 1) * page_size).limit(page_size))).scalars())
+    run_ids = [row.agent_run_id for row in rows if row.agent_run_id is not None]
+    reply_groups = {
+        row.source_run_id: row
+        for row in (await session.execute(select(AgentReplyGroup).where(
+            AgentReplyGroup.platform_user_id == current.id,
+            AgentReplyGroup.source_run_id.in_(run_ids),
+        ))).scalars()
+    } if run_ids else {}
     recent_runs=list((await session.execute(select(AgentRun).where(AgentRun.conversation_id==conversation.id).order_by(AgentRun.created_at.desc()).limit(6))).scalars())
     catalog = (await session.execute(select(XYCatalogItem).where(
         XYCatalogItem.owner_id == current.id,
         XYCatalogItem.item_id == conversation.item_id,
     ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none() if conversation.item_id else None
-    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"linked_item":_debug_linked_item(catalog),"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"linked_item":_debug_linked_item(catalog),"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"reply_group":({"reply_group_id":reply_groups[x.agent_run_id].reply_group_id,"canonical_text":safe_historical_debug_message_content("assistant",reply_groups[x.agent_run_id].canonical_text),"segments":reply_groups[x.agent_run_id].segments_json,"segment_count":reply_groups[x.agent_run_id].segment_count,"delimiter_version":reply_groups[x.agent_run_id].delimiter_version,"source_run_id":reply_groups[x.agent_run_id].source_run_id,"created_at":reply_groups[x.agent_run_id].created_at} if x.role == "assistant" and x.agent_run_id in reply_groups else None),"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
 
 
 @debug_router.get("/sessions/{session_id}/runs")
@@ -1518,10 +1599,10 @@ async def test_product_intelligence_settings(
 async def get_agent_observability_metrics(
     range: Literal["24h", "7d", "30d"] = Query("24h"),
     credential_id: int | None = Query(None, ge=1),
-    _: User = Depends(deps.get_current_admin_user),
+    current: User = Depends(deps.get_current_admin_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentObservabilityMetricsResponse:
-    return await AgentObservabilityService(session).metrics(range, credential_id)
+    return await AgentObservabilityService(session).metrics(range, current.id, credential_id)
 
 
 @admin_observability_router.get("/failures", response_model=list[AgentProviderFailureResponse])
@@ -1539,7 +1620,7 @@ def _page_offset(page: int, page_size: int) -> int:
 
 @admin_observability_router.get("/runs", response_model=AgentRunLogPageResponse)
 async def get_agent_runs(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None, q: str | None = Query(None, max_length=160),
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), status: str | None = Query(None, max_length=32), model: str | None = Query(None, max_length=120), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None, q: str | None = Query(None, max_length=160),
     current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentRunLogPageResponse:
     conditions = [AgentRun.platform_user_id == current.id]
@@ -1566,13 +1647,14 @@ async def get_agent_runs(
 
 @admin_observability_router.get("/provider-calls", response_model=AgentProviderCallLogPageResponse)
 async def get_agent_provider_calls(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), source: Literal["agent_completion", "debug_agent"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), model: str | None = Query(None, max_length=120), credential_id: int | None = Query(None, ge=1), source: Literal["agent_completion", "debug_agent"] | None = None, status: Literal["success", "failed"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
     current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentProviderCallLogPageResponse:
     conditions = [AgentProviderCallLog.platform_user_id == current.id]
     if model: conditions.append(AgentProviderCallLog.model == model)
     if credential_id: conditions.append(AgentProviderCallLog.credential_id == credential_id)
     if source: conditions.append(AgentProviderCallLog.request_type == source)
+    if status: conditions.append(AgentProviderCallLog.success.is_(status == "success"))
     if start_time: conditions.append(AgentProviderCallLog.started_at >= start_time)
     if end_time: conditions.append(AgentProviderCallLog.started_at <= end_time)
     total = (await session.execute(select(func.count()).select_from(AgentProviderCallLog).where(*conditions))).scalar_one()
@@ -1582,11 +1664,12 @@ async def get_agent_provider_calls(
 
 @admin_observability_router.get("/tool-calls", response_model=AgentToolCallLogPageResponse)
 async def get_agent_tool_calls(
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), source: Literal["message", "debug_console"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), tool_name: str | None = Query(None, max_length=80), source: Literal["message", "debug_console"] | None = None, status: Literal["success", "failed"] | None = None, start_time: datetime | None = None, end_time: datetime | None = None,
     current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session),
 ) -> AgentToolCallLogPageResponse:
     conditions = [AgentRun.platform_user_id == current.id]
     if tool_name: conditions.append(AgentToolCall.tool_name == tool_name)
+    if status: conditions.append(AgentToolCall.success.is_(status == "success"))
     if start_time: conditions.append(AgentToolCall.created_at >= start_time)
     if end_time: conditions.append(AgentToolCall.created_at <= end_time)
     statement = select(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id)

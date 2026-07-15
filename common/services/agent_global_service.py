@@ -18,7 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.core.config import get_settings
 from common.db.session import async_session_maker
-from common.models import AgentGlobalSettings, AgentProviderCallLog, AgentProviderCredential, ServiceHealthCheck
+from common.models import (
+    AgentGlobalSettings,
+    AgentProviderCallLog,
+    AgentProviderCredential,
+    AgentRun,
+    AgentToolCall,
+    ServiceHealthCheck,
+)
 from common.schemas.agent import (
     DEFAULT_ALLOWED_TOOLS,
     AgentHealthOverviewResponse,
@@ -536,42 +543,109 @@ class AgentObservabilityService:
     def _range_definition(range_name: str) -> tuple[int, timedelta]:
         mapping = {
             "24h": (24, timedelta(hours=1)),
-            "7d": (7, timedelta(days=1)),
-            "30d": (30, timedelta(days=1)),
+            "7d": (21, timedelta(hours=8)),
+            "30d": (90, timedelta(hours=8)),
         }
         if range_name not in mapping:
             raise ValueError("range 仅支持 24h、7d 或 30d")
         return mapping[range_name]
 
     @staticmethod
-    def _metric_bucket(start_at: datetime, logs: list[AgentProviderCallLog]) -> MetricsBucket:
+    def _percentile_95(values: list[int]) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(values)
+        return float(ordered[max(0, (95 * len(ordered) + 99) // 100 - 1)])
+
+    @classmethod
+    def _metric_bucket(
+        cls,
+        start_at: datetime,
+        end_at: datetime,
+        logs: list[AgentProviderCallLog],
+        runs: list[AgentRun],
+        tools: list[AgentToolCall],
+    ) -> MetricsBucket:
         calls = len(logs)
         success_count = sum(1 for log in logs if log.success)
         failed_count = calls - success_count
-        latencies = [log.latency_ms for log in logs if log.latency_ms is not None]
+        provider_latencies = [log.latency_ms for log in logs if log.latency_ms is not None]
+        run_success = sum(1 for run in runs if run.status in {"generated", "draft_pending", "completed"})
+        run_failed = sum(1 for run in runs if run.status in {"provider_failed", "tool_failed", "validation_failed", "failed"})
+        run_latencies = [int(run.total_duration_ms) for run in runs if run.total_duration_ms is not None]
+        tool_success = sum(1 for tool in tools if tool.success)
+        tool_latencies = [int(tool.latency_ms) for tool in tools if tool.latency_ms is not None]
+        result_count = 0
+        tool_names: dict[str, int] = {}
+        for tool in tools:
+            tool_names[tool.tool_name] = tool_names.get(tool.tool_name, 0) + 1
+            summary = tool.result_summary_json if isinstance(tool.result_summary_json, dict) else {}
+            value = summary.get("result_count")
+            if isinstance(value, int) and value > 0:
+                result_count += value
+        prompt_tokens = sum(log.prompt_tokens or 0 for log in logs)
+        cached_tokens = sum(log.cached_prompt_tokens or 0 for log in logs)
+        completed_values = [
+            value for value in (
+                *(_as_utc(run.completed_at or run.finished_at) for run in runs),
+                *(_as_utc(log.finished_at) for log in logs),
+                *(_as_utc(tool.created_at) for tool in tools),
+            ) if value is not None
+        ]
         return MetricsBucket(
             start_at=start_at,
+            end_at=end_at,
             provider_calls=calls,
             provider_success_count=success_count,
             provider_failed_count=failed_count,
             provider_success_rate=success_count / calls if calls else None,
-            prompt_tokens=sum(log.prompt_tokens or 0 for log in logs),
+            agent_runs=len(runs),
+            agent_success_count=run_success,
+            agent_failed_count=run_failed,
+            agent_success_rate=run_success / len(runs) if runs else None,
+            tool_calls=len(tools),
+            tool_success_count=tool_success,
+            tool_failed_count=len(tools) - tool_success,
+            tool_success_rate=tool_success / len(tools) if tools else None,
+            tool_result_count=result_count,
+            tool_name_summary=tool_names,
+            prompt_tokens=prompt_tokens,
             completion_tokens=sum(log.completion_tokens or 0 for log in logs),
+            cached_prompt_tokens=cached_tokens,
+            cache_rate=cached_tokens / prompt_tokens if prompt_tokens else None,
             total_tokens=sum(log.total_tokens or 0 for log in logs),
-            average_latency_ms=sum(latencies) / len(latencies) if latencies else None,
+            average_latency_ms=sum(provider_latencies) / len(provider_latencies) if provider_latencies else None,
+            provider_average_latency_ms=sum(provider_latencies) / len(provider_latencies) if provider_latencies else None,
+            tool_average_latency_ms=sum(tool_latencies) / len(tool_latencies) if tool_latencies else None,
+            agent_average_latency_ms=sum(run_latencies) / len(run_latencies) if run_latencies else None,
+            agent_p95_latency_ms=cls._percentile_95(run_latencies),
+            last_completed_at=max(completed_values) if completed_values else None,
         )
 
-    async def metrics(self, range_name: str, credential_id: int | None = None) -> AgentObservabilityMetricsResponse:
+    async def metrics(self, range_name: str, platform_user_id: int, credential_id: int | None = None) -> AgentObservabilityMetricsResponse:
         bucket_count, bucket_width = self._range_definition(range_name)
         now = utc_now()
         start = now - bucket_width * bucket_count
         stmt = select(AgentProviderCallLog).where(
+                AgentProviderCallLog.platform_user_id == platform_user_id,
                 AgentProviderCallLog.request_type == BUSINESS_PROVIDER_REQUEST_TYPE,
                 AgentProviderCallLog.started_at >= start,
             )
         if credential_id is not None:
             stmt = stmt.where(AgentProviderCallLog.credential_id == credential_id)
         logs = list((await self.session.execute(stmt.order_by(AgentProviderCallLog.started_at.asc()))).scalars())
+        runs = list((await self.session.execute(
+            select(AgentRun).where(
+                AgentRun.platform_user_id == platform_user_id,
+                AgentRun.created_at >= start,
+            ).order_by(AgentRun.created_at.asc())
+        )).scalars())
+        tools = list((await self.session.execute(
+            select(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id).where(
+                AgentRun.platform_user_id == platform_user_id,
+                AgentToolCall.created_at >= start,
+            ).order_by(AgentToolCall.created_at.asc())
+        )).scalars())
         buckets: list[MetricsBucket] = []
         for index in range(bucket_count):
             bucket_start = start + bucket_width * index
@@ -580,8 +654,10 @@ class AgentObservabilityService:
                 log for log in logs
                 if bucket_start <= _as_utc(log.started_at) < bucket_end
             ]
-            buckets.append(self._metric_bucket(bucket_start, bucket_logs))
-        total = self._metric_bucket(start, logs)
+            bucket_runs = [run for run in runs if bucket_start <= _as_utc(run.created_at) < bucket_end]
+            bucket_tools = [tool for tool in tools if bucket_start <= _as_utc(tool.created_at) < bucket_end]
+            buckets.append(self._metric_bucket(bucket_start, bucket_end, bucket_logs, bucket_runs, bucket_tools))
+        total = self._metric_bucket(start, now, logs, runs, tools)
         setting = await AgentGlobalSettingsService(self.session).get_or_create()
         last_success = next((log for log in reversed(logs) if log.success), None)
         last_error = next((log for log in reversed(logs) if not log.success), None)

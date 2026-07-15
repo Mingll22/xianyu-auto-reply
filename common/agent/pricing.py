@@ -78,6 +78,29 @@ def parse_fen(value: Any) -> int:
     return result
 
 
+PROTECTED_COST_FIELDS = ("recprice", "costprice", "dprecprice", "preprice")
+
+
+def aggregate_cost_basis_fen(raw: dict[str, Any], selected_fields: Iterable[str]) -> int:
+    """Resolve a private max-positive cost basis from approved raw field names.
+
+    The selected name and individual values must stay inside the pricing
+    repository. Only the aggregate integer-fen value may reach the engine.
+    """
+    fields = tuple(selected_fields)
+    if not fields or any(field not in PROTECTED_COST_FIELDS for field in fields):
+        raise PricingError("pricing_policy_invalid")
+    values: list[int] = []
+    for field in fields:
+        try:
+            values.append(parse_fen(raw.get(field)))
+        except PricingError:
+            continue
+    if not values:
+        raise PricingError("pricing_source_invalid")
+    return max(values)
+
+
 def validate_margin_bps(value: Any, *, allow_zero: bool = True) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise PricingError("pricing_policy_invalid")
@@ -130,6 +153,16 @@ def validate_policy_values(policy: Any) -> None:
         raise PricingError("pricing_policy_invalid")
     if not 1 <= int(policy.quote_ttl_seconds) <= 86_400 or not 1 <= int(policy.price_freshness_seconds) <= 31_536_000 or int(policy.max_quantity) < 1:
         raise PricingError("pricing_policy_invalid")
+    basis_mode = str(getattr(policy, "pricing_basis_mode", "legacy_gross_margin_v1"))
+    if basis_mode != "cost_markup_v1":
+        if bool(policy.enabled):
+            raise PricingError("pricing_policy_invalid")
+        return
+    selected_fields = tuple(getattr(policy, "selected_cost_fields_json", None) or ())
+    if not selected_fields or len(set(selected_fields)) != len(selected_fields) or any(field not in PROTECTED_COST_FIELDS for field in selected_fields):
+        raise PricingError("pricing_policy_invalid")
+    if str(getattr(policy, "cost_aggregation_rule", "")) != "max_positive":
+        raise PricingError("pricing_policy_invalid")
     required = (
         getattr(policy, "cost_mapping_name", None),
         getattr(policy, "minimum_profit_rate_bps", None),
@@ -144,12 +177,21 @@ def validate_policy_values(policy: Any) -> None:
     minimum = validate_margin_bps(int(policy.minimum_profit_rate_bps))
     range_min = validate_margin_bps(int(policy.target_profit_rate_min_bps))
     range_max = validate_margin_bps(int(policy.target_profit_rate_max_bps))
-    targets = [validate_margin_bps(int(getattr(policy, field))) for field in _MARGIN_FIELDS[1:]]
+    targets = [
+        validate_margin_bps(int(getattr(policy, field)))
+        for field in ("initial_markup_bps", "counter_markup_bps", "final_markup_bps")
+    ]
     if not (range_max >= targets[0] >= targets[1] >= targets[2] >= range_min >= minimum):
         raise PricingError("pricing_policy_invalid")
     if int(policy.min_absolute_profit_fen) < 0 or not 1 <= int(policy.quote_ttl_seconds) <= 86_400:
         raise PricingError("pricing_policy_invalid")
     if int(policy.shipping_cost_fen) < 0:
+        raise PricingError("pricing_policy_invalid")
+    if int(getattr(policy, "max_auto_negotiation_rounds", 0)) not in range(0, 11):
+        raise PricingError("pricing_policy_invalid")
+    if str(getattr(policy, "below_floor_action", "")) not in {"reject", "manual_review"}:
+        raise PricingError("pricing_policy_invalid")
+    if str(getattr(policy, "invalid_price_action", "")) != "manual_review":
         raise PricingError("pricing_policy_invalid")
 
 
@@ -318,7 +360,7 @@ class PricingPolicyEngine:
         price_context = price_context or {}
         if self.price_resolver:
             price_context = await self.price_resolver(source=source, product_id=product_id)
-        cost_fen = parse_fen(price_context.get("cost_price_fen", price_context.get("cost_price")))
+        cost_fen = parse_fen(price_context.get("cost_basis_fen", price_context.get("cost_price_fen", price_context.get("cost_price"))))
         freshness = _freshness_datetime(price_context.get("freshness_at"))
         current = now or datetime.now(timezone.utc)
         if freshness is None or freshness < current - timedelta(seconds=int(policy.price_freshness_seconds)):
@@ -330,7 +372,7 @@ class PricingPolicyEngine:
         effective_abs = int(override.min_absolute_profit_fen) if override and override.min_absolute_profit_fen is not None else int(policy.min_absolute_profit_fen)
         shipping_cost = int(policy.shipping_cost_fen)
         hard_floor = minimum_sale_price_fen(cost_fen, effective_min, effective_abs, shipping_cost)
-        target_field = {"initial": "initial_target_margin_bps", "counter": "counter_target_margin_bps", "final": "final_target_margin_bps"}[negotiation_stage]
+        target_field = {"initial": "initial_markup_bps", "counter": "counter_markup_bps", "final": "final_markup_bps"}[negotiation_stage]
         target_margin = int(getattr(override, target_field)) if override and getattr(override, target_field) is not None else int(getattr(policy, target_field))
         target = max(hard_floor, markup_target_price_fen(cost_fen, target_margin, shipping_cost))
         decision = "counter"
@@ -346,7 +388,8 @@ class PricingPolicyEngine:
         elif offer is not None and offer >= target:
             decision, approved = "approved", offer
         elif offer is not None and offer < hard_floor:
-            decision, approved = "counter", target
+            action = str(getattr(policy, "below_floor_action", "manual_review"))
+            decision, approved = ("reject", None) if action == "reject" else ("manual_review", None)
         expires = current + timedelta(seconds=int(policy.quote_ttl_seconds))
         quote_id = "q_" + secrets.token_urlsafe(24)
         snapshot_hash = policy_snapshot_hash(policy, override)
@@ -361,7 +404,7 @@ class PricingPolicyEngine:
             quote_id=quote_id, platform_user_id=platform_user_id, conversation_id=conversation_id,
             debug_session_id=debug_session_id, run_id=run_id, product_id=product_id, quantity=quantity,
             negotiation_stage=negotiation_stage, buyer_offer_fen=offer, approved_price_fen=approved,
-            currency=_CURRENCY, decision=decision, public_reason_code="approved" if decision == "approved" else "manual_review" if decision == "manual_review" else "counter_offer",
+            currency=_CURRENCY, decision=decision, public_reason_code="approved" if decision == "approved" else "manual_review" if decision == "manual_review" else "rejected" if decision == "reject" else "counter_offer",
             policy_version=policy.version, policy_snapshot_hash=snapshot_hash, product_source_id=source.id,
             product_source_version=source.version, product_price_freshness_at=freshness, quote_expires_at=expires,
             status="active", private_cost_fen=cost_fen, private_hard_floor_fen=hard_floor, private_target_fen=target,

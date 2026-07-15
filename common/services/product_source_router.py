@@ -23,17 +23,24 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models import AgentDebugFixture, AgentProductSource, AgentUserSettings
-from common.schemas.product_intelligence import AdminSafeProductPage, CategoryOut, InternalProductFacts, ProductSearchInput
+from common.schemas.product_intelligence import (
+    AdminSafeProductPage,
+    CategoryOut,
+    InternalProductFacts,
+    ProductSearchInput,
+    derive_category_semantics,
+)
 from common.services.product_intelligence_service import ProductIntelligenceError
 
 
 SAFE_PRODUCT_FIELDS = frozenset({
-    "product_id", "title", "brand", "model", "sku", "model_or_sku", "category_id",
-    "category_name", "category_path", "specification", "description", "image_available",
+    "product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id",
+    "category_name", "category_path", "primary_category", "secondary_category", "specification", "description", "image_available",
     "availability_state", "updated_at",
 })
 SAFE_CATEGORY_FIELDS = frozenset({"category_id", "name", "path", "parent_id", "level"})
-PROTECTED_PRICE_FIELDS = frozenset({"cost_price", "wholesale_price", "recommended_retail_price", "minimum_sale_price"})
+PROTECTED_PRICE_FIELDS = frozenset({"recprice", "costprice", "dprecprice", "preprice"})
+LEGACY_PROTECTED_PRICE_FIELDS = frozenset({"cost_price"})
 FORBIDDEN_FIELD_MARKERS = ("price", "cost", "profit", "margin", "supplier", "raw", "cookie", "token", "secret", "remark")
 INPUT_KEYS = frozenset({
     "query", "category_re", "brand", "usercode", "fullname", "category_id",
@@ -131,8 +138,10 @@ def validate_protected_price_mapping(value: object) -> dict[str, str]:
     mapping = value if isinstance(value, dict) else {}
     if not mapping:
         return {}
-    unknown = set(mapping) - PROTECTED_PRICE_FIELDS
-    if unknown or "cost_price" not in mapping:
+    keys = set(mapping)
+    is_legacy = keys == LEGACY_PROTECTED_PRICE_FIELDS
+    unknown = keys - PROTECTED_PRICE_FIELDS
+    if not is_legacy and (unknown or not keys):
         raise ProductSourceError("source_mapping_invalid")
     result: dict[str, str] = {}
     for target, path in mapping.items():
@@ -511,10 +520,21 @@ class ProductSourceRouter:
                     return None
                 node = node.get(part)
             return node
-        cost = walk(entry, mapping["cost_price"])
+        from common.models.pricing import PricingPolicySettings
+        policy = (await self.session.execute(select(PricingPolicySettings).where(
+            PricingPolicySettings.platform_user_id == self.platform_user_id
+        ))).scalar_one_or_none()
+        if policy is None or str(getattr(policy, "pricing_basis_mode", "")) != "cost_markup_v1":
+            raise ProductSourceError("pricing_not_configured")
+        selected_fields = tuple(getattr(policy, "selected_cost_fields_json", None) or ())
+        protected_mapping = mapping
+        if set(protected_mapping) == LEGACY_PROTECTED_PRICE_FIELDS:
+            # Legacy rows remain readable but cannot activate cost_markup_v1.
+            raise ProductSourceError("pricing_policy_invalid")
+        raw_values = {field: walk(entry, protected_mapping.get(field, field)) for field in selected_fields}
         freshness = walk(entry, response_mappings["detail"]["fields"].get("updated_at", ""))
-        from common.agent.pricing import parse_fen
-        return {"cost_price_fen": parse_fen(cost), "freshness_at": freshness}
+        from common.agent.pricing import aggregate_cost_basis_fen
+        return {"cost_basis_fen": aggregate_cost_basis_fen(raw_values, selected_fields), "freshness_at": freshness}
 
     async def _products_from(self, capability: str, raw: Any, limit: int) -> list[InternalProductFacts]:
         source = self.source or await self.resolve()
@@ -531,6 +551,11 @@ class ProductSourceRouter:
                 continue
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
             data["title"] = _safe_text(data.get("title"), limit=500)
+            semantics = derive_category_semantics(
+                display_name=data["title"] or _safe_text(entry.get("fullname"), limit=500) or "",
+                matched_category_path_compact=entry.get("matched_category_path_compact") or data.get("category_path"),
+            )
+            data["display_name"] = semantics.display_name
             for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("updated_at", 100)):
                 data[key] = _safe_text(data.get(key), limit=size)
             if not data.get("sku") and data.get("model_or_sku"):
@@ -539,6 +564,11 @@ class ProductSourceRouter:
                 data["model_or_sku"] = data["sku"]
             if not data.get("category_name") and data.get("category_path"):
                 data["category_name"] = str(data["category_path"]).split(" / ")[-1]
+            if semantics.category_path:
+                data["category_path"] = semantics.category_path
+                data["category_name"] = semantics.secondary_category or semantics.primary_category
+            data["primary_category"] = semantics.primary_category
+            data["secondary_category"] = semantics.secondary_category
             data["image_available"] = bool(data.get("image_available"))
             data["availability_state"] = _availability(data.get("availability_state"))
             try:

@@ -8,19 +8,39 @@ from __future__ import annotations
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
+class ProductCategorySemantics(BaseModel):
+    display_name: str
+    category_path: str | None = None
+    primary_category: str | None = None
+    secondary_category: str | None = None
+
+
+def derive_category_semantics(*, display_name: str, matched_category_path_compact: str | list[str] | None) -> ProductCategorySemantics:
+    if isinstance(matched_category_path_compact, str):
+        parts = [part.strip() for part in matched_category_path_compact.split("/") if part.strip()]
+    else:
+        parts = [str(part).strip() for part in (matched_category_path_compact or []) if str(part).strip()]
+    return ProductCategorySemantics(
+        display_name=str(display_name or "").strip(),
+        category_path=" / ".join(parts) or None,
+        primary_category=parts[0] if parts else None,
+        secondary_category=parts[1] if len(parts) > 1 else None,
+    )
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
 class ProductSearchInput(StrictModel):
-    query: str = Field(default="", max_length=100)
-    brand: str | None = Field(default=None, max_length=100)
-    category_id: str | None = Field(default=None, max_length=64)
-    category_re: str | None = Field(default=None, max_length=100)
-    usercode: str | None = Field(default=None, max_length=200)
-    fullname: str | None = Field(default=None, max_length=500)
-    include_children: bool = True
-    only_in_stock: bool = False
+    query: str = Field(default="", max_length=100, description="买家提供的商品名称、型号或关键词，不得自行补全品牌")
+    brand: str | None = Field(default=None, max_length=100, description="可选品牌过滤；只有上下文已有明确品牌事实时使用")
+    category_id: str | None = Field(default=None, max_length=64, description="分类树的稳定分类 ID")
+    category_re: str | None = Field(default=None, max_length=100, description="分类名称文本过滤")
+    usercode: str | None = Field(default=None, max_length=200, description="完整或部分 SKU/usercode")
+    fullname: str | None = Field(default=None, max_length=500, description="完整商品名称过滤")
+    include_children: bool = Field(default=True, description="选择父分类时是否包含子分类")
+    only_in_stock: bool = Field(default=False, description="仅返回上游明确标记可用的商品")
     only_updated: bool = False
     updated_after: str | None = Field(default=None, max_length=100)
     sort: str | None = Field(default=None, max_length=64)
@@ -37,6 +57,7 @@ class InternalProductFacts(StrictModel):
 
     product_id: str = Field(min_length=1, max_length=64, validation_alias=AliasChoices("product_id", "id"))
     title: str = Field(min_length=1, max_length=500)
+    display_name: str | None = Field(default=None, max_length=500)
     brand: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)
     sku: str | None = Field(default=None, max_length=200)
@@ -44,6 +65,8 @@ class InternalProductFacts(StrictModel):
     category_id: str | None = Field(default=None, max_length=64)
     category_name: str | None = Field(default=None, max_length=200)
     category_path: str | None = Field(default=None, max_length=500)
+    primary_category: str | None = Field(default=None, max_length=200)
+    secondary_category: str | None = Field(default=None, max_length=200)
     specification: str | None = Field(default=None, max_length=500)
     description: str | None = Field(default=None, max_length=1000)
     image_available: bool = False
@@ -55,16 +78,19 @@ class InternalProductFacts(StrictModel):
         return self.product_id
 
 class ModelSafeProduct(StrictModel):
-    product_id: str
-    title: str
+    product_id: str = Field(description="商品数据源中的稳定 Product ID")
+    title: str = Field(description="兼容字段；等同于完整商品名称")
+    display_name: str | None = Field(default=None, description="模型应优先使用的完整商品名称")
     brand: str | None = None
     model: str | None = None
     sku: str | None = None
     model_or_sku: str | None = None
     category_id: str | None = None
     category_name: str | None = None
-    category_path: str | None = None
-    availability_state: str = "unknown"
+    category_path: str | None = Field(default=None, description="从 matched_category_path_compact 派生的完整分类路径")
+    primary_category: str | None = None
+    secondary_category: str | None = None
+    availability_state: str = Field(default="unknown", description="安全可用性状态，不包含库存数量")
     image_available: bool = False
     updated_at: str | None = None
 

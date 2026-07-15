@@ -410,13 +410,13 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
 
 
 @pytest.mark.asyncio
-async def test_third_invalid_candidate_fails_without_persisting_candidate_or_recalling_tools(monkeypatch):
+async def test_second_invalid_candidate_fails_after_single_correction_without_recalling_tools(monkeypatch):
     session = _Session()
     settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.search_products"], max_tool_rounds=1)
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_requests = []
-    replies = ["我保证有货。", "最低价就是这个。", "我保证马上发货。"]
+    replies = ["我保证有货。", "最低价就是这个。"]
 
     async def get_settings(_self): return settings
     async def resolve(_session, _settings): return credential, None
@@ -435,9 +435,9 @@ async def test_third_invalid_candidate_fails_without_persisting_candidate_or_rec
 
     assert result.status == "validation_failed"
     assert result.error_code == "output_validation_failed"
-    assert result.provider_call_count == 3
-    assert result.total_tokens == 15
-    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False, False]
+    assert result.provider_call_count == 2
+    assert result.total_tokens == 10
+    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False]
     assert "我保证有货。" not in "\n".join(str(message) for message in provider_requests[1][0])
     assert not any(getattr(value, "role", None) == "assistant" for value in session.added)
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)

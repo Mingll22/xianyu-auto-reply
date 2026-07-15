@@ -122,6 +122,7 @@ class AgentHealthOverviewResponse(BaseModel):
 
 class MetricsBucket(BaseModel):
     start_at: datetime
+    end_at: datetime | None = None
     provider_calls: int = 0
     provider_success_count: int = 0
     provider_failed_count: int = 0
@@ -131,11 +132,22 @@ class MetricsBucket(BaseModel):
     agent_failed_count: int = 0
     agent_success_rate: float | None = None
     tool_calls: int = 0
+    tool_success_count: int = 0
+    tool_failed_count: int = 0
     tool_success_rate: float | None = None
+    tool_result_count: int = 0
+    tool_name_summary: dict[str, int] = Field(default_factory=dict)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    cache_rate: float | None = None
     total_tokens: int = 0
     average_latency_ms: float | None = None
+    provider_average_latency_ms: float | None = None
+    tool_average_latency_ms: float | None = None
+    agent_average_latency_ms: float | None = None
+    agent_p95_latency_ms: float | None = None
+    last_completed_at: datetime | None = None
 
 
 class AgentObservabilityMetricsResponse(MetricsBucket):

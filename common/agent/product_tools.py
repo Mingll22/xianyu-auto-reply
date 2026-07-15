@@ -254,6 +254,7 @@ def _safe_product(row: InternalProductFacts) -> dict[str, Any]:
     return ModelSafeProduct(
         product_id=row.product_id,
         title=row.title,
+        display_name=row.display_name or row.title,
         brand=row.brand,
         model=row.model,
         sku=row.sku,
@@ -261,6 +262,8 @@ def _safe_product(row: InternalProductFacts) -> dict[str, Any]:
         category_id=row.category_id,
         category_name=row.category_name,
         category_path=row.category_path,
+        primary_category=row.primary_category,
+        secondary_category=row.secondary_category,
         availability_state=row.availability_state,
         image_available=row.image_available,
         updated_at=row.updated_at,
@@ -398,7 +401,7 @@ class ProductToolRegistry:
 
     @classmethod
     def default(cls) -> "ProductToolRegistry":
-        product_fields = ("product_id", "title", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "availability_state", "image_available", "updated_at")
+        product_fields = ("product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "primary_category", "secondary_category", "availability_state", "image_available", "updated_at")
         return cls((
             ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
             ProductToolDefinition("product.search_products", "v1", "安全搜索当前用户已配置商品库；关键词用 query，类别文本用 category_re；最多返回 3 条，不返回价格、库存数字或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 3, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
