@@ -3,14 +3,20 @@ import type { ReactNode } from "react";
 import {
   AlertCircle,
   ArrowRight,
+  BarChart3,
   BadgeCheck,
+  BookOpen,
+  Braces,
   CheckCircle2,
   ChevronDown,
   CircleDollarSign,
   Loader2,
+  Route,
   RefreshCw,
   Save,
   ShieldCheck,
+  SlidersHorizontal,
+  X,
   Truck,
   Undo2,
 } from "lucide-react";
@@ -18,11 +24,13 @@ import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import {
   getAgentCredentials,
   getAgentRuns,
+  getAgentPromptPreview,
   getAgentSettings,
   getAgentToolGroups,
   getBusinessPromptTemplate,
   getPricingPolicy,
   getSafetyPolicy,
+  getSafetyRuleObservability,
   getProductCatalogCategories,
   getProductCatalogHealth,
   getProductCatalogProduct,
@@ -35,10 +43,13 @@ import {
   type AgentCredential,
   type AgentSettings,
   type AgentToolGroup,
+  type PromptComposition,
   type PricingPolicy,
   type PricingPolicyInput,
   type ProtectedCostField,
   type SafetyPolicy,
+  type SafetyPolicyRule,
+  type SafetyRuleObservability,
   type ProductCatalogHealth,
   type ProductSource,
 } from "@/api/agent";
@@ -62,6 +73,30 @@ const PRODUCT_TOOLS = [
   ["product.search_products", "搜索真实商品"],
   ["product.get_product_detail", "读取商品详情"],
 ] as const;
+
+type PromptDuplicateWarning = {
+  rule_code:string;
+  rule_name:string;
+  matched_text:string;
+  message:string;
+};
+
+function highlightedBusinessPrompt(prompt:string,warnings:PromptDuplicateWarning[]):ReactNode[] {
+  const matches=warnings
+    .map((warning)=>({warning,index:prompt.indexOf(warning.matched_text)}))
+    .filter((item)=>item.index>=0)
+    .sort((left,right)=>left.index-right.index);
+  const nodes:ReactNode[]=[];
+  let cursor=0;
+  matches.forEach(({warning,index})=>{
+    if(index<cursor)return;
+    if(index>cursor)nodes.push(prompt.slice(cursor,index));
+    nodes.push(<strong key={`${warning.rule_code}-${index}`} className="rounded bg-rose-100 px-0.5 font-extrabold text-rose-700 ring-1 ring-rose-200">{warning.matched_text}</strong>);
+    cursor=index+warning.matched_text.length;
+  });
+  if(cursor<prompt.length)nodes.push(prompt.slice(cursor));
+  return nodes;
+}
 
 function useConfiguration() {
   const [settings, setSettings] = useState<AgentSettings | null>(null);
@@ -243,6 +278,7 @@ export function AgentModelPage() {
 export function AgentReplyPolicyPage() {
   const state = useConfiguration();
   const [template, setTemplate] = useState("");
+  const [composition, setComposition] = useState<PromptComposition | null>(null);
   const [prompt, setPrompt] = useState("");
   const [maxRounds, setMaxRounds] = useState(3);
   const [maxProducts, setMaxProducts] = useState(3);
@@ -250,6 +286,12 @@ export function AgentReplyPolicyPage() {
   const [saving, setSaving] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState<number | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const loadComposition = useCallback(
+    () => getAgentPromptPreview().then(setComposition).catch((cause) =>
+      setMessage(getApiErrorMessage(cause, "Prompt 组合加载失败")),
+    ),
+    [],
+  );
   const loadGroups = useCallback(
     () =>
       getAgentToolGroups()
@@ -264,7 +306,8 @@ export function AgentReplyPolicyPage() {
       .then((result) => setTemplate(result.template))
       .catch(() => undefined);
     void loadGroups();
-  }, [loadGroups]);
+    void loadComposition();
+  }, [loadComposition, loadGroups]);
   useEffect(() => {
     if (!state.settings) return;
     setPrompt(state.settings.system_prompt);
@@ -280,6 +323,7 @@ export function AgentReplyPolicyPage() {
         max_grounded_products: maxProducts,
       });
       state.setSettings(next);
+      await loadComposition();
       setMessage(`业务规则系统指令已保存为 v${next.prompt_version}。`);
     } catch (cause) {
       setMessage(getApiErrorMessage(cause, "回复策略保存失败"));
@@ -287,6 +331,13 @@ export function AgentReplyPolicyPage() {
       setSaving(false);
     }
   };
+  const activeDuplicateWarnings=(composition?.duplicate_markers||[])
+    .filter((warning)=>prompt.includes(warning.matched_text)) as PromptDuplicateWarning[];
+  const promptEditorHeight=Math.max(272,72+prompt.split("\n").reduce((lines,line)=>lines+Math.max(1,Math.ceil(line.length/42)),0)*24);
+  const platformPromptVersion=composition?.platform_prompt_version.match(/v\d+(?:\.\d+)*$/)?.[0]||'—';
+  const platformPromptLength=composition?.platform_prompt.length||0;
+  const dynamicPromptLength=composition?.dynamic_safety_prompt.length||0;
+  const totalPromptLength=composition?platformPromptLength+prompt.length+dynamicPromptLength:null;
   const savePermission = async (
     group: AgentToolGroup,
     allowAll: boolean,
@@ -312,7 +363,7 @@ export function AgentReplyPolicyPage() {
       <AgentPageHeader
         eyebrow="配置"
         title="回复策略"
-        description="业务语气、事实约束与手动运行策略；平台安全规则仅在服务端组合。"
+        description="业务提示词可编辑；固定平台 Prompt 与 Safety Policy 动态注入只读展示，并按同一顺序进入 Runtime。"
       />
       {state.error && (
         <SafeErrorPanel
@@ -322,25 +373,30 @@ export function AgentReplyPolicyPage() {
         />
       )}
       <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(420px,1fr)]">
-        <AgentSectionCard className="flex min-h-0 flex-col">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5">
-              <h2 className="font-semibold">业务规则系统指令</h2>
-              <SectionHelp label="业务规则系统指令帮助">
-                用于定义客服语气与业务边界；平台安全规则和脱敏逻辑无法由此覆盖。
-              </SectionHelp>
-            </div>
-            <span className="text-xs text-slate-500">{prompt.length} 字符</span>
+        <AgentSectionCard className="flex min-h-0 flex-col overflow-hidden p-0">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3 dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex items-center gap-1.5"><h2 className="font-bold tracking-tight text-[#173b3d] dark:text-white">Prompt 编排画布</h2><SectionHelp label="Prompt 编排画布说明">三层内容共同构成 Runtime 系统指令；只有中间的业务层允许当前管理员编辑。</SectionHelp></div>
+            <span className="text-xs font-semibold tabular-nums text-slate-500">总计 <strong className="ml-1 text-sm text-teal-700">{totalPromptLength??'—'}</strong> 字符</span>
           </div>
-          <textarea
-            id="agent-business-rules"
-            name="business_rules_system_instruction"
-            aria-label="业务规则系统指令"
-            className={`${agentFieldClass} mt-4 min-h-[360px] flex-1 resize-none leading-6`}
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-          />
-          <div className="mt-3 flex items-center justify-between gap-3">
+          <div className="min-h-0 flex-1 overflow-y-auto bg-[#f5f7f5] dark:bg-slate-950/30">
+            <section className="grid gap-4 px-5 py-4 sm:grid-cols-[148px_minmax(0,1fr)]">
+              <div className="flex min-h-full flex-col items-start justify-center py-2"><div className="flex items-center gap-2"><ShieldCheck className="text-teal-400" size={21}/><span className="font-mono text-[10px] font-bold tracking-[0.18em] text-teal-600">01 / BASE</span></div><div className="mt-4 flex items-center gap-1"><h3 className="whitespace-nowrap text-sm font-bold leading-5 text-[#173b3d] dark:text-white">固定平台提示词</h3><SectionHelp label="固定平台提示词说明">平台身份与不可覆盖的基础边界，由系统版本管理，当前用户不能修改。</SectionHelp></div><span className="mt-2 text-[10px] font-bold leading-4 text-teal-700">{platformPromptVersion} · {composition?platformPromptLength:'—'} 字符 · 只读</span></div>
+              <pre className="min-w-0 whitespace-pre-wrap rounded-[14px] border border-slate-200 bg-white px-4 py-3.5 text-[13px] leading-7 text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{composition?.platform_prompt||'正在加载固定平台提示词…'}</pre>
+            </section>
+
+            <section className="grid gap-4 border-t border-slate-200 px-5 py-4 sm:grid-cols-[148px_minmax(0,1fr)] dark:border-slate-700">
+              <div className="flex min-h-full flex-col items-start justify-center py-2"><div className="flex items-center gap-2"><BookOpen className="text-amber-400" size={21}/><span className="font-mono text-[10px] font-bold tracking-[0.18em] text-amber-600">02 / CUSTOM</span></div><div className="mt-4 flex items-center gap-1"><h3 className="whitespace-nowrap text-sm font-bold leading-5 text-[#173b3d] dark:text-white">自定义业务提示词</h3><SectionHelp label="自定义业务提示词说明">这里只维护店铺角色、服务目标、沟通风格和业务偏好。</SectionHelp></div><span className="mt-2 text-[10px] font-bold leading-4 text-amber-700">{prompt.length} 字符 · 可编辑</span></div>
+              <div className="min-w-0"><textarea id="agent-business-rules" name="business_rules_system_instruction" aria-label="业务规则系统指令" style={{height:promptEditorHeight}} className="w-full resize-none rounded-[14px] border border-amber-200 bg-white px-4 py-3.5 text-[13px] leading-7 text-slate-700 shadow-sm outline-none transition focus:border-amber-400 focus:ring-4 focus:ring-amber-100 dark:border-amber-900/60 dark:bg-slate-900 dark:text-slate-100" value={prompt} onChange={(event)=>setPrompt(event.target.value)}/>
+                {activeDuplicateWarnings.length ? <div className="mt-4 overflow-hidden rounded-xl border border-rose-200 bg-rose-50/70"><div className="flex items-center justify-between gap-3 border-b border-rose-200 px-4 py-3 text-sm text-rose-950"><div className="flex items-center gap-2"><AlertCircle size={16}/><strong>{activeDuplicateWarnings.length} 处内容与安全策略重复</strong><SectionHelp label="重复规则说明">英文内容是规则唯一键，用于连接注册表、Runtime 校验和统计记录；中文名称是管理员实际阅读的规则名称。</SectionHelp></div><button type="button" className="text-xs font-bold text-rose-700 hover:text-rose-900" disabled={!template} onClick={()=>setPrompt(template)}>替换为去重模板</button></div><div className="grid gap-0 lg:grid-cols-[minmax(0,1fr)_minmax(260px,.72fr)]"><pre className="whitespace-pre-wrap border-b border-rose-200 bg-white px-4 py-3 text-xs leading-6 text-slate-700 lg:border-b-0 lg:border-r">{highlightedBusinessPrompt(prompt,activeDuplicateWarnings)}</pre><ul className="space-y-3 px-4 py-3">{activeDuplicateWarnings.map((warning)=><li key={warning.rule_code}><div className="flex flex-wrap items-center gap-2"><strong className="text-xs text-rose-900">{warning.rule_name}</strong><code className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] text-rose-600">{warning.rule_code}</code></div><p className="mt-1 text-xs leading-5 text-rose-800/80">{warning.message}</p></li>)}</ul></div></div>:null}
+              </div>
+            </section>
+
+            <section className="grid gap-4 border-t border-slate-200 px-5 py-4 sm:grid-cols-[148px_minmax(0,1fr)] dark:border-slate-700">
+              <div className="flex min-h-full flex-col items-start justify-center py-2"><div className="flex items-center gap-2"><Braces className="text-indigo-400" size={21}/><span className="font-mono text-[10px] font-bold tracking-[0.18em] text-indigo-600">03 / POLICY</span></div><div className="mt-4 flex items-center gap-1"><h3 className="whitespace-nowrap text-sm font-bold leading-5 text-[#173b3d] dark:text-white">动态安全策略注入</h3><SectionHelp label="动态安全策略注入说明">内容由当前启用的 Safety Policy 规则实时生成，规则修改后这里会随版本更新。</SectionHelp></div><span className="mt-2 text-[10px] font-bold leading-4 text-indigo-700">{composition?`v${composition.safety_policy_version} · ${dynamicPromptLength} 字符 · 只读`:'— 字符 · 只读'}</span></div>
+              <pre className="min-w-0 whitespace-pre-wrap rounded-[14px] border border-slate-200 bg-white px-4 py-3.5 text-[13px] leading-7 text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{composition?.dynamic_safety_prompt||'正在加载动态安全策略…'}</pre>
+            </section>
+          </div>
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 bg-white px-5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
             <button
               type="button"
               className={agentSecondaryButtonClass}
@@ -348,7 +404,7 @@ export function AgentReplyPolicyPage() {
               onClick={() => setPrompt(template)}
             >
               <ShieldCheck size={16} />
-              使用客户问答推荐模板
+              使用去重业务模板
             </button>
             <button
               type="button"
@@ -729,23 +785,139 @@ export function AgentPricingPage() {
   );
 }
 
+function renderSafetyRuleInstruction(rule:SafetyPolicyRule):string {
+  if(rule.hard_rule) return `${rule.required_model_instruction||''}${rule.supplemental_model_instruction?` 补充要求：${rule.supplemental_model_instruction}`:''}`;
+  return (rule.model_instruction_template||rule.effective_model_instruction||'')
+    .split('{value}').join(String(rule.value??''))
+    .split('{min_value}').join(String(rule.min_value??''))
+    .split('{max_value}').join(String(rule.max_value??''));
+}
+
+const SAFETY_SCOPE_LABELS:Record<string,string>={
+  product_claim:'商品事实声明',price:'公开价格',confidentiality:'敏感信息',sales_policy:'服务承诺',final_boundary:'最终输出边界',format:'回复格式',quality:'回复质量',runtime:'运行时控制',grounding:'事实依据',language:'对外表达',
+};
+
+const SAFETY_EXECUTION_LABELS:Record<string,string>={
+  grounded_product_claims:'Prompt 前置约束 + 服务端商品事实校验',quote_bound_prices:'Prompt 前置约束 + Quote 有效性校验',private_pricing_redaction:'Prompt 前置约束 + 内部价格字段拦截',internal_instruction_redaction:'Prompt 前置约束 + 内部指令与凭据拦截',policy_grounded_service_claims:'Prompt 前置约束 + 销售策略依据校验',final_boundary_revalidation:'进入 Draft 或后续边界前执行完整复检',plain_text_reply:'Prompt 前置约束 + 纯文本格式校验',markdown_forbidden:'Prompt 前置约束 + Markdown/结构化内容拦截',reply_segment_count:'Prompt 前置约束 + Reply Group 片段数校验',reply_segment_length:'Prompt 前置约束 + Reply Group 片段长度校验',reply_total_length:'Prompt 前置约束 + 总字符数校验',single_clarifying_question:'Prompt 前置约束 + 问号数量校验',bounded_auto_correction:'Runtime 按配置限制校验失败后的修正次数',conservative_ungrounded_reply:'Prompt 前置约束 + 无依据声明校验',technical_identity_forbidden:'Prompt 前置约束 + 技术身份内容拦截',
+};
+
+function safetyRegistryRevision(value:string):string { return value.replace(/^agent-safety-v/,''); }
+
+function safetyValueLabel(code:string,key:'value'|'min_value'|'max_value'):string {
+  if(code==='reply_segment_count')return '最大片段数';
+  if(code==='reply_total_length')return '最大总字符数';
+  if(code==='single_clarifying_question')return '最大问题数';
+  if(code==='bounded_auto_correction')return '最大修正次数';
+  return key==='min_value'?'建议最少字符':key==='max_value'?'建议最多字符':'规则阈值';
+}
+
 export function AgentSafetyPage() {
-  const [policy,setPolicy]=useState<SafetyPolicy|null>(null); const [message,setMessage]=useState<string|null>(null); const [saving,setSaving]=useState(false);
-  useEffect(()=>{ void getSafetyPolicy().then(setPolicy).catch((cause)=>setMessage(getApiErrorMessage(cause,"安全策略加载失败"))) },[]);
-  const toggle=(code:string,enabled:boolean)=>setPolicy((current)=>current?{...current,rules:current.rules.map((rule)=>rule.code===code?{...rule,enabled}:rule)}:current);
-  const save=async()=>{if(!policy)return;try{setSaving(true);const next=await updateSafetyPolicy(policy.rules);setPolicy(next);setMessage(`安全策略已保存为 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,"安全策略保存失败"))}finally{setSaving(false)}};
+  const navigate=useNavigate();
+  const [policy,setPolicy]=useState<SafetyPolicy|null>(null);
+  const [drafts,setDrafts]=useState<Record<string,SafetyPolicyRule>>({});
+  const [selectedCode,setSelectedCode]=useState<string|null>(null);
+  const [drawerTab,setDrawerTab]=useState<'config'|'records'>('config');
+  const [message,setMessage]=useState<string|null>(null);
+  const [savingCode,setSavingCode]=useState<string|null>(null);
+  const [observability,setObservability]=useState<SafetyRuleObservability|null>(null);
+  const [observationStatus,setObservationStatus]=useState<'FAIL'|'PASS'|'ALL'>('FAIL');
+  const [observationPage,setObservationPage]=useState(1);
+  const [observationLoading,setObservationLoading]=useState(false);
+  useEffect(()=>{ void getSafetyPolicy().then((next)=>{setPolicy(next);setDrafts(Object.fromEntries(next.rules.map((rule)=>[rule.code,{...rule}])))}).catch((cause)=>setMessage(getApiErrorMessage(cause,"安全策略加载失败"))) },[]);
+  useEffect(()=>{if(!selectedCode)return;let active=true;setObservationLoading(true);void getSafetyRuleObservability(selectedCode,{page:observationPage,page_size:10,status:observationStatus}).then((next)=>{if(active)setObservability(next)}).catch((cause)=>{if(active)setMessage(getApiErrorMessage(cause,"规则统计加载失败"))}).finally(()=>{if(active)setObservationLoading(false)});return()=>{active=false}},[selectedCode,observationPage,observationStatus]);
+  const applyPolicy=(next:SafetyPolicy)=>{setPolicy(next);setDrafts(Object.fromEntries(next.rules.map((rule)=>[rule.code,{...rule}])))};
+  const toggle=async(rule:SafetyPolicyRule,enabled:boolean)=>{if(!policy||rule.hard_rule||savingCode)return;try{setSavingCode(rule.code);setMessage(null);const next=await updateSafetyPolicy(policy.rules.map((item)=>item.code===rule.code?{...item,enabled}:item));applyPolicy(next);setMessage(`${rule.name}已${enabled?'启用':'停用'} · 策略版本 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,`${rule.name}启停保存失败`))}finally{setSavingCode(null)}};
+  const updateDraft=<K extends keyof SafetyPolicyRule>(code:string,key:K,value:SafetyPolicyRule[K])=>setDrafts((current)=>({...current,[code]:{...current[code], [key]:value}}));
+  const saveRule=async(code:string)=>{if(!policy||!drafts[code]||savingCode)return;try{setSavingCode(code);setMessage(null);const next=await updateSafetyPolicy(policy.rules.map((rule)=>rule.code===code?drafts[code]:rule));applyPolicy(next);setMessage(`${drafts[code].name}的详情已保存 · 策略版本 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,"规则详情保存失败"))}finally{setSavingCode(null)}};
+  const selectedRule=policy?.rules.find((rule)=>rule.code===selectedCode)||null;
+  const selectedDraft=selectedCode?(drafts[selectedCode]||selectedRule):null;
+  const openDrawer=(code:string)=>{setSelectedCode(code);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null)};
   return <AgentPageShell workspace><div className="flex h-full min-h-0 flex-col gap-4">
     <AgentPageHeader eyebrow="配置" title="安全策略" actions={<SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp>}/>
-    {message&&<p className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">{message}</p>}
+    {message&&<p aria-live="polite" className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">{message}</p>}
     <AgentSectionCard className="flex min-h-0 flex-1 flex-col overflow-hidden p-0">
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-3 dark:border-slate-700">
-        <div className="flex items-center gap-3"><h2 className="font-semibold">规则注册表</h2><span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-500 dark:bg-slate-700">{policy?`${policy.registry_version} · v${policy.version}`:"加载中"}</span></div>
-        <button className={agentPrimaryButtonClass} type="button" disabled={!policy||saving} onClick={()=>void save()}>{saving?<Loader2 className="animate-spin" size={16}/>:<Save size={16}/>}保存安全策略</button>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-[linear-gradient(110deg,#f8fafc,#ecfdf5)] px-5 py-4 dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-2"><h2 className="mr-1 font-semibold">规则注册表</h2>{policy?<><span className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">规则定义 v{safetyRegistryRevision(policy.registry_version)}</span><span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">当前配置 v{policy.version}</span><SectionHelp label="规则版本说明">规则定义版本表示系统内置字段、校验方式和 Prompt 模板的结构版本；当前配置版本表示这个用户每次保存后的递增版本。</SectionHelp></>:<span className="text-xs text-slate-500">加载中</span>}</div>
+        {policy&&<div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><span className="h-2 w-2 rounded-full bg-emerald-500"/>{policy.rules.filter((rule)=>rule.enabled).length} / {policy.rules.length} 条已启用</div>}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">
-        <table className="min-w-full text-left text-sm"><thead className="sticky top-0 z-10 bg-slate-50 text-xs text-slate-500 shadow-[0_1px_0_rgba(148,163,184,.25)] dark:bg-slate-900"><tr>{['规则名称','Rule code','作用范围','级别','类型','启用'].map((item)=><th key={item} className="px-5 py-3">{item}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-700">{policy?.rules.map((rule)=><tr className="align-top hover:bg-slate-50/70 dark:hover:bg-slate-900/50" key={rule.code}><td className="px-5 py-3"><strong>{rule.name}</strong><p className="mt-1 max-w-md text-xs leading-5 text-slate-500">{rule.description}</p></td><td className="px-5 py-3 font-mono text-xs">{rule.code}</td><td className="px-5 py-3">{rule.scope}</td><td className="px-5 py-3">{rule.severity}</td><td className="px-5 py-3">{rule.hard_rule?<span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800"><ShieldCheck size={14}/>硬规则</span>:<span className="rounded-full bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-800">业务规则</span>}</td><td className="px-5 py-3"><input aria-label={`${rule.name}启用状态`} type="checkbox" checked={rule.enabled} disabled={rule.hard_rule} onChange={(event)=>toggle(rule.code,event.target.checked)}/></td></tr>)}</tbody></table>
+      <div className="min-h-0 flex-1 overflow-auto bg-slate-50/60 p-3 dark:bg-slate-950/20">
+        <div className="space-y-2">{policy?.rules.map((rule)=>{const saving=savingCode===rule.code;return <article className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition hover:border-slate-300 hover:shadow-md dark:border-slate-700 dark:bg-slate-900" key={rule.code}>
+          <div className="flex min-h-[76px] items-center gap-3 px-4 py-3">
+            <button type="button" className="flex min-w-0 flex-1 items-center gap-3 text-left focus:outline-none" aria-label={`从左侧打开${rule.name}详情`} onClick={()=>openDrawer(rule.code)}>
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 transition group-hover:bg-emerald-100 dark:bg-emerald-950/40"><ArrowRight size={17}/></span>
+              <span className="min-w-0 flex-1"><span className="flex min-w-0 items-center gap-2"><strong className="truncate text-sm text-slate-950 dark:text-white">{rule.name}</strong><code className="shrink-0 text-[10px] font-semibold text-teal-600/80">{rule.code}</code></span><span className="mt-1 block truncate text-xs leading-5 text-slate-500">{rule.description}</span></span>
+            </button>
+            <div className="ml-auto flex shrink-0 items-center justify-end gap-2">{rule.hard_rule?<span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"><ShieldCheck size={11}/>系统硬规则</span>:<span className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/40 dark:text-sky-200">可配置规则</span>}<span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${rule.severity==='error'?'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-200':'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-200'}`}>{rule.severity==='error'?'阻断':'提醒'}</span></div>
+            <label className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition ${rule.enabled?'bg-emerald-600':'bg-slate-300 dark:bg-slate-600'} ${rule.hard_rule?'cursor-not-allowed opacity-70':'cursor-pointer'} ${saving?'animate-pulse':''}`} title={rule.hard_rule?'系统硬规则始终启用':'变更后自动保存'}>
+              <input className="peer sr-only" type="checkbox" role="switch" aria-label={`${rule.name}启用状态，变更后自动保存`} checked={rule.enabled} disabled={rule.hard_rule||Boolean(savingCode)} onChange={(event)=>void toggle(rule,event.target.checked)}/><span className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${rule.enabled?'translate-x-6':'translate-x-1'}`}/>
+            </label>
+          </div>
+        </article>})}</div>
       </div>
     </AgentSectionCard>
+    {selectedRule&&selectedDraft&&<div className="fixed inset-0 z-50 flex justify-start bg-[#102a2c]/45 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label={`${selectedRule.name}详情`} onMouseDown={(event)=>{if(event.target===event.currentTarget)setSelectedCode(null)}}>
+      <aside className="flex h-full w-full max-w-[760px] flex-col overflow-hidden border-r border-teal-950/10 bg-[#f7f8f5] shadow-[24px_0_80px_rgba(15,45,48,0.24)] dark:border-slate-700 dark:bg-slate-900">
+        <header className="relative shrink-0 overflow-hidden bg-white px-7 pt-6 dark:bg-slate-900">
+          <div className="pointer-events-none absolute -right-20 -top-24 h-52 w-52 rounded-full bg-teal-100/70 blur-3xl"/>
+          <div className="relative flex items-start gap-4">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[18px] bg-[linear-gradient(145deg,#0f766e,#115e59)] text-white shadow-[0_12px_28px_rgba(15,118,110,0.28)]"><ShieldCheck size={22}/></span>
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-xl font-bold tracking-tight text-[#173b3d] dark:text-white">{selectedRule.name}</h2>
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-semibold">
+                <span className="inline-flex items-center gap-1 text-teal-700"><code>{selectedRule.code}</code><SectionHelp label="规则唯一键说明">规则唯一键用于连接注册表、Prompt 注入、Runtime 校验和命中统计；它保持稳定且不能修改。</SectionHelp></span><span className="h-1 w-1 rounded-full bg-slate-300"/>
+                <span className="text-teal-700">{SAFETY_SCOPE_LABELS[selectedDraft.scope]||selectedDraft.scope}</span><span className="h-1 w-1 rounded-full bg-slate-300"/>
+                <span className={selectedDraft.hard_rule?'text-indigo-600':'text-sky-600'}>{selectedDraft.hard_rule?'系统硬规则':'可配置规则'}</span><span className="h-1 w-1 rounded-full bg-slate-300"/>
+                <span className={selectedDraft.severity==='error'?'text-rose-600':'text-amber-600'}>{selectedDraft.severity==='error'?'阻断处理':'提醒处理'}</span>
+              </div>
+            </div>
+            <button type="button" className="relative rounded-full border border-slate-200 bg-white p-2.5 text-slate-400 shadow-sm transition hover:-rotate-3 hover:border-teal-200 hover:text-teal-700" aria-label="关闭规则详情" onClick={()=>setSelectedCode(null)}><X size={18}/></button>
+          </div>
+          <div className="relative mt-6 flex gap-7 border-b border-slate-200" role="tablist">{([['config','规则配置'],['records','命中记录']] as const).map(([key,label])=><button key={key} type="button" role="tab" aria-selected={drawerTab===key} className={`relative flex items-center gap-2 pb-3 text-sm font-semibold transition ${drawerTab===key?'text-teal-800':'text-slate-400 hover:text-slate-700'}`} onClick={()=>setDrawerTab(key)}>{key==='config'?<SlidersHorizontal size={15}/>:<BarChart3 size={15}/>} {label}{drawerTab===key&&<span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-teal-600"/>}</button>)}</div>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-7 py-7">{drawerTab==='config'?<div className="space-y-10">
+          <section className="grid gap-5 sm:grid-cols-[96px_minmax(0,1fr)]">
+            <div><span className="font-mono text-[11px] font-bold tracking-[0.22em] text-teal-600">01 / DEFINE</span><BookOpen className="mt-3 text-teal-300" size={28}/></div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1"><h3 className="text-base font-bold tracking-tight text-[#173b3d] dark:text-white">规则定义</h3><SectionHelp label="规则定义说明">名称、作用范围、描述和示例由系统注册表固定，管理员不能修改。</SectionHelp></div>
+              <p className="mt-3 text-[15px] leading-7 text-slate-700 dark:text-slate-200">{selectedDraft.description}</p>
+              <div className="mt-5 border-l-2 border-amber-400 bg-amber-50/70 px-4 py-3.5 dark:bg-amber-950/20"><div className="text-[10px] font-bold uppercase tracking-[0.18em] text-amber-700">触发示例</div><p className="mt-1.5 text-sm leading-6 text-amber-950 dark:text-amber-100">{selectedDraft.example}</p></div>
+            </div>
+          </section>
+
+          <section className="grid gap-5 border-t border-teal-900/10 pt-9 sm:grid-cols-[96px_minmax(0,1fr)]">
+            <div><span className="font-mono text-[11px] font-bold tracking-[0.22em] text-sky-600">02 / EFFECT</span><Route className="mt-3 text-sky-300" size={28}/></div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1"><h3 className="text-base font-bold tracking-tight text-[#173b3d] dark:text-white">规则如何生效</h3><SectionHelp label="规则生效说明">左侧说明规则在哪些环节执行；右侧说明发现违反规则后如何处理。</SectionHelp></div>
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <div className="min-h-[150px] rounded-[18px] bg-[#e6f4f3] p-4 text-teal-950 ring-1 ring-inset ring-teal-900/5 dark:bg-teal-950/25 dark:text-teal-100"><div className="flex items-center justify-between"><span className="text-[10px] font-bold uppercase tracking-[0.16em] text-teal-600">在哪生效</span><span className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-teal-700 shadow-sm dark:bg-teal-900"><RefreshCw size={17}/></span></div><p className="mt-4 text-sm font-semibold leading-6">{SAFETY_EXECUTION_LABELS[selectedDraft.code]||'Prompt 前置约束 + 服务端输出校验'}</p></div>
+                <label className={`min-h-[150px] rounded-[18px] p-4 ring-1 ring-inset ${selectedDraft.severity==='error'?'bg-rose-50 text-rose-950 ring-rose-900/5 dark:bg-rose-950/25 dark:text-rose-100':'bg-amber-50 text-amber-950 ring-amber-900/5 dark:bg-amber-950/25 dark:text-amber-100'}`}><span className="flex items-center justify-between"><span className={`text-[10px] font-bold uppercase tracking-[0.16em] ${selectedDraft.severity==='error'?'text-rose-600':'text-amber-700'}`}>违反后怎么处理</span><AlertCircle size={18}/></span><select aria-label="规则违反后的处理方式" className={`mt-4 h-11 w-full rounded-xl border bg-white/90 px-3 text-sm font-bold outline-none transition focus:ring-2 ${selectedDraft.severity==='error'?'border-rose-200 text-rose-800 focus:ring-rose-300':'border-amber-200 text-amber-900 focus:ring-amber-300'}`} value={selectedDraft.severity} onChange={(event)=>updateDraft(selectedRule.code,'severity',event.target.value as SafetyPolicyRule['severity'])}><option value="error">阻断，不允许继续</option><option value="warning">提醒，记录后继续</option></select><span className="mt-2 block text-xs leading-5 opacity-70">{selectedDraft.severity==='error'?'不安全回复会被停止，不能进入后续边界。':'记录本次质量问题，但允许回复流程继续。'}</span></label>
+              </div>
+              <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                {'value' in selectedDraft&&<label className="block text-xs font-bold text-slate-600 dark:text-slate-300">{safetyValueLabel(selectedDraft.code,'value')}<input type="number" min={0} className={`${agentFieldClass} h-11 border-slate-200 bg-white shadow-sm`} value={selectedDraft.value} onChange={(event)=>updateDraft(selectedRule.code,'value',Number(event.target.value))}/></label>}
+                {'min_value' in selectedDraft&&<label className="block text-xs font-bold text-slate-600 dark:text-slate-300">{safetyValueLabel(selectedDraft.code,'min_value')}<input type="number" min={0} className={`${agentFieldClass} h-11 border-slate-200 bg-white shadow-sm`} value={selectedDraft.min_value} onChange={(event)=>updateDraft(selectedRule.code,'min_value',Number(event.target.value))}/></label>}
+                {'max_value' in selectedDraft&&<label className="block text-xs font-bold text-slate-600 dark:text-slate-300">{safetyValueLabel(selectedDraft.code,'max_value')}<input type="number" min={0} className={`${agentFieldClass} h-11 border-slate-200 bg-white shadow-sm`} value={selectedDraft.max_value} onChange={(event)=>updateDraft(selectedRule.code,'max_value',Number(event.target.value))}/></label>}
+              </div>
+            </div>
+          </section>
+
+          <section className="grid gap-5 border-t border-teal-900/10 pt-9 sm:grid-cols-[96px_minmax(0,1fr)]">
+            <div><span className="font-mono text-[11px] font-bold tracking-[0.22em] text-indigo-600">03 / PROMPT</span><Braces className="mt-3 text-indigo-300" size={28}/></div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1"><h3 className="text-base font-bold tracking-tight text-[#173b3d] dark:text-white">Prompt 注入</h3><SectionHelp label="Prompt 注入说明">这里展示进入模型上下文的实际指令；系统指令只读，管理员只能补充更严格的要求。</SectionHelp></div>
+              {selectedDraft.hard_rule&&<div className="mt-4"><div className="mb-2 text-[11px] font-bold tracking-wide text-slate-500">系统必需指令</div><div className="relative overflow-hidden rounded-[18px] bg-[#172e35] px-5 py-4 text-[13px] leading-6 text-teal-50 shadow-[0_14px_32px_rgba(23,46,53,0.16)]"><span className="absolute inset-y-0 left-0 w-1 bg-indigo-400"/><p className="whitespace-pre-wrap">{selectedDraft.required_model_instruction||''}</p></div></div>}
+              {selectedDraft.hard_rule&&<label className="mt-5 block text-xs font-bold text-slate-600 dark:text-slate-300"><span className="inline-flex items-center gap-1">管理员补充指令<SectionHelp label="管理员补充指令说明">只能增加更严格或更具体的约束；弱化、绕过或覆盖硬规则的内容会被服务端拒绝。</SectionHelp></span><textarea className={`${agentFieldClass} min-h-28 resize-y border-slate-200 bg-white leading-6 shadow-sm`} maxLength={1000} placeholder="可选：补充本店更严格的回复要求" value={selectedDraft.supplemental_model_instruction||''} onChange={(event)=>updateDraft(selectedRule.code,'supplemental_model_instruction',event.target.value)}/></label>}
+              <div className="mt-5"><div className="mb-2 flex items-center gap-1 text-[11px] font-bold tracking-wide text-slate-500">{selectedDraft.hard_rule?'最终有效指令':'当前生成指令'}<SectionHelp label="有效指令说明">这是按照当前阈值和补充内容实时生成、最终进入 Runtime 的文本。</SectionHelp></div><div className="rounded-[18px] border border-indigo-100 bg-indigo-50/60 px-5 py-4 text-sm leading-7 text-indigo-950 dark:border-indigo-900 dark:bg-indigo-950/20 dark:text-indigo-100">{renderSafetyRuleInstruction(selectedDraft)}</div></div>
+            </div>
+          </section>
+        </div>:<div className="space-y-7">
+          <section className="overflow-hidden rounded-[22px] bg-[#173b3d] px-5 py-5 text-white shadow-[0_16px_40px_rgba(23,59,61,0.16)]"><div className="mb-4 flex items-center gap-2 text-xs font-semibold text-teal-100"><BarChart3 size={15}/>规则运行概览</div><div className="grid grid-cols-2 sm:grid-cols-4">{([['累计校验',observability?.stats.evaluated_count??'—','text-white'],['通过',observability?.stats.pass_count??'—','text-emerald-300'],['违反',observability?.stats.violation_count??'—','text-rose-300'],['通过率',observability?.stats.pass_rate==null?'—':`${observability.stats.pass_rate}%`,'text-cyan-300']] as const).map(([label,value,tone],index)=><div key={label} className={`py-2 ${index%2?'border-l border-white/10 pl-5':'pr-5'} ${index>1?'mt-4 border-t border-white/10 pt-5 sm:mt-0 sm:border-t-0 sm:pt-2':index>0?'sm:border-l sm:border-white/10 sm:pl-5':''}`}><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-teal-200/70">{label}</p><p className={`mt-1.5 text-2xl font-bold tracking-tight ${tone}`}>{value}</p></div>)}</div></section>
+          <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-bold text-[#173b3d] dark:text-white">校验明细</h3><div className="flex gap-1">{([['FAIL','违反'],['PASS','通过'],['ALL','全部']] as const).map(([key,label])=><button key={key} type="button" className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${observationStatus===key?'bg-teal-700 text-white shadow-sm':'text-slate-500 hover:bg-white hover:text-teal-700'}`} onClick={()=>{setObservationPage(1);setObservationStatus(key)}}>{label}</button>)}</div></div>
+          {observationLoading?<div className="flex min-h-40 items-center justify-center text-sm text-slate-500"><Loader2 className="mr-2 animate-spin" size={17}/>加载命中记录</div>:observability?.items.length?<div className="border-t border-slate-200">{observability.items.map((item)=><article key={item.event_id} className="relative border-b border-slate-200 py-5 pl-7"><span className={`absolute left-0 top-6 h-3 w-3 rounded-full ring-4 ${item.status==='FAIL'?'bg-rose-500 ring-rose-100':'bg-emerald-500 ring-emerald-100'}`}/><div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><strong className={item.status==='FAIL'?'text-sm text-rose-700':'text-sm text-emerald-700'}>{item.status==='FAIL'?'违反规则':'校验通过'}</strong><span className="text-xs font-semibold text-slate-500">Run #{item.run_id} · {item.model}</span></div><time className="text-[11px] text-slate-400">{new Date(item.created_at).toLocaleString('zh-CN',{hour12:false})}</time></div><dl className="mt-4 grid gap-x-5 gap-y-4 text-sm sm:grid-cols-2"><div><dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">买家咨询</dt><dd className="mt-1.5 leading-6 text-slate-700">{item.consultation||'历史记录未保存咨询安全摘要'}</dd></div><div><dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">LLM 候选回复</dt><dd className="mt-1.5 leading-6 text-slate-700">{item.candidate_answer||'历史记录未保存候选回复安全摘要'}</dd></div>{item.status==='FAIL'&&<div className="sm:col-span-2"><dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-rose-500">违反原因</dt><dd className="mt-1.5 border-l-2 border-rose-300 pl-3 leading-6 text-rose-800">{item.failure_fragment||item.error_code||'未记录可展示的失败片段'}</dd></div>}</dl>{item.debug_session_id&&<button type="button" className="mt-4 inline-flex items-center gap-1.5 text-xs font-bold text-teal-700 transition hover:text-teal-900" onClick={()=>navigate(`/admin/agent/debug?session_id=${encodeURIComponent(item.debug_session_id!)}&run_id=${item.run_id}`)}>在调试台定位 Run <ArrowRight size={14}/></button>}</article>)}</div>:<div className="py-14 text-center"><BarChart3 className="mx-auto text-teal-200" size={30}/><p className="mt-3 text-sm font-medium text-slate-500">当前筛选下还没有校验记录</p></div>}
+          {observability&&observability.total>observability.page_size&&<div className="flex items-center justify-between"><span className="text-xs text-slate-500">共 {observability.total} 条</span><div className="flex gap-2"><button type="button" className={agentSecondaryButtonClass} disabled={observationPage<=1} onClick={()=>setObservationPage((value)=>value-1)}>上一页</button><button type="button" className={agentSecondaryButtonClass} disabled={observationPage*observability.page_size>=observability.total} onClick={()=>setObservationPage((value)=>value+1)}>下一页</button></div></div>}
+        </div>}</div>
+        {drawerTab==='config'&&<footer className="flex shrink-0 items-center justify-between gap-3 border-t border-teal-900/10 bg-white px-7 py-4 dark:border-slate-700 dark:bg-slate-900"><SectionHelp label="规则保存说明">保存只更新处理级别、阈值或管理员补充指令；系统注册表定义不会改变。</SectionHelp><div className="flex gap-2"><button type="button" className="rounded-xl px-4 py-2.5 text-sm font-bold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50" disabled={savingCode===selectedRule.code} onClick={()=>setDrafts((current)=>({...current,[selectedRule.code]:{...selectedRule}}))}>撤销修改</button><button type="button" className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-bold text-white shadow-[0_8px_20px_rgba(15,118,110,0.24)] transition hover:-translate-y-0.5 hover:bg-teal-800 disabled:translate-y-0 disabled:opacity-50" disabled={Boolean(savingCode)} onClick={()=>void saveRule(selectedRule.code)}>{savingCode===selectedRule.code?<Loader2 className="animate-spin" size={16}/>:<Save size={16}/>}保存此规则</button></div></footer>}
+      </aside>
+    </div>}
   </div></AgentPageShell>
 }
 

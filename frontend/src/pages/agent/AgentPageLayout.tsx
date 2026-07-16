@@ -1,7 +1,10 @@
-import { useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
 import './agentDesignTokens.css'
+
+const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
 export const agentCardClass = 'rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm shadow-slate-950/[0.025] dark:border-slate-700/90 dark:bg-slate-800/80 dark:shadow-black/10'
 export const agentFieldClass = 'mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-600 dark:bg-slate-950/50 dark:text-slate-100 dark:disabled:bg-slate-800 dark:disabled:text-slate-400'
@@ -14,12 +17,51 @@ export function AgentPageShell({ children, workspace = false }: { children: Reac
 
 export function SectionHelp({ label, children }: { label: string; children: ReactNode }) {
   const id = useId()
+  const descriptionId = `${id}-description`
   const [open, setOpen] = useState(false)
-  return <span className="relative inline-flex shrink-0" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
-    <button type="button" className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 dark:hover:bg-slate-800 dark:hover:text-slate-100" aria-label={label} aria-describedby={id} aria-expanded={open} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(value => !value)} onKeyDown={event => { if (event.key === 'Escape') { setOpen(false); event.currentTarget.blur() } }}>
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const tooltipRef = useRef<HTMLSpanElement>(null)
+  const [position, setPosition] = useState({ left: 12, top: 12, width: 280 })
+  const updatePosition = () => {
+    if (!triggerRef.current || typeof window === 'undefined') return
+    const trigger = triggerRef.current.getBoundingClientRect()
+    const viewportGap = 12
+    const width = Math.min(360, window.innerWidth - viewportGap * 2)
+    const measuredHeight = tooltipRef.current?.getBoundingClientRect().height || 76
+    const fitsBelow = trigger.bottom + 8 + measuredHeight <= window.innerHeight - viewportGap
+    const top = fitsBelow
+      ? trigger.bottom + 8
+      : Math.max(viewportGap, trigger.top - measuredHeight - 8)
+    const idealLeft = trigger.left + trigger.width / 2 - width / 2
+    const left = Math.min(Math.max(viewportGap, idealLeft), window.innerWidth - width - viewportGap)
+    setPosition({ left, top, width })
+  }
+  useBrowserLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+    const frame = window.requestAnimationFrame(updatePosition)
+    return () => window.cancelAnimationFrame(frame)
+  }, [open, children])
+  useEffect(() => {
+    if (!open) return
+    const close = () => setOpen(false)
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', close, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', close, true)
+    }
+  }, [open])
+  const tooltip = open && typeof document !== 'undefined' ? createPortal(
+    <span ref={tooltipRef} id={id} role="tooltip" style={{ left: position.left, top: position.top, width: position.width }} className="fixed z-[100] rounded-lg bg-slate-950 px-3 py-2 text-left text-xs font-normal leading-5 text-white shadow-xl dark:bg-slate-100 dark:text-slate-950">{children}</span>,
+    document.body,
+  ) : null
+  return <span className="inline-flex shrink-0" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+    <button ref={triggerRef} type="button" className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 dark:hover:bg-slate-800 dark:hover:text-slate-100" aria-label={label} aria-describedby={descriptionId} aria-expanded={open} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(value => !value)} onKeyDown={event => { if (event.key === 'Escape') { setOpen(false); event.currentTarget.blur() } }}>
       <HelpCircle size={16} aria-hidden="true"/>
     </button>
-    <span id={id} role="tooltip" className={`${open ? 'visible opacity-100' : 'invisible opacity-0'} absolute left-1/2 top-full z-50 mt-2 w-max max-w-[min(360px,80vw)] -translate-x-1/2 rounded-lg bg-slate-950 px-3 py-2 text-left text-xs font-normal leading-5 text-white shadow-xl transition dark:bg-slate-100 dark:text-slate-950`}>{children}</span>
+    <span id={descriptionId} className="sr-only">{children}</span>
+    {tooltip}
   </span>
 }
 

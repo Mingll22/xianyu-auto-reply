@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.models import AgentProviderCredential, AgentUserSettings, User
+from common.agent.prompts import LEGACY_RECOMMENDED_BUSINESS_PROMPT, PREVIOUS_RECOMMENDED_BUSINESS_PROMPT, RECOMMENDED_BUSINESS_PROMPT
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 
 
@@ -33,6 +34,7 @@ class _ResolverSession:
             max_grounded_products=2, allowed_tools_json=["search_products"],
             max_tool_rounds=1, request_timeout_seconds=20, active_credential_id=user_id + 200,
             settings_version=5,
+            prompt_version=2,
         )
 
     async def get(self, model, value):
@@ -53,6 +55,8 @@ class _ResolverSession:
                 name=f"key-{self.user_id}", credential_version=8,
                 enabled=self.credential, api_key="secret-key" if self.credential else "",
             ))
+        if "xy_agent_safety_policies" in str(statement):
+            return _Result(None)
         raise AssertionError(f"unexpected statement: {statement}")
 
     def add(self, value):
@@ -72,6 +76,8 @@ async def test_resolver_returns_only_requested_platform_user_configuration():
     assert a.product_intelligence_base_url != b.product_intelligence_base_url
     assert "user 10 prompt" not in repr(a)
     assert "secret-key" not in repr(a)
+    assert "Safety Policy 动态注入" in a.effective_prompt
+    assert a.safety_policy_version == 0
 
 
 @pytest.mark.asyncio
@@ -92,3 +98,24 @@ async def test_resolver_rejects_missing_active_credential_when_runtime_requires_
 def test_credential_model_keeps_owner_field_and_api_response_has_no_plaintext_field():
     assert "platform_user_id" in AgentProviderCredential.__annotations__
     assert "api_key" not in __import__("common.schemas.agent_credentials", fromlist=["CredentialDetail"]).CredentialDetail.model_fields
+
+
+@pytest.mark.asyncio
+async def test_resolver_migrates_only_the_exact_legacy_official_prompt():
+    session = _ResolverSession(10)
+    session.settings.business_prompt = LEGACY_RECOMMENDED_BUSINESS_PROMPT
+    config = await AgentUserConfigResolver(session).resolve(10, request_source="debug")
+    assert session.settings.business_prompt == RECOMMENDED_BUSINESS_PROMPT
+    assert session.settings.prompt_version == 3
+    assert session.settings.settings_version == 6
+    assert LEGACY_RECOMMENDED_BUSINESS_PROMPT not in config.effective_prompt
+
+
+@pytest.mark.asyncio
+async def test_resolver_migrates_the_previous_official_business_template():
+    session = _ResolverSession(10)
+    session.settings.business_prompt = PREVIOUS_RECOMMENDED_BUSINESS_PROMPT
+    await AgentUserConfigResolver(session).resolve(10, request_source="debug")
+    assert session.settings.business_prompt == RECOMMENDED_BUSINESS_PROMPT
+    assert session.settings.prompt_version == 3
+    assert session.settings.settings_version == 6

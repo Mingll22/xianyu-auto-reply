@@ -9,13 +9,27 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.agent.prompts import build_effective_system_prompt, effective_prompt_hash
+from common.agent.policies import (
+    SAFETY_REGISTRY_VERSION,
+    default_safety_policy_rules,
+    safety_policy_hash,
+    upgrade_safety_policy_rules,
+)
+from common.agent.prompts import (
+    LEGACY_RECOMMENDED_BUSINESS_PROMPT,
+    PREVIOUS_RECOMMENDED_BUSINESS_PROMPT,
+    RECOMMENDED_BUSINESS_PROMPT,
+    build_effective_system_prompt,
+    effective_prompt_hash,
+)
 from common.models import AgentProviderCredential, AgentUserSettings, User, UserStatus
+from common.models.agent_policy import AgentSafetyPolicy
 
 
 class AgentConfigResolutionError(ValueError):
@@ -76,6 +90,9 @@ class ResolvedAgentConfig:
     credential: RuntimeCredential | None = field(repr=False)
     effective_prompt: str = field(repr=False)
     effective_prompt_hash: str
+    safety_policy_version: int
+    safety_policy_hash: str
+    safety_rules: tuple[dict[str, Any], ...] = field(repr=False)
     product_intelligence_enabled: bool
     product_intelligence_base_url: str
     product_timeout_seconds: int
@@ -110,6 +127,16 @@ class AgentUserConfigResolver:
                 business_prompt="",
             )
             self.session.add(settings)
+            await self.session.flush()
+        elif (settings.business_prompt or "").strip() in {
+            LEGACY_RECOMMENDED_BUSINESS_PROMPT.strip(),
+            PREVIOUS_RECOMMENDED_BUSINESS_PROMPT.strip(),
+        }:
+            # Exact-match only: custom prompts are preserved and surfaced with
+            # duplicate warnings by the composition API instead of rewritten.
+            settings.business_prompt = RECOMMENDED_BUSINESS_PROMPT
+            settings.prompt_version = int(getattr(settings, "prompt_version", 1)) + 1
+            settings.settings_version = int(settings.settings_version) + 1
             await self.session.flush()
         return settings
 
@@ -148,8 +175,17 @@ class AgentUserConfigResolver:
         if require_credential and credential is None:
             raise AgentConfigResolutionError("agent_no_active_credential")
 
-        prompt = build_effective_system_prompt(settings.business_prompt)
-        prompt_hash = effective_prompt_hash(settings.business_prompt)
+        safety_row = (await self.session.execute(
+            select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == platform_user_id)
+        )).scalar_one_or_none()
+        safety_rules = (
+            upgrade_safety_policy_rules(safety_row.rules_json, safety_row.registry_version)
+            if safety_row else default_safety_policy_rules()
+        )
+        safety_version = int(safety_row.version) if safety_row else 0
+        safety_digest = safety_policy_hash(safety_rules)
+        prompt = build_effective_system_prompt(settings.business_prompt, safety_rules)
+        prompt_hash = effective_prompt_hash(settings.business_prompt, safety_rules)
         normalized = {
             "user": platform_user_id,
             "settings": settings.id,
@@ -162,6 +198,9 @@ class AgentUserConfigResolver:
             "credential_id": credential.id if credential else None,
             "credential_version": credential.version if credential else None,
             "prompt_hash": prompt_hash,
+            "safety_policy_version": safety_version,
+            "safety_registry_version": SAFETY_REGISTRY_VERSION,
+            "safety_policy_hash": safety_digest,
             "product_enabled": bool(settings.product_intelligence_enabled),
             "product_url": settings.product_intelligence_base_url,
             "product_timeout": int(settings.product_timeout_seconds),
@@ -189,6 +228,9 @@ class AgentUserConfigResolver:
             credential=credential,
             effective_prompt=prompt,
             effective_prompt_hash=prompt_hash,
+            safety_policy_version=safety_version,
+            safety_policy_hash=safety_digest,
+            safety_rules=tuple(dict(rule) for rule in safety_rules),
             product_intelligence_enabled=bool(settings.product_intelligence_enabled),
             product_intelligence_base_url=settings.product_intelligence_base_url,
             product_timeout_seconds=min(max(int(settings.product_timeout_seconds), 1), 120),

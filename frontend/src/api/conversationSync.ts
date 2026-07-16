@@ -115,8 +115,8 @@ export const syncConversationList = (accountId: string) =>
   post<SyncRun>(`${SYNC}/conversations/sync`, { account_id: accountId })
 export const syncConversationMessages = (accountId: string, platformConversationId: string) =>
   post<SyncRun>(`${SYNC}/messages/sync`, { account_id: accountId, platform_conversation_id: platformConversationId })
-export const listCanonicalConversations = (accountId?: string) =>
-  get<{ total: number; items: CanonicalConversation[] }>(`${SYNC}/conversations?${query({ account_id: accountId })}`)
+export const listCanonicalConversations = (accountId?: string, limit = 50, offset = 0) =>
+  get<{ total: number; items: CanonicalConversation[] }>(`${SYNC}/conversations?${query({ account_id: accountId, limit, offset })}`)
 export const listCanonicalMessages = (conversationId: number) =>
   get<{ conversation_id: number; items: CanonicalMessage[] }>(`${SYNC}/conversations/${conversationId}/messages`)
 export const listAmbiguousMessages = () => get<{ items: CanonicalMessage[] }>(`${SYNC}/messages-ambiguous`)
@@ -127,8 +127,8 @@ export const correctMessageOrigin = (messageId: number, note: string) =>
     content_origin: 'human', dispatch_origin: 'human_action', reply_type: 'human', note,
   })
 
-export const listPolicyCandidates = (status?: string) =>
-  get<{ total: number; items: PolicyCandidate[] }>(`${POLICY}/candidates?${query({ status })}`)
+export const listPolicyCandidates = (status?: string, limit = 50, offset = 0) =>
+  get<{ total: number; items: PolicyCandidate[] }>(`${POLICY}/candidates?${query({ status, limit, offset })}`)
 export const getPolicyCandidate = (candidateId: number) => get<PolicyCandidate>(`${POLICY}/candidates/${candidateId}`)
 export const generatePolicyCandidates = (conversationIds: number[]) =>
   post<{ created_count: number; items: PolicyCandidate[] }>(`${POLICY}/candidates/generate`, { conversation_ids: conversationIds })

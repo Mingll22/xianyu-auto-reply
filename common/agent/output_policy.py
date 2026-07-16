@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from typing import Any
+from common.agent.policies import default_safety_policy_rules, validate_safety_policy_rules
 from common.agent.pricing import PricingError, QuoteBoundOutputValidator
 
 
@@ -280,23 +281,34 @@ def validate_final_chat_reply(
     price_intent: bool = False,
     pricing_quote: dict[str, Any] | None = None,
     max_length: int = MAX_CHAT_REPLY_LENGTH,
+    safety_rules: Iterable[dict[str, Any]] | None = None,
 ) -> str:
     """验证事实来源后返回已规范化的最终聊天文本。"""
+    registry = {
+        rule["code"]: rule
+        for rule in validate_safety_policy_rules(safety_rules or default_safety_policy_rules())
+    }
     raw = str(value or "").strip()
     if not raw:
         raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
-    if _JSON_RE.match(raw):
+    if registry["markdown_forbidden"].get("enabled") and _JSON_RE.match(raw):
         raise ChatReplyValidationError("CHAT_REPLY_STRUCTURED_OUTPUT")
-    if _contains_markdown(raw):
+    if registry["markdown_forbidden"].get("enabled") and _contains_markdown(raw):
         raise ChatReplyValidationError("CHAT_REPLY_MARKDOWN", check_object="候选回复格式")
     questions = "\n".join(str(item or "") for item in confirmed_user_messages)
-    effective_limit = min(max_length, MAX_CHAT_REPLY_LENGTH)
+    configured_limit = int(registry["reply_total_length"]["value"]) if registry["reply_total_length"].get("enabled") else MAX_CHAT_REPLY_LENGTH
+    effective_limit = min(max_length, MAX_CHAT_REPLY_LENGTH, configured_limit)
     if not any(word in questions for word in ("区别", "对比", "比较", "两款", "哪款")):
         effective_limit = min(effective_limit, DEFAULT_CHAT_REPLY_LENGTH)
     if len(raw) > effective_limit:
         raise ChatReplyValidationError("CHAT_REPLY_TOO_LONG", check_object=f"候选回复超过 {effective_limit} 字符")
-    if len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()]) > 3:
+    configured_segments = int(registry["reply_segment_count"]["value"]) if registry["reply_segment_count"].get("enabled") else 3
+    if len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()]) > configured_segments:
         raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数")
+    if registry["single_clarifying_question"].get("enabled"):
+        question_count = len(re.findall(r"[？?]", raw))
+        if question_count > int(registry["single_clarifying_question"]["value"]):
+            raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复澄清问题数")
     text = normalize_chat_plain_text(raw, max_length=max_length)
     if not text:
         raise ChatReplyValidationError("CHAT_REPLY_EMPTY")

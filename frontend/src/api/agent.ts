@@ -293,7 +293,13 @@ export interface DebugFixtureStatus {
   tools: string[]
   notice: string
 }
-export interface PromptPreview { platform_prompt_version:string; effective_prompt_hash:string; settings_version:number; business_prompt_length:number; safe_summary:string }
+export interface PromptComposition {
+  platform_prompt_version:string; platform_prompt:string; safety_registry_version:string; safety_policy_version:number; safety_policy_hash:string
+  dynamic_safety_prompt:string; dynamic_rules:Array<{code:string;name:string;hard_rule:boolean;enabled:boolean;instruction:string}>
+  business_prompt:string; business_prompt_version:number; effective_prompt:string; effective_prompt_hash:string; settings_version:number
+  duplicate_markers:Array<{rule_code:string;rule_name:string;matched_text:string;message:string}>
+  duplicate_warnings:Array<{rule_code:string;rule_name:string;matched_text:string;message:string}>
+}
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
 export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
@@ -344,10 +350,17 @@ export interface PricingPolicy { id:number; platform_user_id:number; enabled:boo
 export type PricingPolicyInput = Omit<PricingPolicy, 'id'|'platform_user_id'|'version'|'created_at'|'updated_at'>
 export const getPricingPolicy = () => get<PricingPolicy | null>('/api/v1/admin/agent-pricing/policy')
 export const updatePricingPolicy = (payload:PricingPolicyInput) => put<PricingPolicy>('/api/v1/admin/agent-pricing/policy', payload)
-export interface SafetyPolicyRule { code:string;name:string;description:string;scope:string;severity:'critical'|'high'|'medium'|'low';hard_rule:boolean;enabled:boolean }
+export interface SafetyPolicyRule { code:string;name:string;description:string;example:string;scope:string;severity:'error'|'warning';hard_rule:boolean;enabled:boolean;value?:number;min_value?:number;max_value?:number;required_model_instruction?:string;supplemental_model_instruction?:string;model_instruction_template?:string;effective_model_instruction?:string }
 export interface SafetyPolicy { platform_user_id:number;version:number;registry_version:string;policy_hash:string;rules:SafetyPolicyRule[] }
 export const getSafetyPolicy = () => get<SafetyPolicy>('/api/v1/admin/agent-settings/safety-policy')
 export const updateSafetyPolicy = (rules:SafetyPolicyRule[]) => put<SafetyPolicy>('/api/v1/admin/agent-settings/safety-policy', { rules })
+export interface SafetyRuleObservationStats { evaluated_count:number;pass_count:number;violation_count:number;skipped_count:number;pass_rate:number|null }
+export interface SafetyRuleObservationItem { event_id:number;run_id:number;run_source:string;debug_session_id:string|null;model:string;safety_policy_version:number|null;status:'PASS'|'FAIL'|'SKIPPED';consultation:string|null;candidate_answer:string|null;failure_fragment:string|null;error_code:string|null;created_at:string }
+export interface SafetyRuleObservability { rule_code:string;stats:SafetyRuleObservationStats;page:number;page_size:number;total:number;items:SafetyRuleObservationItem[] }
+export const getSafetyRuleObservability = (ruleCode:string, filters:{page?:number;page_size?:number;status?:'FAIL'|'PASS'|'ALL'}={}) => {
+  const query = new URLSearchParams(Object.entries(filters).filter(([,value])=>value!==undefined).map(([key,value])=>[key,String(value)])).toString()
+  return get<SafetyRuleObservability>(`/api/v1/admin/agent-settings/safety-policy/rules/${encodeURIComponent(ruleCode)}/observability?${query}`)
+}
 export const getAgentMetrics = (range: MetricsRange) => get<AgentMetrics>(`${OBSERVABILITY_PREFIX}/metrics?range=${range}`)
 export const getAgentFailures = () => get<AgentProviderFailure[]>(`${OBSERVABILITY_PREFIX}/failures`)
 export const getAgentCredentials = () => get<AgentCredential[]>(`${ADMIN_SETTINGS_PREFIX}/credentials`)
@@ -364,7 +377,7 @@ export const getAgentRuns = (filters: {page?:number;page_size?:number;status?:st
 const logQuery = (filters:Record<string,string|number|undefined>) => new URLSearchParams(Object.entries({page:1,page_size:20,...filters}).filter(([,value]) => value !== undefined && String(value).length > 0).map(([key,value]) => [key,String(value)])).toString()
 export const getAgentProviderCalls = (filters:Record<string,string|number|undefined>={}) => get<AgentLogPage<AgentProviderCallLog>>(`${OBSERVABILITY_PREFIX}/provider-calls?${logQuery(filters)}`)
 export const getAgentToolCalls = (filters:Record<string,string|number|undefined>={}) => get<AgentLogPage<AgentToolCallLog>>(`${OBSERVABILITY_PREFIX}/tool-calls?${logQuery(filters)}`)
-export const getAgentPromptPreview = () => get<PromptPreview>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
+export const getAgentPromptPreview = () => get<PromptComposition>(`${ADMIN_SETTINGS_PREFIX}/prompt-preview`)
 export const getBusinessPromptTemplate = () => get<{template:string;template_version:string}>(`${ADMIN_SETTINGS_PREFIX}/business-prompt-template`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
 export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })

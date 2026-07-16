@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Literal
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -30,7 +31,13 @@ from common.schemas.agent import (
     AgentToolCallLogResponse,
 )
 from common.schemas.common import ApiResponse
-from common.agent.prompts import PLATFORM_SAFETY_PROMPT, RECOMMENDED_BUSINESS_PROMPT
+from common.agent.prompts import (
+    PLATFORM_BASE_PROMPT,
+    PLATFORM_PROMPT_VERSION,
+    RECOMMENDED_BUSINESS_PROMPT,
+    business_prompt_duplicate_markers,
+    business_prompt_duplicate_warnings,
+)
 from common.agent.product_tools import ProductToolRegistry, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.runtime import AgentRuntime, conversation_key
 from common.models.xy_catalog_item import XYCatalogItem
@@ -50,10 +57,14 @@ from common.agent.policies import (
     SAFETY_REGISTRY_VERSION,
     default_safety_policy_rules,
     safety_policy_hash,
+    rule_model_instruction,
+    render_safety_policy_prompt,
+    safety_rule_prompt_projection,
+    upgrade_safety_policy_rules,
     validate_safety_policy_rules,
 )
 from common.models.agent_policy import AgentReplyGroup, AgentSafetyPolicy
-from common.schemas.agent_policy import SafetyPolicyInput, SafetyPolicyResponse
+from common.schemas.agent_policy import PromptCompositionResponse, SafetyPolicyInput, SafetyPolicyResponse, SafetyRuleObservabilityResponse
 from common.services.agent_provider_client import AgentProviderClient
 from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
@@ -131,13 +142,14 @@ async def update_pricing_policy(payload: PricingPolicyInput, current: User = Dep
 
 
 def _safety_policy_response(current_id: int, row: AgentSafetyPolicy | None) -> SafetyPolicyResponse:
-    rules = row.rules_json if row else default_safety_policy_rules()
+    rules = upgrade_safety_policy_rules(row.rules_json, row.registry_version) if row else default_safety_policy_rules()
+    projected_rules = [dict(rule, effective_model_instruction=rule_model_instruction(rule)) for rule in rules]
     return SafetyPolicyResponse(
         platform_user_id=current_id,
         version=row.version if row else 0,
         registry_version=SAFETY_REGISTRY_VERSION,
-        policy_hash=row.policy_hash if row else safety_policy_hash(rules),
-        rules=rules,
+        policy_hash=safety_policy_hash(rules),
+        rules=projected_rules,
         created_at=row.created_at if row else None,
         updated_at=row.updated_at if row else None,
     )
@@ -147,6 +159,84 @@ def _safety_policy_response(current_id: int, row: AgentSafetyPolicy | None) -> S
 async def get_safety_policy(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     row = (await session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == current.id))).scalar_one_or_none()
     return _safety_policy_response(current.id, row)
+
+
+@admin_settings_router.get("/safety-policy/rules/{rule_code}/observability", response_model=SafetyRuleObservabilityResponse)
+async def get_safety_rule_observability(
+    rule_code: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50),
+    status: Literal["FAIL", "PASS", "ALL"] = Query("FAIL"),
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> SafetyRuleObservabilityResponse:
+    known_codes = {rule["code"] for rule in default_safety_policy_rules()}
+    if rule_code not in known_codes:
+        raise HTTPException(404, "safety_rule_not_found")
+    rule_marker = json.dumps({"code": rule_code}, ensure_ascii=False)
+    events = list((await session.execute(select(AgentExecutionEvent).where(
+        AgentExecutionEvent.platform_user_id == current.id,
+        AgentExecutionEvent.event_type.in_(("output_validation_completed", "output_validation_failed")),
+        or_(
+            func.json_contains(AgentExecutionEvent.safe_summary_json, rule_marker, "$.validation_checks"),
+            func.json_contains(AgentExecutionEvent.safe_summary_json, rule_marker, "$.validation_rules"),
+        ),
+    ).order_by(AgentExecutionEvent.created_at.desc(), AgentExecutionEvent.id.desc()))).scalars())
+    observations: list[tuple[AgentExecutionEvent, dict, str]] = []
+    counts = {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
+    for event in events:
+        summary = event.safe_summary_json if isinstance(event.safe_summary_json, dict) else {}
+        checks = summary.get("validation_checks") or summary.get("validation_rules") or []
+        check = next((item for item in checks if isinstance(item, dict) and item.get("code") == rule_code), None)
+        if not check:
+            continue
+        check_status = str(check.get("status") or "SKIPPED").upper()
+        if check_status not in {"PASS", "FAIL"}:
+            check_status = "SKIPPED"
+        counts[check_status] += 1
+        observations.append((event, check, check_status))
+    filtered = observations if status == "ALL" else [item for item in observations if item[2] == status]
+    selected = filtered[(page - 1) * page_size:page * page_size]
+    run_ids = {event.run_id for event, _, _ in selected}
+    runs = {row.id: row for row in (await session.execute(select(AgentRun).where(
+        AgentRun.id.in_(run_ids), AgentRun.platform_user_id == current.id,
+    ))).scalars()} if run_ids else {}
+    request_events = list((await session.execute(select(AgentExecutionEvent).where(
+        AgentExecutionEvent.platform_user_id == current.id,
+        AgentExecutionEvent.run_id.in_(run_ids),
+        AgentExecutionEvent.event_type == "request_received",
+    ).order_by(AgentExecutionEvent.sequence.asc()))).scalars()) if run_ids else []
+    consultations = {
+        event.run_id: (event.safe_summary_json or {}).get("user_message")
+        for event in request_events
+        if isinstance(event.safe_summary_json, dict)
+    }
+    evaluated = counts["PASS"] + counts["FAIL"]
+    return SafetyRuleObservabilityResponse(
+        rule_code=rule_code,
+        stats={
+            "evaluated_count": evaluated,
+            "pass_count": counts["PASS"],
+            "violation_count": counts["FAIL"],
+            "skipped_count": counts["SKIPPED"],
+            "pass_rate": round(counts["PASS"] / evaluated * 100, 2) if evaluated else None,
+        },
+        page=page, page_size=page_size, total=len(filtered),
+        items=[{
+            "event_id": event.id,
+            "run_id": event.run_id,
+            "run_source": runs[event.run_id].run_source if event.run_id in runs else "unknown",
+            "debug_session_id": event.debug_session_id,
+            "model": runs[event.run_id].model if event.run_id in runs else "unknown",
+            "safety_policy_version": runs[event.run_id].safety_policy_version if event.run_id in runs else None,
+            "status": check_status,
+            "consultation": consultations.get(event.run_id),
+            "candidate_answer": (event.safe_summary_json or {}).get("candidate_answer") if isinstance(event.safe_summary_json, dict) else None,
+            "failure_fragment": check.get("failure_fragment") or ((event.safe_summary_json or {}).get("failure_fragment") if isinstance(event.safe_summary_json, dict) else None),
+            "error_code": check.get("error_code") or event.error_code,
+            "created_at": event.created_at,
+        } for event, check, check_status in selected],
+    )
 
 
 @admin_settings_router.put("/safety-policy", response_model=SafetyPolicyResponse)
@@ -1491,16 +1581,33 @@ async def get_agent_settings(
     await session.refresh(setting)
     return _settings_response(setting)
 
-@admin_settings_router.get("/prompt-preview")
-async def prompt_preview(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+@admin_settings_router.get("/prompt-preview", response_model=PromptCompositionResponse)
+async def prompt_preview(current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> PromptCompositionResponse:
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="prompt_preview")
-    return {"platform_prompt_version": "pricing-safe-v1", "effective_prompt_hash": config.effective_prompt_hash, "settings_version": config.settings_version, "business_prompt_length": len(config.effective_prompt) - len(PLATFORM_SAFETY_PROMPT), "safe_summary": "完整 Prompt 仅在服务端运行；此接口不返回 Prompt、凭据或商品数据。"}
+    settings = await session.get(AgentUserSettings, config.settings_id)
+    business_prompt = str(settings.business_prompt or "")
+    return PromptCompositionResponse(
+        platform_prompt_version=PLATFORM_PROMPT_VERSION,
+        platform_prompt=PLATFORM_BASE_PROMPT,
+        safety_registry_version=SAFETY_REGISTRY_VERSION,
+        safety_policy_version=config.safety_policy_version,
+        safety_policy_hash=config.safety_policy_hash,
+        dynamic_safety_prompt=render_safety_policy_prompt(config.safety_rules),
+        dynamic_rules=safety_rule_prompt_projection(config.safety_rules),
+        business_prompt=business_prompt,
+        business_prompt_version=int(settings.prompt_version),
+        effective_prompt=config.effective_prompt,
+        effective_prompt_hash=config.effective_prompt_hash,
+        settings_version=config.settings_version,
+        duplicate_markers=business_prompt_duplicate_markers(),
+        duplicate_warnings=business_prompt_duplicate_warnings(business_prompt),
+    )
 
 
 @admin_settings_router.get("/business-prompt-template")
 async def business_prompt_template(current: User = Depends(deps.get_current_active_user)):
     del current
-    return {"template": RECOMMENDED_BUSINESS_PROMPT, "template_version": "customer-ready-v1"}
+    return {"template": RECOMMENDED_BUSINESS_PROMPT, "template_version": "customer-ready-v3"}
 
 
 @admin_settings_router.put("", response_model=AgentSettingsAdminResponse)
