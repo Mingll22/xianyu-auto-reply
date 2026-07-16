@@ -35,6 +35,7 @@ export const routeTitles: Record<string, string> = {
   '/admin/agent/pricing': '销售策略',
   '/admin/agent/safety': '安全策略',
   '/admin/agent/debug': 'Agent 调试',
+  '/admin/agent/conversations': '会话与策略',
   '/admin/agent/runs': '运行记录',
   '/admin/agent/key': 'Agent 配置',
   '/admin/agent/prompt': 'Agent 配置',

@@ -107,6 +107,7 @@ const AgentSafetyPage = React.lazy(() => import('@/pages/agent/AgentConfiguratio
 const ProductCatalogPage = React.lazy(() => import('@/pages/agent/ProductCatalogPage').then(m => ({ default: m.ProductCatalogPage })))
 const AgentRunsPage = React.lazy(() => import('@/pages/agent/AgentPages').then(m => ({ default: m.AgentRunsPage })))
 const AgentDebugPage = React.lazy(() => import('@/pages/agent/AgentDebugPage').then(m => ({ default: m.AgentDebugPage })))
+const ConversationPolicyPage = React.lazy(() => import('@/pages/agent/ConversationPolicyPage').then(m => ({ default: m.ConversationPolicyPage })))
 
 // 懒加载页面的加载遮罩
 function PageLoading() {
@@ -431,6 +432,7 @@ function App() {
             <Route path="admin/agent/pricing" element={<AgentPricingPage />} />
             <Route path="admin/agent/safety" element={<AgentSafetyPage />} />
             <Route path="admin/agent/debug" element={<AgentDebugPage />} />
+            <Route path="admin/agent/conversations" element={<ConversationPolicyPage />} />
             <Route path="admin/agent/runs" element={<AgentRunsPage />} />
             <Route path="admin/agent/key" element={<Navigate to="/admin/agent/model" replace />} />
             <Route path="admin/agent/prompt" element={<Navigate to="/admin/agent/reply-policy" replace />} />
