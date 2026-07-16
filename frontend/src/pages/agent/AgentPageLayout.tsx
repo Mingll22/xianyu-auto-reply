@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from 'react'
-import { AlertCircle, CheckCircle2, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
+import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
 import './agentDesignTokens.css'
 
@@ -77,5 +77,47 @@ export function AgentScopeHeader({ settings, credentials, metrics: _metrics, use
 }
 
 export function CompactEmpty({ title, description, action }: { title: string; description: string; action?: ReactNode }) { return <div className="flex min-h-[132px] items-center justify-between gap-4 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-5 py-4 text-sm dark:border-slate-600 dark:bg-slate-950/25"><div><p className="font-semibold text-slate-900 dark:text-white">{title}</p><p className="mt-1 text-slate-600 dark:text-slate-300">{description}</p></div>{action}</div> }
+
+export function AgentPagination({
+  currentPage,
+  totalPages,
+  onPageChange,
+}: {
+  currentPage: number
+  totalPages: number
+  onPageChange: (page: number) => void
+}) {
+  const normalizedTotal = Math.max(1, totalPages)
+  const normalizedCurrent = Math.min(Math.max(1, currentPage), normalizedTotal)
+  const windowSize = Math.min(4, normalizedTotal)
+  const start = Math.max(1, Math.min(normalizedCurrent - 1, normalizedTotal - windowSize + 1))
+  const pages = Array.from({ length: windowSize }, (_, index) => start + index)
+  const pageButton = (page: number) => (
+    <button
+      key={page}
+      type="button"
+      aria-current={page === normalizedCurrent ? 'page' : undefined}
+      className={page === normalizedCurrent
+        ? 'inline-flex h-9 min-w-9 items-center justify-center rounded-lg bg-slate-900 px-3 text-sm font-semibold text-white shadow-sm dark:bg-slate-100 dark:text-slate-900'
+        : 'inline-flex h-9 min-w-9 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200'}
+      onClick={() => onPageChange(page)}
+    >
+      {page}
+    </button>
+  )
+  return <nav className="flex items-center gap-1.5" aria-label="分页">
+    <button type="button" className={agentSecondaryButtonClass} disabled={normalizedCurrent <= 1} onClick={() => onPageChange(normalizedCurrent - 1)}>
+      <ChevronLeft size={15}/>上一页
+    </button>
+    {start > 1 && pageButton(1)}
+    {start > 2 && <span className="px-1 text-slate-400" aria-hidden="true">…</span>}
+    {pages.map(pageButton)}
+    {start + windowSize - 1 < normalizedTotal - 1 && <span className="px-1 text-slate-400" aria-hidden="true">…</span>}
+    {start + windowSize - 1 < normalizedTotal && pageButton(normalizedTotal)}
+    <button type="button" className={agentSecondaryButtonClass} disabled={normalizedCurrent >= normalizedTotal} onClick={() => onPageChange(normalizedCurrent + 1)}>
+      下一页<ChevronRight size={15}/>
+    </button>
+  </nav>
+}
 
 export function ReadinessIcon({ state }: { state: 'ready' | 'missing' | 'error' }) { return state === 'ready' ? <CheckCircle2 className="text-emerald-600 dark:text-emerald-300" size={18}/> : state === 'error' ? <ShieldAlert className="text-rose-600 dark:text-rose-300" size={18}/> : <CircleDashed className="text-amber-600 dark:text-amber-300" size={18}/> }

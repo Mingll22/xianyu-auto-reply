@@ -282,28 +282,14 @@ function RunFailure({
   return (
     <section
       role="alert"
-      className="border-l-4 border-rose-500 bg-rose-50 px-4 py-3 text-sm text-rose-950 dark:bg-rose-950/20 dark:text-rose-100"
+      className="grid min-h-[132px] grid-cols-[minmax(0,1fr)_auto] items-stretch gap-5 border-l-4 border-rose-500 bg-[linear-gradient(120deg,rgba(255,241,242,.98),rgba(255,255,255,.96))] px-5 py-4 text-sm text-rose-950 dark:bg-rose-950/20 dark:text-rose-100"
     >
-      <p className="font-semibold">{error?.message || "本次运行未生成回答"}</p>
-      <p className="mt-1 leading-6 opacity-90">
-        {error?.safe_detail || "运行在生成最终回答前结束。"}
-      </p>
-      <p className="mt-1 text-xs opacity-75">
-        {error?.action} ·{" "}
-        <span className="font-mono">
-          {error?.code || run.error_code || "agent_run_failed"}
-        </span>
-      </p>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {onOpenFailure && (
-          <button
-            type="button"
-            className={agentSecondaryButtonClass}
-            onClick={onOpenFailure}
-          >
-            查看失败 Step
-          </button>
-        )}
+      <div className="min-w-0 self-center">
+        <div className="flex items-center gap-2"><span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-rose-700">Failed</span><p className="font-semibold">{error?.message || "本次运行未生成回答"}</p></div>
+        <p className="mt-2 leading-6 opacity-90">{error?.safe_detail || "运行在生成最终回答前结束。"}</p>
+        <p className="mt-2 inline-flex rounded-lg bg-white/75 px-2.5 py-1.5 text-xs opacity-75 shadow-sm dark:bg-slate-950/25">{error?.action} · <span className="ml-1 font-mono">{error?.code || run.error_code || "agent_run_failed"}</span></p>
+      </div>
+      <div className="flex min-w-[136px] flex-col items-stretch justify-center gap-2 border-l border-rose-200/70 pl-5">
         {error?.retryable && (
           <button
             type="button"
@@ -326,6 +312,11 @@ function RunFailure({
             onClick={() => onNavigate(configTarget)}
           >
             前往相关配置
+          </button>
+        )}
+        {onOpenFailure && (
+          <button type="button" className="inline-flex items-center gap-2 rounded-lg bg-rose-700 px-3 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-800 focus:outline-none focus:ring-2 focus:ring-rose-500/40" onClick={onOpenFailure}>
+            查看失败 Step
           </button>
         )}
       </div>
