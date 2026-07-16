@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   Clipboard,
   ExternalLink,
   FilterX,
-  ImageOff,
   PanelLeftClose,
+  PanelLeftOpen,
+  PackageSearch,
   Search,
   SlidersHorizontal,
   X,
@@ -28,6 +28,7 @@ import {
 import { getApiErrorMessage } from "@/utils/apiError";
 import {
   AgentPageHeader,
+  AgentPagination,
   AgentPageShell,
   AgentSectionCard,
   AgentStatusTag,
@@ -38,7 +39,7 @@ import {
   agentSecondaryButtonClass,
 } from "./AgentPageLayout";
 
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 50;
 const text = (value: string | null | undefined) => value?.trim() || "未提供";
 const stockLabel = (value: ProductCatalogItem["availability_state"]) =>
   value === "in_stock"
@@ -82,7 +83,7 @@ export function ProductCatalogPage() {
       brand: searchParams.get("brand") || "",
       usercode: searchParams.get("usercode") || "",
       fullname: searchParams.get("fullname") || "",
-      category_typeid: searchParams.get("category_typeid") || "",
+      category_typeid: searchParams.get("category_typeid") || "00000",
       include_children: searchParams.get("include_children") !== "false",
       only_in_stock: searchParams.get("only_in_stock") === "true",
       only_updated: searchParams.get("only_updated") === "true",
@@ -112,6 +113,7 @@ export function ProductCatalogPage() {
         !(key === "limit" && value === PAGE_SIZE) &&
         !(key === "offset" && value === 0) &&
         !(key === "sort" && value === "-updated_at")
+        && !(key === "category_typeid" && value === "00000")
       )
         params.set(key, String(value));
     });
@@ -156,20 +158,25 @@ export function ProductCatalogPage() {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [load]);
+  const categoryRoots = useMemo(
+    () => categories.flatMap((row) =>
+      row.category_id === "00000" || row.category_name === "全部分类"
+        ? row.children || []
+        : [row],
+    ),
+    [categories],
+  );
   const categoryRows = useMemo(
-    () => flattenCategories(categories,expandedCategories,Boolean(categoryQuery.trim())),
-    [categories,expandedCategories,categoryQuery],
+    () => flattenCategories(categoryRoots,expandedCategories,Boolean(categoryQuery.trim())),
+    [categoryRoots,expandedCategories,categoryQuery],
   );
   const visibleCategories = useMemo(
     () =>
-      categoryRows.filter(
-        (row) =>
-          !categoryQuery.trim() ||
-          row.category_name
-            .toLowerCase()
-            .includes(categoryQuery.trim().toLowerCase()) ||
-          row.category_id.includes(categoryQuery.trim()),
-      ),
+      categoryRows.filter((row) => {
+        if (row.category_id === "00000" || row.category_name === "全部分类") return false;
+        const query = categoryQuery.trim().toLowerCase();
+        return !query || row.category_name.toLowerCase().includes(query) || row.category_id.includes(query);
+      }),
     [categoryQuery, categoryRows],
   );
   const quickBrands = useMemo(
@@ -200,7 +207,8 @@ export function ProductCatalogPage() {
   const totalPages = Math.max(1, Math.ceil((page?.total || 0) / PAGE_SIZE));
 
   return (
-    <AgentPageShell>
+    <AgentPageShell workspace>
+      <div className="flex h-full min-h-0 flex-col gap-4">
       <AgentPageHeader
         eyebrow="商品能力"
         title="商品查询"
@@ -234,74 +242,57 @@ export function ProductCatalogPage() {
         />
       )}
       <div
-        className={`grid min-h-[620px] gap-4 ${categoryCollapsed ? "grid-cols-[44px_minmax(0,1fr)]" : "grid-cols-[260px_minmax(0,1fr)]"}`}
+        className={`grid min-h-0 flex-1 gap-4 ${categoryCollapsed ? "grid-cols-1" : "grid-cols-[280px_minmax(0,1fr)]"}`}
       >
+        {!categoryCollapsed && (
         <aside
-          className="sticky top-0 h-[calc(100vh-190px)] overflow-hidden rounded-[9px] border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"
+          className="h-full min-h-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900"
           aria-label="商品分类树"
         >
-          <div className="flex items-center justify-between border-b border-slate-200 p-2">
-            <strong className={categoryCollapsed ? "sr-only" : "text-sm"}>
-              商品分类
-            </strong>
+          <div className="flex h-[58px] items-center gap-2 border-b border-slate-200 bg-slate-50/80 px-3 dark:border-slate-700 dark:bg-slate-900">
+            <strong className="shrink-0 text-sm text-slate-900 dark:text-white">商品分类</strong>
+            <label className="relative min-w-0 flex-1">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={13}/>
+              <input id="agent-category-search" name="category_search" aria-label="搜索分类" className="h-8 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2 text-xs outline-none transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/10 dark:border-slate-600 dark:bg-slate-950" value={categoryQuery} onChange={(event)=>setCategoryQuery(event.target.value)} placeholder="搜索"/>
+            </label>
             <button
               type="button"
-              className="rounded p-1.5 hover:bg-slate-100"
-              onClick={() => setCategoryCollapsed((value) => !value)}
-              aria-label={categoryCollapsed ? "展开分类树" : "折叠分类树"}
-              aria-expanded={!categoryCollapsed}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 shadow-sm transition hover:border-slate-300 hover:text-slate-900"
+              onClick={() => setCategoryCollapsed(true)}
+              aria-label="折叠分类树"
+              aria-expanded="true"
             >
-              <PanelLeftClose
-                className={categoryCollapsed ? "rotate-180" : ""}
-                size={16}
-              />
+              <PanelLeftClose size={15}/>
             </button>
           </div>
-          {!categoryCollapsed && (
-            <>
-              <div className="relative p-2">
-                <Search
-                  className="absolute left-5 top-1/2 -translate-y-1/2 text-slate-400"
-                  size={14}
-                />
-                <input
-                  id="agent-category-search"
-                  name="category_search"
-                  aria-label="搜索分类"
-                  className={`${agentFieldClass} mt-0 py-1.5 pl-8 text-xs`}
-                  value={categoryQuery}
-                  onChange={(event) => setCategoryQuery(event.target.value)}
-                  placeholder="搜索分类"
-                />
-              </div>
-              <div className="h-[calc(100%-92px)] overflow-y-auto px-2 pb-3">
+              <div className="h-[calc(100%-58px)] overflow-y-auto px-2 py-2">
                 <button
                   type="button"
-                  className={`w-full rounded px-2 py-2 text-left text-sm ${!filters.category_typeid ? "bg-emerald-50 font-semibold text-emerald-800" : "hover:bg-slate-50"}`}
-                  onClick={() => update({ category_typeid: "" })}
+                  className={`mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs ${filters.category_typeid === "00000" ? "bg-emerald-50 font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-100" : "text-slate-700 hover:bg-slate-50"}`}
+                  onClick={() => update({ category_typeid: "00000" })}
                 >
-                  全部分类
+                  <span>全部分类</span><span className="rounded bg-white/70 px-1.5 py-0.5 text-[10px] text-slate-500">{page?.total ?? 0}</span>
                 </button>
                 {visibleCategories.map((row) => (
                   <div
                     key={row.category_id}
-                    className={`flex w-full items-center rounded text-sm ${filters.category_typeid === row.category_id ? "bg-emerald-50 font-semibold text-emerald-800" : "hover:bg-slate-50"}`}
+                    className={`flex w-full items-center rounded-lg text-xs ${filters.category_typeid === row.category_id ? "bg-emerald-50 font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-100" : "text-slate-700 hover:bg-slate-50"}`}
                     style={{
                       paddingLeft: `${8 + Math.min(row.depth, 5) * 14}px`,
                     }}
                   >
                     {row.children?.length ? <button type="button" className="p-1" aria-label={`${expandedCategories.has(row.category_id)?'折叠':'展开'} ${row.category_name}`} onClick={()=>setExpandedCategories((current)=>{const next=new Set(current);if(next.has(row.category_id))next.delete(row.category_id);else next.add(row.category_id);return next})}><ChevronRight className={expandedCategories.has(row.category_id)?'rotate-90':''} size={13}/></button>:<span className="w-[21px]"/>}
-                    <button type="button" className="flex min-w-0 flex-1 items-center justify-between py-1.5 pr-2 text-left" onClick={() => update({ category_typeid: row.category_id })}><span className="truncate">{row.category_name}</span><span className="text-[10px] text-slate-400">{row.child_count}</span></button>
+                    <button type="button" className="flex min-w-0 flex-1 items-center justify-between py-2 pr-2 text-left" onClick={() => update({ category_typeid: row.category_id })}><span className="truncate">{row.category_name}</span><span className="ml-2 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-500" title={`当前分类及全部子分类共 ${row.subtree_product_count} 件商品`}>{row.subtree_product_count}</span></button>
                   </div>
                 ))}
               </div>
-            </>
-          )}
         </aside>
-        <div className="min-w-0 space-y-0">
-          <AgentSectionCard className="rounded-b-none border-b-0 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[280px] flex-1">
+        )}
+        <div className="flex min-h-0 min-w-0 flex-col">
+          <AgentSectionCard className="shrink-0 rounded-b-none border-b-0 p-3">
+            <div className="flex flex-nowrap items-center gap-2 overflow-x-auto pb-1">
+              {categoryCollapsed && <button type="button" className="inline-flex h-10 shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800" onClick={()=>setCategoryCollapsed(false)} aria-label="展开分类树" aria-expanded="false"><PanelLeftOpen size={15}/>商品分类</button>}
+              <div className="relative min-w-[360px] flex-1">
                 <Search
                   className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
                   size={16}
@@ -324,31 +315,21 @@ export function ProductCatalogPage() {
                 <Search size={15} />
                 搜索
               </button>
-              <label className="flex items-center gap-2 px-2 text-sm">
+              <label className={`flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-3 text-sm font-medium shadow-sm transition ${filters.only_in_stock?'border-emerald-300 bg-emerald-50 text-emerald-800':'border-slate-200 bg-white text-slate-700 hover:border-slate-300'}`}>
                 <input
                   id="agent-only-in-stock"
                   name="only_in_stock"
                   type="checkbox"
+                  className="sr-only"
                   checked={Boolean(filters.only_in_stock)}
                   onChange={(event) =>
                     update({ only_in_stock: event.target.checked })
                   }
                 />
+                <span className={`flex h-4 w-4 items-center justify-center rounded border ${filters.only_in_stock?'border-emerald-600 bg-emerald-600 text-white':'border-slate-300 bg-white'}`}>{filters.only_in_stock&&<Check size={11}/>}</span>
                 仅有库存
               </label>
-              <select
-                id="agent-product-sort"
-                name="sort"
-                aria-label="排序"
-                className={`${agentFieldClass} mt-0 w-36`}
-                value={String(filters.sort || "-updated_at")}
-                onChange={(event) => update({ sort: event.target.value })}
-              >
-                <option value="-updated_at">最近更新</option>
-                <option value="updated_at">最早更新</option>
-                <option value="fullname">名称升序</option>
-                <option value="-fullname">名称降序</option>
-              </select>
+              <label className="flex h-10 shrink-0 items-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-sm font-medium text-slate-700"><span className="border-r border-slate-200 px-3 text-xs text-slate-500">排序</span><select id="agent-product-sort" name="sort" aria-label="排序" className="h-full border-0 bg-transparent px-3 font-semibold outline-none" value={String(filters.sort || "-updated_at")} onChange={(event) => update({ sort: event.target.value })}><option value="-updated_at">最新更新</option><option value="updated_at">最早更新</option><option value="fullname">名称升序</option><option value="-fullname">名称降序</option></select></label>
               <button
                 type="button"
                 className={agentSecondaryButtonClass}
@@ -455,21 +436,23 @@ export function ProductCatalogPage() {
               </div>
             )}
           </AgentSectionCard>
-          <AgentSectionCard className="overflow-hidden rounded-t-none p-0">
+          <AgentSectionCard className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-none p-0">
             {page?.items.length ? (
-              <div>
-                <table className="w-full min-w-[840px] text-sm">
-                  <thead className="bg-slate-50 text-left text-xs text-slate-500 dark:bg-slate-950/35 dark:text-slate-300">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full min-w-[1180px] table-fixed text-[12px]">
+                  <thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500 shadow-[0_1px_0_rgba(148,163,184,.25)] dark:bg-slate-950 dark:text-slate-300">
                     <tr>
                       {[
-                        "商品",
+                        "商品名称",
                         "SKU",
-                        "分类",
+                        "分类 / 品牌",
+                        "单位",
                         "库存",
+                        "批发价格",
                         "更新时间",
                         "操作",
-                      ].map((label) => (
-                        <th className="px-5 py-3 font-semibold" key={label}>
+                      ].map((label,index) => (
+                        <th className={`px-3 py-2.5 font-semibold ${index===0?'w-[28%]':index===1?'w-[12%]':index===2?'w-[17%]':index===3?'w-[6%]':index===4?'w-[7%]':index===5?'w-[9%]':index===6?'w-[11%]':'w-[10%]'}`} key={label}>
                           {label}
                         </th>
                       ))}
@@ -478,61 +461,52 @@ export function ProductCatalogPage() {
                   <tbody>
                     {page.items.map((item) => (
                       <tr
-                        className="border-t border-slate-100 dark:border-slate-700"
+                        className="border-t border-slate-100 transition hover:bg-emerald-50/30 dark:border-slate-700 dark:hover:bg-emerald-950/10"
                         key={item.product_id}
                       >
-                        <td className="px-5 py-4">
-                          <div className="flex items-center gap-3">
-                            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-100 text-slate-400 dark:bg-slate-800">
-                              {item.image_available ? (
-                                <Check size={16} />
-                              ) : (
-                                <ImageOff size={16} />
-                              )}
-                            </div>
-                            <div className="max-w-[360px]">
-                              <p className="font-semibold">{item.display_name || item.title}</p>
-                              <p className="mt-1 truncate font-mono text-[11px] text-slate-400">
+                        <td className="px-3 py-2.5">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700"><PackageSearch size={14}/></span>
+                            <div className="min-w-0">
+                              <p className="truncate font-semibold text-slate-900" title={item.display_name || item.title}>{item.display_name || item.title}</p>
+                              <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
                                 {item.product_id}
                               </p>
                             </div>
                           </div>
                         </td>
-                        <td className="px-5 py-4 font-mono text-xs">
+                        <td className="truncate px-3 py-2.5 font-mono text-[11px]" title={text(item.sku)}>
                           {text(item.sku)}
                         </td>
-                        <td className="max-w-[220px] px-5 py-4">
-                          <p className="truncate">{text(item.category_name)}</p>
-                          <p className="mt-1 truncate text-xs text-slate-500 dark:text-slate-300">
-                            {text(item.category_path)}
-                          </p>
+                        <td className="px-3 py-2.5">
+                          <p className="truncate font-medium text-slate-800" title={text(item.category_name)}>{text(item.category_name)}</p>
+                          <p className="mt-0.5 truncate text-[10px] text-slate-400">{item.brand || "品牌未提供"}</p>
                         </td>
-                        <td className="px-5 py-4">
-                          <AgentStatusTag value={item.availability_state} />
-                          <p className="mt-1 text-xs text-slate-500 dark:text-slate-300">
-                            {stockLabel(item.availability_state)}
-                          </p>
+                        <td className="px-3 py-2.5 text-slate-600">{item.unit || "—"}</td>
+                        <td className="px-3 py-2.5">
+                          <strong className={`inline-flex min-w-10 justify-center rounded-md px-2 py-1 tabular-nums ${item.stock_quantity&&item.stock_quantity>0?'bg-emerald-50 text-emerald-800':'bg-slate-100 text-slate-500'}`}>{item.stock_quantity == null ? "—" : Number.isInteger(item.stock_quantity)?item.stock_quantity:item.stock_quantity.toFixed(2)}</strong>
                         </td>
-                        <td className="px-5 py-4 text-xs">
+                        <td className="px-3 py-2.5 font-semibold tabular-nums text-slate-900">{item.wholesale_price_yuan == null ? "—" : `¥${item.wholesale_price_yuan}`}</td>
+                        <td className="px-3 py-2.5 text-[11px] text-slate-500">
                           {item.updated_at
                             ? new Date(item.updated_at).toLocaleString()
                             : "未提供"}
                         </td>
-                        <td className="px-5 py-4">
-                          <div className="flex gap-3">
+                        <td className="px-3 py-2.5">
+                          <div className="flex items-center gap-1.5 whitespace-nowrap">
                             <button
                               type="button"
-                              className="font-semibold text-emerald-700 dark:text-emerald-300"
+                              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 shadow-sm hover:border-emerald-300 hover:text-emerald-700"
                               onClick={() => void openDetail(item.product_id)}
                             >
                               详情
                             </button>
                             <button
                               type="button"
-                              className="font-semibold text-sky-700 dark:text-sky-300"
+                              className="rounded-md border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-100"
                               onClick={() => askInDebug(item)}
                             >
-                              在调试台询问
+                              调试询问
                             </button>
                           </div>
                         </td>
@@ -543,7 +517,7 @@ export function ProductCatalogPage() {
               </div>
             ) : (
               !loading && (
-                <div className="p-6">
+                <div className="min-h-0 flex-1 p-6">
                   <CompactEmpty
                     title="没有匹配商品"
                     description="调整关键词、分类或库存筛选；不会用虚构商品补全结果。"
@@ -551,53 +525,15 @@ export function ProductCatalogPage() {
                 </div>
               )
             )}
-            <div className="flex items-center justify-between border-t border-slate-200 px-5 py-4 dark:border-slate-700">
+            <div className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-white px-5 py-3 dark:border-slate-700 dark:bg-slate-900">
               <span className="text-xs text-slate-500 dark:text-slate-300">
                 共 {page?.total ?? 0} 条 · 第 {Math.floor(Number(filters.offset || 0) / PAGE_SIZE) + 1} / {Math.max(1,Math.ceil((page?.total||0)/PAGE_SIZE))} 页
               </span>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  className={agentSecondaryButtonClass}
-                  disabled={!filters.offset}
-                  onClick={() =>
-                    update(
-                      {
-                        offset: Math.max(
-                          0,
-                          Number(filters.offset || 0) - PAGE_SIZE,
-                        ),
-                      },
-                      false,
-                    )
-                  }
-                >
-                  <ChevronLeft size={15} />
-                  上一页
-                </button>
-                {currentPage > 2 && <button type="button" className={agentSecondaryButtonClass} onClick={()=>update({offset:0},false)}>1</button>}
-                {currentPage > 3 && <span className="px-1 py-2 text-slate-400">…</span>}
-                <span className="rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white">{currentPage}</span>
-                {currentPage < totalPages - 2 && <span className="px-1 py-2 text-slate-400">…</span>}
-                {currentPage < totalPages - 1 && <button type="button" className={agentSecondaryButtonClass} onClick={()=>update({offset:(totalPages-1)*PAGE_SIZE},false)}>{totalPages}</button>}
-                <button
-                  type="button"
-                  className={agentSecondaryButtonClass}
-                  disabled={!page?.has_more}
-                  onClick={() =>
-                    update(
-                      { offset: Number(filters.offset || 0) + PAGE_SIZE },
-                      false,
-                    )
-                  }
-                >
-                  下一页
-                  <ChevronRight size={15} />
-                </button>
-              </div>
+              <AgentPagination currentPage={currentPage} totalPages={totalPages} onPageChange={(nextPage)=>update({offset:(nextPage-1)*PAGE_SIZE},false)}/>
             </div>
           </AgentSectionCard>
         </div>
+      </div>
       </div>
       {detail && (
         <div

@@ -15,6 +15,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
@@ -36,9 +37,12 @@ from common.services.product_intelligence_service import ProductIntelligenceErro
 SAFE_PRODUCT_FIELDS = frozenset({
     "product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id",
     "category_name", "category_path", "primary_category", "secondary_category", "specification", "description", "image_available",
-    "availability_state", "updated_at",
+    "availability_state", "updated_at", "stock_quantity", "unit",
 })
-SAFE_CATEGORY_FIELDS = frozenset({"category_id", "name", "path", "parent_id", "level"})
+SAFE_CATEGORY_FIELDS = frozenset({
+    "category_id", "name", "path", "parent_id", "level",
+    "direct_product_count", "subtree_product_count",
+})
 PROTECTED_PRICE_FIELDS = frozenset({"recprice", "costprice", "dprecprice", "preprice"})
 LEGACY_PROTECTED_PRICE_FIELDS = frozenset({"cost_price"})
 FORBIDDEN_FIELD_MARKERS = ("price", "cost", "profit", "margin", "supplier", "raw", "cookie", "token", "secret", "remark")
@@ -317,6 +321,19 @@ def _availability(value: Any) -> str:
     return "unknown"
 
 
+def _admin_money(value: Any) -> str | None:
+    """Format one explicitly approved owner-admin price without leaking raw data."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or amount <= 0 or amount > Decimal("9999999999.99"):
+        return None
+    return f"{amount.quantize(Decimal('0.01')):.2f}"
+
+
 class ProductSourceRouter:
     def __init__(self, session: AsyncSession, platform_user_id: int):
         self.session = session
@@ -419,6 +436,11 @@ class ProductSourceRouter:
                 return None
             seen += 1
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
+            # Count fields were added after the first source mapping version.
+            # Reading the canonical upstream names keeps existing owner-scoped
+            # sources compatible while explicit mappings still take priority.
+            direct_count = data.get("direct_product_count", entry.get("direct_product_count"))
+            subtree_count = data.get("subtree_product_count", entry.get("subtree_product_count"))
             category_id = _safe_text(data.get("category_id"), limit=64)
             name = _safe_text(data.get("name"), limit=200)
             if not category_id or not name:
@@ -432,6 +454,8 @@ class ProductSourceRouter:
                     path=_safe_text(data.get("path"), limit=500),
                     parent_id=_safe_text(data.get("parent_id"), limit=64),
                     level=int(data["level"]) if data.get("level") is not None else depth,
+                    direct_product_count=int(direct_count) if direct_count is not None else None,
+                    subtree_product_count=int(subtree_count) if subtree_count is not None else None,
                     children=children,
                 )
             except (TypeError, ValueError):
@@ -460,6 +484,34 @@ class ProductSourceRouter:
             rows = await self._products_from("search", raw, payload.limit)
         _, mappings = validate_source_mapping((self.source or await self.resolve()).parameter_mapping_json, (self.source or await self.resolve()).response_mapping_json)
         mapping = mappings["search"]
+        source = self.source or await self.resolve()
+        protected_mapping = validate_protected_price_mapping(
+            getattr(source, "protected_price_mapping_json", {}) or {}
+        )
+        raw_entries = _walk_path(raw, mapping["items_path"])
+        admin_meta: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_entries, list):
+            fields = mapping["fields"]
+            product_id_path = fields.get("product_id", "")
+            quantity_path = fields.get("stock_quantity") or fields.get("availability_state", "")
+            # Existing live-source rows predate the explicit unit mapping.
+            unit_path = fields.get("unit") or "ptypeunit"
+            wholesale_path = protected_mapping.get("preprice", "")
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                product_id = _safe_text(_walk_path(entry, product_id_path), limit=64)
+                raw_quantity = _walk_path(entry, quantity_path) if quantity_path else None
+                stock_quantity = None
+                if isinstance(raw_quantity, (int, float)) and not isinstance(raw_quantity, bool) and raw_quantity >= 0:
+                    stock_quantity = float(raw_quantity)
+                if product_id:
+                    admin_meta[product_id] = {
+                        "stock_quantity": stock_quantity,
+                        "unit": _safe_text(_walk_path(entry, unit_path), limit=40) if unit_path else None,
+                        # This value is scoped to the owner-admin catalog response only.
+                        "wholesale_price_yuan": _admin_money(_walk_path(entry, wholesale_path)) if wholesale_path else None,
+                    }
         total = _walk_path(raw, mapping.get("total_path", "total"))
         returned_limit = _walk_path(raw, mapping.get("limit_path", "limit"))
         returned_offset = _walk_path(raw, mapping.get("offset_path", "offset"))
@@ -480,6 +532,9 @@ class ProductSourceRouter:
                 "updated_at": row.updated_at,
                 "specification": row.specification,
                 "description": row.description,
+                "stock_quantity": admin_meta.get(row.product_id, {}).get("stock_quantity"),
+                "unit": admin_meta.get(row.product_id, {}).get("unit"),
+                "wholesale_price_yuan": admin_meta.get(row.product_id, {}).get("wholesale_price_yuan"),
             }
             for row in rows
         ]
@@ -572,7 +627,10 @@ class ProductSourceRouter:
             data["image_available"] = bool(data.get("image_available"))
             data["availability_state"] = _availability(data.get("availability_state"))
             try:
-                result.append(InternalProductFacts.model_validate(data))
+                result.append(InternalProductFacts.model_validate({
+                    key: value for key, value in data.items()
+                    if key in InternalProductFacts.model_fields
+                }))
             except Exception:
                 raise ProductSourceError("source_schema_invalid")
         return result

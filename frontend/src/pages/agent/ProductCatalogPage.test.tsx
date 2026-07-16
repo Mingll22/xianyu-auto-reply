@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
+import { AgentPagination } from './AgentPageLayout'
 import { ProductCatalogPage } from './ProductCatalogPage'
 
 describe('ProductCatalogPage safe native catalog surface', () => {
@@ -18,5 +19,15 @@ describe('ProductCatalogPage safe native catalog surface', () => {
     expect(markup).not.toContain('<iframe')
     expect(markup).not.toContain('<pre')
     expect(markup).not.toContain('成本价')
+  })
+
+  it('keeps the current page inside a four-page window', () => {
+    const markup = renderToStaticMarkup(
+      <AgentPagination currentPage={1} totalPages={24} onPageChange={() => undefined} />,
+    )
+    expect(markup).toMatch(/aria-current="page"[^>]*>1<\/button>/)
+    for (const page of ['1', '2', '3', '4', '24']) {
+      expect(markup).toContain(`>${page}</button>`)
+    }
   })
 })

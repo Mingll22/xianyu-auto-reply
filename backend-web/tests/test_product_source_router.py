@@ -81,7 +81,7 @@ def _live_source():
         response_mapping_json={
             "categories": {
                 "items_path": "items", "children_path": "children",
-                "fields": {"category_id": "typeid", "name": "text", "path": "path", "parent_id": "partypeid", "level": "level"},
+                "fields": {"category_id": "typeid", "name": "text", "path": "path", "parent_id": "partypeid", "level": "level", "direct_product_count": "direct_product_count", "subtree_product_count": "subtree_product_count"},
             },
             "search": {
                 "items_path": "items", "total_path": "total", "limit_path": "limit",
@@ -90,6 +90,7 @@ def _live_source():
                     "product_id": "id", "title": "fullname", "brand": "brandname",
                     "sku": "usercode", "model_or_sku": "usercode", "category_id": "typeid",
                     "category_path": "matched_category_path_display", "availability_state": "qty",
+                    "stock_quantity": "qty", "unit": "ptypeunit",
                     "specification": "standard", "image_available": "pic_url",
                     "updated_at": "modifiedtime_iso",
                 },
@@ -104,11 +105,12 @@ def _live_source():
                 },
             },
         },
+        protected_price_mapping_json={"recprice": "recprice", "costprice": "costprice", "dprecprice": "dprecprice", "preprice": "preprice"},
     )
 
 
 @pytest.mark.asyncio
-async def test_live_inventory_mapping_is_shared_price_free_and_paginated(monkeypatch):
+async def test_live_inventory_mapping_has_owner_admin_wholesale_but_model_stays_price_free(monkeypatch):
     router = ProductSourceRouter(SimpleNamespace(), 7)
     router.source = _live_source()
     raw = {
@@ -116,8 +118,8 @@ async def test_live_inventory_mapping_is_shared_price_free_and_paginated(monkeyp
         "items": [{
             "id": "p-1", "fullname": "Wilson Clash V3 原价2180", "brandname": "",
             "usercode": "SKU-1", "typeid": "cat-1", "matched_category_path_display": ["球拍", "网球拍"],
-            "qty": 3, "standard": "", "comment": "", "pic_url": "", "modifiedtime_iso": "2026-07-01T00:00:00Z",
-            "recprice": 100, "costprice": 80, "raw_json": "secret upstream",
+            "qty": 3, "ptypeunit": "支", "standard": "", "comment": "", "pic_url": "", "modifiedtime_iso": "2026-07-01T00:00:00Z",
+            "recprice": 100, "costprice": 80, "preprice": "128.5", "raw_json": "secret upstream",
         }],
     }
 
@@ -133,8 +135,15 @@ async def test_live_inventory_mapping_is_shared_price_free_and_paginated(monkeyp
     assert page.items[0].sku == "SKU-1"
     assert page.items[0].category_path == "球拍 / 网球拍"
     assert page.items[0].availability_state == "in_stock"
+    assert page.items[0].stock_quantity == 3
+    assert page.items[0].unit == "支"
+    assert page.items[0].wholesale_price_yuan == "128.50"
     payload = page.model_dump()
     assert "recprice" not in str(payload) and "costprice" not in str(payload) and "raw_json" not in str(payload)
+    model_rows, _ = await router.search_page(ProductSearchInput(query="Clash", only_in_stock=True, limit=10))
+    assert "stock_quantity" not in model_rows[0].model_dump()
+    assert "unit" not in model_rows[0].model_dump()
+    assert "wholesale_price_yuan" not in model_rows[0].model_dump()
 
 
 @pytest.mark.asyncio
@@ -166,9 +175,12 @@ async def test_live_category_tree_preserves_children_without_raw_fields(monkeypa
 
     async def request(capability, values):
         assert capability == "categories"
-        return {"items": [{"typeid": "root", "text": "全部分类", "path": "全部分类", "level": 1, "children": [{"typeid": "tennis", "text": "网球拍", "path": "球拍/网球拍", "partypeid": "root", "level": 2, "children": []}], "raw_json": "hidden"}]}, 200, 5
+        return {"items": [{"typeid": "root", "text": "全部分类", "path": "全部分类", "level": 1, "direct_product_count": 4, "subtree_product_count": 37, "children": [{"typeid": "tennis", "text": "网球拍", "path": "球拍/网球拍", "partypeid": "root", "level": 2, "direct_product_count": 6, "subtree_product_count": 12, "children": []}], "raw_json": "hidden"}]}, 200, 5
 
     monkeypatch.setattr(router, "_request", request)
     rows = await router.category_tree()
     assert rows[0].children[0].name == "网球拍"
     assert rows[0].children[0].parent_id == "root"
+    assert rows[0].direct_product_count == 4
+    assert rows[0].subtree_product_count == 37
+    assert rows[0].children[0].subtree_product_count == 12

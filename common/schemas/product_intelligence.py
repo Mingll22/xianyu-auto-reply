@@ -156,7 +156,11 @@ class ProductSearchResponse(StrictModel):
 
 
 class AdminSafeProduct(ModelSafeProductDetail):
-    """Admin catalog projection; still excludes prices, quantities and URLs."""
+    """Owner-admin catalog projection; never enters model or Debug tool DTOs."""
+
+    stock_quantity: float | None = Field(default=None, ge=0)
+    unit: str | None = Field(default=None, max_length=40)
+    wholesale_price_yuan: str | None = Field(default=None, pattern=r"^\d+(?:\.\d{2})?$")
 
 
 class AdminSafeProductPage(StrictModel):

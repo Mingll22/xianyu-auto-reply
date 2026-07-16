@@ -293,6 +293,12 @@ def _category_dict(row) -> dict:
         "path": row.path,
         "level": row.level,
         "child_count": len(row.children),
+        "direct_product_count": row.direct_product_count or 0,
+        "subtree_product_count": (
+            row.subtree_product_count
+            if row.subtree_product_count is not None
+            else (row.direct_product_count or 0)
+        ),
         "children": [_category_dict(child) for child in row.children],
     }
 
@@ -347,7 +353,7 @@ async def product_catalog_products(
     only_updated: bool = False,
     updated_after: str | None = Query(None, max_length=100),
     sort: str | None = Query(None, max_length=64),
-    limit: int = Query(20, ge=20, le=20),
+    limit: int = Query(50, ge=20, le=50),
     offset: int = Query(0, ge=0, le=100_000),
     current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
