@@ -12,16 +12,16 @@ describe('Agent Sidebar information architecture', () => {
     expect(agentGroup && isNavGroup(agentGroup)).toBe(true)
     if (!agentGroup || !isNavGroup(agentGroup)) throw new Error('Agent navigation group is missing')
     expect(agentGroup.children.map(item => item.section)).toEqual([
-      '总览', '配置', '配置', '配置', '商品能力', '商品能力', '配置', '运行验证', '运行验证', '运行验证',
+      '总览', '配置', '配置', '配置', '配置', '商品能力', '商品能力', '运行验证', '运行验证', '运行验证',
     ])
     expect(agentGroup.children.map(item => item.path)).toEqual([
       '/admin/agent/overview',
       '/admin/agent/model',
       '/admin/agent/reply-policy',
       '/admin/agent/safety',
+      '/admin/agent/pricing',
       '/admin/agent/product-sources',
       '/admin/agent/products',
-      '/admin/agent/pricing',
       '/admin/agent/debug',
       '/admin/agent/conversations',
       '/admin/agent/runs',

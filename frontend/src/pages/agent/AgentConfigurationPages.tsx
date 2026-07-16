@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import {
   AlertCircle,
   ArrowRight,
+  BadgeCheck,
   CheckCircle2,
+  ChevronDown,
+  CircleDollarSign,
   Loader2,
   RefreshCw,
   Save,
   ShieldCheck,
+  Truck,
+  Undo2,
 } from "lucide-react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import {
@@ -301,7 +307,8 @@ export function AgentReplyPolicyPage() {
     }
   };
   return (
-    <AgentPageShell>
+    <AgentPageShell workspace>
+      <div className="flex h-full min-h-0 flex-col gap-4">
       <AgentPageHeader
         eyebrow="配置"
         title="回复策略"
@@ -314,8 +321,8 @@ export function AgentReplyPolicyPage() {
           code="agent_policy_load_failed"
         />
       )}
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_390px]">
-        <AgentSectionCard>
+      <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(420px,1fr)]">
+        <AgentSectionCard className="flex min-h-0 flex-col">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-1.5">
               <h2 className="font-semibold">业务规则系统指令</h2>
@@ -329,7 +336,7 @@ export function AgentReplyPolicyPage() {
             id="agent-business-rules"
             name="business_rules_system_instruction"
             aria-label="业务规则系统指令"
-            className={`${agentFieldClass} mt-4 min-h-[480px] resize-y leading-6`}
+            className={`${agentFieldClass} mt-4 min-h-[360px] flex-1 resize-none leading-6`}
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
           />
@@ -358,8 +365,8 @@ export function AgentReplyPolicyPage() {
             </button>
           </div>
         </AgentSectionCard>
-        <div className="space-y-4">
-          <AgentSectionCard>
+        <div className="grid min-h-0 min-w-0 gap-4 xl:grid-rows-[minmax(170px,1fr)_minmax(0,2fr)]">
+          <AgentSectionCard className="min-h-0 overflow-auto">
             <h2 className="font-semibold">运行行为</h2>
             <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-5 gap-y-3 text-sm">
               <dt className="text-slate-500">Agent 状态</dt>
@@ -404,28 +411,29 @@ export function AgentReplyPolicyPage() {
               </dd>
             </dl>
           </AgentSectionCard>
-          <AgentSectionCard>
-            <h2 className="font-semibold">工具调用权限</h2>
+          <AgentSectionCard className="flex min-h-0 flex-col overflow-hidden p-0">
+            <div className="shrink-0 border-b border-slate-200 px-5 py-4 dark:border-slate-700"><div className="flex items-center justify-between gap-3"><h2 className="font-semibold">工具调用权限</h2><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-500">{groups.reduce((sum,group)=>sum+group.tools.length,0)} 个工具</span></div></div>
             {groups.length === 0 ? (
-              <p className="mt-3 text-sm text-amber-700">
+              <p className="m-5 text-sm text-amber-700">
                 尚无已迁移的数据源工具组。
               </p>
             ) : (
-              groups.map((group) => (
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">{groups.map((group) => (
                 <ToolGroupPermission
                   key={group.id}
                   group={group}
                   saving={permissionSaving === group.id}
                   onSave={savePermission}
                 />
-              ))
+              ))}</div>
             )}
           </AgentSectionCard>
         </div>
       </div>
       {message && (
-        <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>
+        <p className="shrink-0 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm text-slate-600 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">{message}</p>
       )}
+      </div>
     </AgentPageShell>
   );
 }
@@ -445,40 +453,30 @@ function ToolGroupPermission({
 }) {
   const [allowAll, setAllowAll] = useState(group.allow_all);
   const [overrides, setOverrides] = useState(group.tool_overrides);
+  const [expanded, setExpanded] = useState(true);
   useEffect(() => {
     setAllowAll(group.allow_all);
     setOverrides(group.tool_overrides);
   }, [group]);
   return (
-    <div className="mt-4 border-t border-slate-200 pt-4 first:border-0 first:pt-0">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <p className="font-semibold">{group.name}</p>
-          <p className="text-xs text-slate-500">
-            {group.active && group.enabled
-              ? `${group.tools.length} 个服务端批准工具`
-              : "工具组未激活，无法授权"}
-          </p>
-        </div>
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            id={`agent-tool-group-${group.id}-allow-all`}
-            name={`tool_group_${group.id}_allow_all`}
-            type="checkbox"
-            checked={allowAll}
-            disabled={!group.active || !group.enabled}
-            onChange={(event) => setAllowAll(event.target.checked)}
-          />
-          允许此组全部工具
+    <div className="flex min-h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
+      <div className="flex min-h-14 items-center justify-between gap-3 bg-[linear-gradient(135deg,#f0fdf4,#f0f9ff)] px-3.5 py-2 dark:bg-slate-800">
+        <button type="button" className="flex min-w-0 flex-1 items-center gap-3 text-left" aria-expanded={expanded} onClick={()=>setExpanded((value)=>!value)}>
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-emerald-700 shadow-sm"><ChevronDown className={`transition ${expanded?'':'-rotate-90'}`} size={15}/></span>
+          <span className="min-w-0"><strong className="block truncate text-sm text-slate-900 dark:text-white">{group.name}</strong><span className="text-[11px] font-medium text-slate-500">{group.active&&group.enabled?`${group.tools.length} 个可授权工具`:'工具组未激活'}</span></span>
+        </button>
+        <label className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${allowAll?'border-emerald-300 bg-white text-emerald-800':'border-slate-200 bg-white/70 text-slate-600'}`}>
+          <input id={`agent-tool-group-${group.id}-allow-all`} name={`tool_group_${group.id}_allow_all`} className="sr-only" type="checkbox" checked={allowAll} disabled={!group.active||!group.enabled} onChange={(event)=>setAllowAll(event.target.checked)}/>
+          <span className={`flex h-4 w-4 items-center justify-center rounded border ${allowAll?'border-emerald-600 bg-emerald-600 text-white':'border-slate-300'}`}>{allowAll&&<CheckCircle2 size={11}/>}</span>全选
         </label>
       </div>
-      <div className="mt-3 divide-y divide-slate-100">
+      {expanded&&<div className="divide-y divide-slate-100 border-t border-slate-200 dark:divide-slate-700 dark:border-slate-700">
         {group.tools.map((tool) => (
-          <label className="flex items-start gap-2 py-2 text-sm" key={tool.id}>
+          <label className="flex min-h-11 items-center gap-3 px-3.5 py-2 text-sm transition hover:bg-slate-50 dark:hover:bg-slate-800" key={tool.id}>
             <input
               id={`agent-tool-${tool.id}-allowed`}
               name={`tool_${tool.id}_allowed`}
-              className="mt-1"
+              className="h-4 w-4 accent-emerald-600"
               type="checkbox"
               disabled={
                 allowAll || !group.active || !group.enabled || !tool.enabled
@@ -491,24 +489,15 @@ function ToolGroupPermission({
                 }))
               }
             />
-            <span className="min-w-0">
-              <span className="font-medium">{tool.display_name}</span>
-              <span className="ml-2 text-xs text-slate-500">
-                {tool.read_only ? "只读" : "有副作用"}
-              </span>
-              <code className="block break-all text-xs text-slate-500">
-                {tool.stable_tool_name}
-              </code>
-              <span className="block text-xs text-slate-500">
-                {tool.description}
-              </span>
-            </span>
+            <span className="min-w-0 flex-1 truncate font-semibold text-slate-800 dark:text-slate-100">{tool.display_name}</span>
+            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${tool.read_only?'bg-sky-50 text-sky-700':'bg-amber-50 text-amber-700'}`}>{tool.read_only?'只读':'可写'}</span>
+            <code className="min-w-0 max-w-[48%] flex-1 truncate text-right text-[11px] text-slate-500">{tool.stable_tool_name}</code>
           </label>
         ))}
-      </div>
-      <button
+      </div>}
+      <div className="mt-auto flex justify-end border-t border-slate-100 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-700 dark:bg-slate-800/60"><button
         type="button"
-        className={`${agentSecondaryButtonClass} mt-3`}
+        className={agentSecondaryButtonClass}
         disabled={saving || !group.active || !group.enabled}
         onClick={() => onSave(group, allowAll, overrides)}
       >
@@ -518,7 +507,7 @@ function ToolGroupPermission({
           <Save size={14} />
         )}
         保存工具权限
-      </button>
+      </button></div>
     </div>
   );
 }
@@ -536,6 +525,14 @@ export function AgentProductSourcesPage() {
   );
 }
 
+function PricingMetricField({label,name,value,onChange,suffix}:{label:string;name:string;value:string;onChange:(value:string)=>void;suffix:string}) {
+  return <label className="group block min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">{label}</span><span className="flex h-11 items-center overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition group-focus-within:border-emerald-400 group-focus-within:ring-2 group-focus-within:ring-emerald-500/10"><input name={name} className="min-w-0 flex-1 border-0 bg-transparent px-3 text-sm font-semibold tabular-nums text-slate-900 outline-none" type="number" min="0" step="0.01" value={value} onChange={(event)=>onChange(event.target.value)}/><span className="flex h-full min-w-10 items-center justify-center border-l border-slate-100 bg-slate-50 px-2 text-xs font-semibold text-slate-500">{suffix}</span></span></label>
+}
+
+function PolicySelect({label,name,value,onChange,children}:{label:string;name:string;value:string;onChange:(value:string)=>void;children:ReactNode}) {
+  return <label className="group block min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">{label}</span><span className="relative block"><select name={name} className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white px-3 pr-9 text-sm font-semibold text-slate-800 shadow-sm outline-none transition group-focus-within:border-emerald-400 group-focus-within:ring-2 group-focus-within:ring-emerald-500/10" value={value} onChange={(event)=>onChange(event.target.value)}>{children}</select><ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" size={15}/></span></label>
+}
+
 export function AgentPricingPage() {
   const [policy, setPolicy] = useState<PricingPolicy | null>(null);
   const [form, setForm] = useState<Record<string, string | boolean | string[]>>({
@@ -546,7 +543,12 @@ export function AgentPricingPage() {
     target_profit_rate_max: "30",
     min_absolute_profit: "50",
     shipping_cost: "0",
-    shipping_included: false,
+    fixed_shipping: "",
+    shipping_policy: "unconfirmed",
+    shipping_bearer: "unconfirmed",
+    dispatch_policy: "unconfirmed",
+    after_sales_policy: "manual_confirmation",
+    return_policy: "manual_confirmation",
     initial_target: "30",
     counter_target: "20",
     final_target: "10",
@@ -583,7 +585,15 @@ export function AgentPricingPage() {
             value.shipping_cost_fen == null
               ? ""
               : String(value.shipping_cost_fen / 100),
-          shipping_included: value.shipping_included,
+          fixed_shipping:
+            value.fixed_shipping_fen == null
+              ? ""
+              : String(value.fixed_shipping_fen / 100),
+          shipping_policy: value.shipping_policy,
+          shipping_bearer: value.shipping_bearer,
+          dispatch_policy: value.dispatch_policy,
+          after_sales_policy: value.after_sales_policy,
+          return_policy: value.return_policy,
           initial_target: String((value.initial_markup_bps ?? value.initial_target_margin_bps) / 100),
           counter_target: String((value.counter_markup_bps ?? value.counter_target_margin_bps) / 100),
           final_target: String((value.final_markup_bps ?? value.final_target_margin_bps) / 100),
@@ -601,7 +611,9 @@ export function AgentPricingPage() {
   const number = (key: string, scale = 1) =>
     text(key) === "" ? null : Math.round(Number(text(key)) * scale);
   const selected = form.selected_cost_fields as ProtectedCostField[];
-  const complete = selected.length > 0 && ["minimum_profit_rate","target_profit_rate_min","target_profit_rate_max","min_absolute_profit","shipping_cost","initial_target","counter_target","final_target","max_rounds","quote_ttl","price_freshness"].every((key) => text(key) !== "" && Number.isFinite(Number(text(key))));
+  const shippingPolicy = text("shipping_policy");
+  const completeKeys = ["minimum_profit_rate","target_profit_rate_min","target_profit_rate_max","min_absolute_profit","initial_target","counter_target","final_target","max_rounds","quote_ttl","price_freshness",...(shippingPolicy==="seller_paid"?["shipping_cost"]:[])];
+  const complete = selected.length > 0 && completeKeys.every((key) => text(key) !== "" && Number.isFinite(Number(text(key))));
   const save = async () => {
     if (!complete) {
       setMessage("请完整填写正式业务参数；在此之前价格策略保持禁用。");
@@ -617,8 +629,8 @@ export function AgentPricingPage() {
       minimum_profit_rate_bps: number("minimum_profit_rate", 100),
       target_profit_rate_min_bps: number("target_profit_rate_min", 100),
       target_profit_rate_max_bps: number("target_profit_rate_max", 100),
-      shipping_cost_fen: number("shipping_cost", 100),
-      shipping_included: Boolean(form.shipping_included),
+      shipping_cost_fen: shippingPolicy === "seller_paid" ? number("shipping_cost", 100) : 0,
+      shipping_included: shippingPolicy === "free_shipping" || shippingPolicy === "seller_paid",
       min_absolute_profit_fen: number("min_absolute_profit", 100)!,
       initial_target_margin_bps: number("initial_target", 100)!,
       counter_target_margin_bps: number("counter_target", 100)!,
@@ -629,12 +641,12 @@ export function AgentPricingPage() {
       max_auto_negotiation_rounds: number("max_rounds")!,
       below_floor_action: text("below_floor_action") as "reject"|"manual_review",
       invalid_price_action: "manual_review",
-      shipping_policy: "unconfirmed",
-      shipping_bearer: "unconfirmed",
-      fixed_shipping_fen: null,
-      dispatch_policy: "unconfirmed",
-      after_sales_policy: "manual_confirmation",
-      return_policy: "manual_confirmation",
+      shipping_policy: shippingPolicy as PricingPolicyInput["shipping_policy"],
+      shipping_bearer: (shippingPolicy === "buyer_paid" ? "buyer" : shippingPolicy === "free_shipping" || shippingPolicy === "seller_paid" ? "seller" : "unconfirmed") as PricingPolicyInput["shipping_bearer"],
+      fixed_shipping_fen: shippingPolicy === "buyer_paid" ? number("fixed_shipping", 100) : null,
+      dispatch_policy: text("dispatch_policy") as PricingPolicyInput["dispatch_policy"],
+      after_sales_policy: text("after_sales_policy") as PricingPolicyInput["after_sales_policy"],
+      return_policy: text("return_policy") as PricingPolicyInput["return_policy"],
       quote_ttl_seconds: number("quote_ttl", 60)!,
       price_freshness_seconds: number("price_freshness", 3600)!,
       max_quantity: 100,
@@ -657,8 +669,17 @@ export function AgentPricingPage() {
       <AgentPageHeader
         eyebrow="配置"
         title="销售策略"
-        actions={<SectionHelp label="销售策略说明">公开政策可进入 Agent 上下文；成本、利润、硬底价和计算过程始终只在服务端受保护边界内使用。</SectionHelp>}
+        actions={<div className="flex flex-wrap items-center justify-end gap-2">
+          <SectionHelp label="销售策略说明">公开政策可进入 Agent 上下文；成本、利润、硬底价和计算过程始终只在服务端受保护边界内使用。</SectionHelp>
+          <label className={`group flex h-10 items-center gap-3 rounded-xl border px-3 shadow-sm transition ${complete?'cursor-pointer border-slate-200 bg-white hover:border-emerald-300':'cursor-not-allowed border-slate-200 bg-slate-50 opacity-60'}`}>
+            <span className="text-right"><span className="block text-[10px] font-bold uppercase tracking-wide text-slate-400">自动报价</span><span className={`block text-xs font-bold ${form.enabled?'text-emerald-700':'text-slate-600'}`}>{form.enabled?'已启用':'未启用'}</span></span>
+            <input id="agent-pricing-enabled" name="pricing_enabled" type="checkbox" className="peer sr-only" checked={Boolean(form.enabled)} disabled={!complete} onChange={(event)=>set("enabled",event.target.checked)}/>
+            <span className="relative h-6 w-11 rounded-full bg-slate-200 transition peer-checked:bg-emerald-600 peer-checked:[&>span]:translate-x-5 peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-500 peer-focus-visible:ring-offset-2"><span className="absolute left-1 top-1 h-4 w-4 rounded-full bg-white shadow-sm transition"/></span>
+          </label>
+          <button type="button" className={agentPrimaryButtonClass} disabled={saving||!complete} onClick={()=>void save()}>{saving?<Loader2 className="animate-spin" size={16}/>:<Save size={16}/>}保存销售策略</button>
+        </div>}
       />
+      {message&&<div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{message}</div>}
       {error && (
         <SafeErrorPanel
           title="价格策略加载未完成"
@@ -666,105 +687,66 @@ export function AgentPricingPage() {
           code="pricing_policy_load_failed"
         />
       )}
-      <AgentSectionCard>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <h2 className="font-semibold">利润设置</h2>
-            <SectionHelp label="价格公式说明">
-              最低售价 = 成本 + max(向上取整的成本乘最低利润率, 最低绝对利润) +
-              运费。各阶段目标报价不得低于最低售价。
-            </SectionHelp>
-            <AgentStatusTag value={policy?.enabled ? "enabled" : "disabled"} />
-          </div>
-          <label className="flex items-center gap-2 text-sm font-medium">
-            <input
-              id="agent-pricing-enabled"
-              name="pricing_enabled"
-              type="checkbox"
-              checked={Boolean(form.enabled)}
-              disabled={!complete}
-              onChange={(event) => set("enabled", event.target.checked)}
-            />
-            启用自动报价
-          </label>
-        </div>
-        {!complete && (
-          <div className="mt-4 border-l-4 border-amber-500 bg-amber-50 px-4 py-3 text-sm text-amber-950">
-            正式利润率、最低利润、运费与报价目标尚未齐全，系统保持禁用且不会输出数字报价。
-          </div>
-        )}
-        <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          <fieldset className="md:col-span-2 xl:col-span-3">
+      <AgentSectionCard className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
+        <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700"><CircleDollarSign size={17}/></span><h2 className="font-bold">利润设置</h2><SectionHelp label="价格公式说明">最低售价由服务端使用受保护成本、最低利润与履约成本计算；各阶段目标报价不得低于硬底价。</SectionHelp></div><div className="mt-3"><AgentStatusTag value={policy?.enabled?"enabled":"disabled"}/></div><p className="mt-3 text-xs leading-5 text-slate-500">配置成本语义与利润边界。实际成本和硬底价始终留在服务端。</p></div>
+        <div className="min-w-0">
+          {!complete&&<div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium leading-5 text-amber-900">参数尚未齐全，自动报价保持禁用且不会输出数字报价。</div>}
+          <fieldset>
             <legend className="text-sm font-medium">受保护成本候选字段</legend>
-            <div className="mt-2 flex flex-wrap gap-2">{(["recprice","costprice","dprecprice","preprice"] as ProtectedCostField[]).map((field) => <label key={field} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm"><input type="checkbox" checked={selected.includes(field)} onChange={(event) => set("selected_cost_fields", event.target.checked ? [...selected,field] : selected.filter((item) => item !== field))}/><code>{field}</code></label>)}</div>
-            <p className="mt-2 text-xs text-slate-500">聚合：max_positive（只显示字段语义，不显示任何实际成本值）</p>
+            <div className="mt-2 flex flex-wrap gap-2">{(["recprice","costprice","dprecprice","preprice"] as ProtectedCostField[]).map((field) => {const active=selected.includes(field);return <label key={field} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold shadow-sm transition ${active?'border-emerald-300 bg-emerald-50 text-emerald-800':'border-slate-200 bg-white text-slate-600 hover:border-slate-300'}`}><input className="sr-only" type="checkbox" checked={active} onChange={(event) => set("selected_cost_fields", event.target.checked ? [...selected,field] : selected.filter((item) => item !== field))}/><span className={`flex h-4 w-4 items-center justify-center rounded border ${active?'border-emerald-600 bg-emerald-600 text-white':'border-slate-300'}`}>{active&&<CheckCircle2 size={11}/>}</span><code>{field}</code></label>})}</div>
           </fieldset>
-          {[
-            ["minimum_profit_rate", "最低利润率（%）"],
-            ["target_profit_rate_min", "目标利润率下限（%）"],
-            ["target_profit_rate_max", "目标利润率上限（%）"],
-            ["min_absolute_profit", "最低绝对利润（元）"],
-            ["shipping_cost", "运费（元）"],
-          ].map(([key, label]) => (
-            <label className="text-sm font-medium" key={key}>
-              {label}
-              <input
-                id={`agent-pricing-${key}`}
-                name={key}
-                className={agentFieldClass}
-                type="number"
-                min="0"
-                step={
-                  key.includes("target") ||
-                  key.includes("rate") ||
-                  key.includes("profit") ||
-                  key === "shipping_cost"
-                    ? "0.01"
-                    : "1"
-                }
-                value={text(key)}
-                onChange={(event) => set(key, event.target.value)}
-              />
-            </label>
-          ))}
+          <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <PricingMetricField name="minimum_profit_rate" label="最低利润率" suffix="%" value={text("minimum_profit_rate")} onChange={(value)=>set("minimum_profit_rate",value)}/>
+            <PricingMetricField name="target_profit_rate_min" label="目标利润率下限" suffix="%" value={text("target_profit_rate_min")} onChange={(value)=>set("target_profit_rate_min",value)}/>
+            <PricingMetricField name="target_profit_rate_max" label="目标利润率上限" suffix="%" value={text("target_profit_rate_max")} onChange={(value)=>set("target_profit_rate_max",value)}/>
+            <PricingMetricField name="min_absolute_profit" label="最低绝对利润" suffix="元" value={text("min_absolute_profit")} onChange={(value)=>set("min_absolute_profit",value)}/>
+          </div>
         </div>
-        <div className="mt-5 flex items-center gap-3">
-          <button
-            type="button"
-            className={agentPrimaryButtonClass}
-            disabled={saving || !complete}
-            onClick={() => void save()}
-          >
-            {saving ? (
-              <Loader2 className="animate-spin" size={16} />
-            ) : (
-              <Save size={16} />
-            )}
-            保存销售策略
-          </button>
-          <span className="text-xs text-slate-500">
-            只展示公开报价结果；不展示成本或硬底价。
-          </span>
-        </div>
-        {message && <p className="mt-3 text-sm text-slate-600">{message}</p>}
       </AgentSectionCard>
-      <AgentSectionCard>
-        <div className="flex items-center gap-2"><h2 className="font-semibold">砍价策略</h2><SectionHelp label="砍价安全边界">模型不能绕过硬底价；价格缺失、过期或异常一律进入人工确认。</SectionHelp></div>
-        <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-5">{[["initial_target","首次报价（%）"],["counter_target","正常还价（%）"],["final_target","最终底线（%）"],["max_rounds","最多自动议价轮数"]].map(([key,label]) => <label key={key} className="text-sm font-medium">{label}<input className={agentFieldClass} type="number" value={text(key)} onChange={(event)=>set(key,event.target.value)}/></label>)}<label className="text-sm font-medium">低于硬底价<select className={agentFieldClass} value={text("below_floor_action")} onChange={(event)=>set("below_floor_action",event.target.value)}><option value="manual_review">人工确认</option><option value="reject">拒绝</option></select></label></div>
+      <AgentSectionCard className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
+        <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><h2 className="font-bold">砍价策略</h2><SectionHelp label="砍价安全边界">模型不能绕过硬底价；价格缺失、过期或异常一律进入人工确认。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置报价阶段和自动协商次数，触及硬底价时立即执行保守动作。</p></div>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5"><PricingMetricField name="initial_target" label="首次报价" suffix="%" value={text("initial_target")} onChange={(value)=>set("initial_target",value)}/><PricingMetricField name="counter_target" label="正常还价" suffix="%" value={text("counter_target")} onChange={(value)=>set("counter_target",value)}/><PricingMetricField name="final_target" label="最终底线" suffix="%" value={text("final_target")} onChange={(value)=>set("final_target",value)}/><PricingMetricField name="max_rounds" label="最多自动议价" suffix="轮" value={text("max_rounds")} onChange={(value)=>set("max_rounds",value)}/><PolicySelect name="below_floor_action" label="低于硬底价" value={text("below_floor_action")} onChange={(value)=>set("below_floor_action",value)}><option value="manual_review">人工确认</option><option value="reject">拒绝</option></PolicySelect></div>
       </AgentSectionCard>
-      <div className="grid gap-4 lg:grid-cols-2">
-        {[['运费与包邮',['包邮：未确认','运费承担：未确认','固定运费：未设置']],['发货政策',['发货时效：未确认']],['售后政策',['售后范围：人工确认']],['退货政策',['退货政策：人工确认']]].map(([title,items]) => <AgentSectionCard key={title as string}><div className="flex items-center gap-2"><h2 className="font-semibold">{title}</h2><SectionHelp label={`${title}说明`}>未确认的业务事实不会被 Agent 承诺。</SectionHelp></div><ul className="mt-4 space-y-2 text-sm text-slate-700">{(items as string[]).map((item)=><li key={item}>{item}</li>)}</ul></AgentSectionCard>)}
+      <div className="grid gap-4">
+        <AgentSectionCard className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
+          <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-50 text-sky-700"><Truck size={17}/></span><h2 className="font-bold">运费与包邮</h2><SectionHelp label="运费与包邮说明">卖家承担的履约成本只参与服务端硬底价；公开运费政策会进入本用户的 Runtime 策略快照。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">公开政策与必要成本联动展示；选择包邮时不再要求无关字段。</p></div>
+          <div className="grid min-w-0 gap-3 md:grid-cols-2">
+            <PolicySelect name="shipping_policy" label="公开运费政策" value={shippingPolicy} onChange={(value)=>set("shipping_policy",value)}><option value="unconfirmed">待人工确认</option><option value="free_shipping">包邮</option><option value="buyer_paid">买家承担运费</option><option value="seller_paid">卖家承担运费</option></PolicySelect>
+            {shippingPolicy==="buyer_paid"&&<PricingMetricField name="fixed_shipping" label="对外固定运费（可留空）" suffix="元" value={text("fixed_shipping")} onChange={(value)=>set("fixed_shipping",value)}/>}
+            {shippingPolicy==="seller_paid"&&<PricingMetricField name="shipping_cost" label="卖家承担成本" suffix="元" value={text("shipping_cost")} onChange={(value)=>set("shipping_cost",value)}/>}
+            {shippingPolicy==="free_shipping"&&<div className="min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">策略说明</span><div className="flex h-11 items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 text-xs text-emerald-900 shadow-sm"><BadgeCheck className="shrink-0" size={17}/><span><strong>已选择包邮</strong>，无需配置承担方或运费金额。</span></div></div>}
+            {shippingPolicy==="unconfirmed"&&<div className="min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">策略说明</span><div className="flex h-11 items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 text-xs text-amber-900 shadow-sm"><CircleDollarSign className="shrink-0" size={17}/><span>运行时将保守回复“运费需要进一步确认”。</span></div></div>}
+          </div>
+        </AgentSectionCard>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-50 text-violet-700"><Truck size={17}/></span><h2 className="font-bold">发货政策</h2><SectionHelp label="发货政策说明">只有明确保存的发货时效才允许 Runtime 作为业务依据使用。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">向买家公开的承诺时效。</p></div><PolicySelect name="dispatch_policy" label="承诺时效" value={text("dispatch_policy")} onChange={(value)=>set("dispatch_policy",value)}><option value="unconfirmed">待人工确认</option><option value="same_day">当日发货</option><option value="within_24h">24 小时内发货</option><option value="within_48h">48 小时内发货</option><option value="within_72h">72 小时内发货</option></PolicySelect>
+        </AgentSectionCard>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700"><BadgeCheck size={17}/></span><h2 className="font-bold">售后政策</h2><SectionHelp label="售后政策说明">保存后的公开售后规则会进入 Agent Runtime；未确认时继续保守回复。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">定义 Agent 可以公开承诺的售后范围。</p></div><PolicySelect name="after_sales_policy" label="售后范围" value={text("after_sales_policy")} onChange={(value)=>set("after_sales_policy",value)}><option value="manual_confirmation">需人工确认</option><option value="standard_support">支持标准售后</option><option value="seven_day_support">支持七天售后</option><option value="warranty_support">支持质保售后</option></PolicySelect>
+        </AgentSectionCard>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-700"><Undo2 size={17}/></span><h2 className="font-bold">退货政策</h2><SectionHelp label="退货政策说明">退货承诺必须以这里保存的业务规则为依据。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置公开退货承诺与人工确认边界。</p></div><PolicySelect name="return_policy" label="退货范围" value={text("return_policy")} onChange={(value)=>set("return_policy",value)}><option value="manual_confirmation">需人工确认</option><option value="seven_day_no_reason">七天无理由</option><option value="quality_issue_only">仅质量问题</option><option value="not_supported">不支持退货</option></PolicySelect>
+        </AgentSectionCard>
       </div>
     </AgentPageShell>
   );
 }
 
 export function AgentSafetyPage() {
-  const [policy,setPolicy]=useState<SafetyPolicy|null>(null); const [message,setMessage]=useState<string|null>(null);
+  const [policy,setPolicy]=useState<SafetyPolicy|null>(null); const [message,setMessage]=useState<string|null>(null); const [saving,setSaving]=useState(false);
   useEffect(()=>{ void getSafetyPolicy().then(setPolicy).catch((cause)=>setMessage(getApiErrorMessage(cause,"安全策略加载失败"))) },[]);
   const toggle=(code:string,enabled:boolean)=>setPolicy((current)=>current?{...current,rules:current.rules.map((rule)=>rule.code===code?{...rule,enabled}:rule)}:current);
-  const save=async()=>{if(!policy)return;try{const next=await updateSafetyPolicy(policy.rules);setPolicy(next);setMessage(`安全策略已保存为 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,"安全策略保存失败"))}};
-  return <AgentPageShell><AgentPageHeader eyebrow="配置" title="安全策略" actions={<SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp>}/>{message&&<p className="rounded-lg bg-slate-50 p-3 text-sm">{message}</p>}<AgentSectionCard><div className="flex items-center justify-between"><h2 className="font-semibold">规则注册表</h2><span className="text-xs text-slate-500">{policy?`${policy.registry_version} · v${policy.version}`:"加载中"}</span></div><div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="text-xs text-slate-500"><tr>{['规则名称','Rule code','作用范围','级别','类型','启用'].map((item)=><th key={item} className="px-3 py-2">{item}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{policy?.rules.map((rule)=><tr key={rule.code}><td className="px-3 py-3"><strong>{rule.name}</strong><p className="mt-1 max-w-md text-xs text-slate-500">{rule.description}</p></td><td className="px-3 py-3 font-mono text-xs">{rule.code}</td><td className="px-3 py-3">{rule.scope}</td><td className="px-3 py-3">{rule.severity}</td><td className="px-3 py-3">{rule.hard_rule?<span className="inline-flex items-center gap-1"><ShieldCheck size={14}/>硬规则</span>:"业务规则"}</td><td className="px-3 py-3"><input aria-label={`${rule.name}启用状态`} type="checkbox" checked={rule.enabled} disabled={rule.hard_rule} onChange={(event)=>toggle(rule.code,event.target.checked)}/></td></tr>)}</tbody></table></div><button className={`${agentPrimaryButtonClass} mt-5`} type="button" disabled={!policy} onClick={()=>void save()}><Save size={16}/>保存安全策略</button></AgentSectionCard></AgentPageShell>
+  const save=async()=>{if(!policy)return;try{setSaving(true);const next=await updateSafetyPolicy(policy.rules);setPolicy(next);setMessage(`安全策略已保存为 v${next.version}`)}catch(cause){setMessage(getApiErrorMessage(cause,"安全策略保存失败"))}finally{setSaving(false)}};
+  return <AgentPageShell workspace><div className="flex h-full min-h-0 flex-col gap-4">
+    <AgentPageHeader eyebrow="配置" title="安全策略" actions={<SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp>}/>
+    {message&&<p className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">{message}</p>}
+    <AgentSectionCard className="flex min-h-0 flex-1 flex-col overflow-hidden p-0">
+      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-3 dark:border-slate-700">
+        <div className="flex items-center gap-3"><h2 className="font-semibold">规则注册表</h2><span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-500 dark:bg-slate-700">{policy?`${policy.registry_version} · v${policy.version}`:"加载中"}</span></div>
+        <button className={agentPrimaryButtonClass} type="button" disabled={!policy||saving} onClick={()=>void save()}>{saving?<Loader2 className="animate-spin" size={16}/>:<Save size={16}/>}保存安全策略</button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <table className="min-w-full text-left text-sm"><thead className="sticky top-0 z-10 bg-slate-50 text-xs text-slate-500 shadow-[0_1px_0_rgba(148,163,184,.25)] dark:bg-slate-900"><tr>{['规则名称','Rule code','作用范围','级别','类型','启用'].map((item)=><th key={item} className="px-5 py-3">{item}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-700">{policy?.rules.map((rule)=><tr className="align-top hover:bg-slate-50/70 dark:hover:bg-slate-900/50" key={rule.code}><td className="px-5 py-3"><strong>{rule.name}</strong><p className="mt-1 max-w-md text-xs leading-5 text-slate-500">{rule.description}</p></td><td className="px-5 py-3 font-mono text-xs">{rule.code}</td><td className="px-5 py-3">{rule.scope}</td><td className="px-5 py-3">{rule.severity}</td><td className="px-5 py-3">{rule.hard_rule?<span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800"><ShieldCheck size={14}/>硬规则</span>:<span className="rounded-full bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-800">业务规则</span>}</td><td className="px-5 py-3"><input aria-label={`${rule.name}启用状态`} type="checkbox" checked={rule.enabled} disabled={rule.hard_rule} onChange={(event)=>toggle(rule.code,event.target.checked)}/></td></tr>)}</tbody></table>
+      </div>
+    </AgentSectionCard>
+  </div></AgentPageShell>
 }
 
 type LiveChecks = {

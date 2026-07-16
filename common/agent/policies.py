@@ -92,6 +92,18 @@ def public_sales_policy_snapshot(policy: dict[str, Any] | object) -> dict[str, A
         "after_sales_policy", "return_policy",
     )
     snapshot = {key: source.get(key) for key in allowed if source.get(key) is not None}
+    labels = {
+        "shipping_policy": {"unconfirmed": "运费与包邮待人工确认", "free_shipping": "包邮", "buyer_paid": "运费由买家承担", "seller_paid": "运费由卖家承担"},
+        "shipping_bearer": {"unconfirmed": "运费承担方待人工确认", "buyer": "买家承担运费", "seller": "卖家承担运费"},
+        "dispatch_policy": {"unconfirmed": "发货时效待人工确认", "same_day": "当日发货", "within_24h": "24小时内发货", "within_48h": "48小时内发货", "within_72h": "72小时内发货"},
+        "after_sales_policy": {"manual_confirmation": "售后范围需人工确认", "standard_support": "支持标准售后", "seven_day_support": "支持七天售后", "warranty_support": "支持质保售后"},
+        "return_policy": {"manual_confirmation": "退货政策需人工确认", "seven_day_no_reason": "支持七天无理由退货", "quality_issue_only": "仅质量问题支持退货", "not_supported": "不支持退货"},
+    }
+    snapshot["policy_text"] = {
+        key: labels[key].get(str(value), "待人工确认")
+        for key, value in snapshot.items()
+        if key in labels
+    }
     if any(key in snapshot for key in _PRIVATE_SALES_KEYS):  # defensive future-proofing
         raise ValueError("private_sales_policy_projection")
     return snapshot

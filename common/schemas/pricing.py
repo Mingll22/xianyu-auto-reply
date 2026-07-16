@@ -31,9 +31,9 @@ class PricingPolicyInput(BaseModel):
     shipping_policy: Literal["unconfirmed", "free_shipping", "buyer_paid", "seller_paid"] = "unconfirmed"
     shipping_bearer: Literal["unconfirmed", "buyer", "seller"] = "unconfirmed"
     fixed_shipping_fen: int | None = Field(default=None, ge=0)
-    dispatch_policy: Literal["unconfirmed"] = "unconfirmed"
-    after_sales_policy: Literal["manual_confirmation"] = "manual_confirmation"
-    return_policy: Literal["manual_confirmation"] = "manual_confirmation"
+    dispatch_policy: Literal["unconfirmed", "same_day", "within_24h", "within_48h", "within_72h"] = "unconfirmed"
+    after_sales_policy: Literal["manual_confirmation", "standard_support", "seven_day_support", "warranty_support"] = "manual_confirmation"
+    return_policy: Literal["manual_confirmation", "seven_day_no_reason", "quality_issue_only", "not_supported"] = "manual_confirmation"
     quote_ttl_seconds: int = Field(ge=1, le=86400)
     price_freshness_seconds: int = Field(ge=1, le=31536000)
     max_quantity: int = Field(ge=1, le=100)

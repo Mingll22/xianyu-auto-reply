@@ -144,6 +144,31 @@ def test_public_sales_policy_snapshot_excludes_private_pricing_fields() -> None:
     assert "5000" not in text
 
 
+def test_sales_policy_choices_are_runtime_visible_as_business_text() -> None:
+    policy = PricingPolicyInput(
+        min_absolute_profit_fen=0,
+        initial_target_margin_bps=0,
+        counter_target_margin_bps=0,
+        final_target_margin_bps=0,
+        quote_ttl_seconds=900,
+        price_freshness_seconds=86_400,
+        max_quantity=1,
+        shipping_policy="free_shipping",
+        shipping_bearer="seller",
+        dispatch_policy="within_48h",
+        after_sales_policy="standard_support",
+        return_policy="quality_issue_only",
+    )
+    snapshot = public_sales_policy_snapshot({"version": 2, **policy.model_dump()})
+    assert snapshot["policy_text"] == {
+        "shipping_policy": "包邮",
+        "shipping_bearer": "卖家承担运费",
+        "dispatch_policy": "48小时内发货",
+        "after_sales_policy": "支持标准售后",
+        "return_policy": "仅质量问题支持退货",
+    }
+
+
 def test_reply_group_is_one_canonical_turn_with_bounded_segments() -> None:
     group = normalize_reply_group(" 这款有现货；；价格需要进一步确认；请问你需要几支？ ", source_run_id=9)
     assert group.canonical_text == "这款有现货；价格需要进一步确认；请问你需要几支？"
