@@ -15,8 +15,8 @@
 - `xy_canonical_conversations` / `xy_canonical_conversation_messages` 是在线会话历史、Agent Context 和人工策略提炼的统一消息事实；Agent Run、Draft、Send Attempt 只作为 provenance 关联，不得再作为第二条历史消息注入。远端事实与本地来源字段必须按字段权威合并，来源未知的卖家历史只能保持 `probable_human` / `external_unknown` 低置信度，不能自动升级为可信人工。
 - Agent Debug 是管理员显式触发的真实买家咨询模拟入口：即使 `enabled=false` 也可运行，但必须保持 `trigger_mode=manual`，不得创建 Draft 或进入任何发送路径。Agent 输出面向手机客服的自然中文纯文本；右侧轨迹只投影服务端持久化 Execution Events，并使用后端决定的安全错误码、retryable、处置建议与 correlation ID；不得展示模型思维链。
 - Debug Fixture 仅限 development/test，必须按当前平台用户隔离并由服务端硬拒绝 production；它只为真实 `product.*` Registry/Router 链路提供有界虚构数据，不创建 Buyer、Cookie、Draft 或发送对象。
-- 上游响应只可短暂存在于 adapter；模型、数据库摘要、普通 API 和 Debug 只可使用安全 DTO 白名单。
-- 禁止任何价格、成本、利润、库存数字、上游 URL 或原始响应跨越商品工具安全边界。
+- 上游响应只可短暂存在于 adapter；模型、数据库摘要、普通业务 API 和 Debug 只可使用安全 DTO 白名单。owner-scoped 管理员商品目录 API 仅可增加本节明确批准的管理字段。
+- 禁止任何成本、利润、上游 URL 或原始响应跨越商品工具安全边界。库存数字和映射自 `preprice` 的批发价格只允许在 owner-scoped 管理员商品查询投影中显示，不得进入模型、Tool Call、Execution Event、日志、持久化摘要或 Debug。
 
 ## 3. 开发与运行命令
 
@@ -35,7 +35,8 @@
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
 - Agent 管理页面专项以亮色主题验收；页面标题下不放默认说明小字，需要长期说明时使用可聚焦的 Help Tooltip，警告、错误和未就绪状态继续显式展示。
 - Agent 侧栏按“总览”“配置”“商品能力”“运行验证”分组；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为有真实内容的独立页面，旧 `/admin/agent/config` URL 只做兼容重定向。
-- 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户的 active Product Source、`ProductSourceRouter`、安全 Mapping Adapter 与 owner scope；不得形成第二套字段语义、展示成本/raw JSON 或直接嵌入外部库存页面。
+- 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户的 active Product Source、`ProductSourceRouter`、Mapping Adapter 与 owner scope；分类节点数量使用 `subtree_product_count`（当前节点及全部后代分类商品总数）；管理员列表可显示具体库存数量、单位和由受保护映射精确读取的 `preprice` 批发价格，但这些管理字段不得进入模型/Debug DTO；不得形成第二套字段语义、展示成本/最低卖价/利润/raw JSON 或直接嵌入外部库存页面。
+- 销售策略中的公开运费、发货、售后和退货政策必须可编辑并进入版本化 Runtime 公开策略快照；卖家履约成本、利润率和硬底价仍只在服务端受保护边界内使用。
 - Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
 - Debug Session 可选关联当前 owner 的闲鱼商品；Session 可更换关联，但每个 Run 必须保存当时的安全商品快照，商品下架或删除不能破坏历史审计。不得为 Debug 创建真实 Buyer、调用闲鱼接口或进入发送路径。
 - Debug 工作台的栏宽和折叠只可作为本地 UI 偏好持久化；Session、Run、执行状态和业务事实始终以服务端为准。Timeline 不提供搜索或分类筛选，固定为“请求与运行环境”“模型决策与工具执行”“最终回复”。
