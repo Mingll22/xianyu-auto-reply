@@ -266,3 +266,6 @@ slider_test/
 
 # 本地 NO2 现状截图，仅作人工验收参考
 /docs/images/NO2/
+
+# 本地文档截图仅作人工验收参考
+/docs/images/
