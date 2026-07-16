@@ -12,6 +12,7 @@
 - `common/agent/product_tools.py` 是 Provider Schema、Runtime dispatcher 和 Debug 安全投影的唯一商品工具定义；`AgentToolGroup` / `AgentToolDefinition` 只管理服务端批准的工具组、映射和权限，不得在消费者侧另建硬编码工具表。
 - `ProductSourceRouter` 是三个 `product.*` 工具访问用户选中商品源的唯一出口；现有 Product Source 必须幂等映射为受管理工具组，只允许服务端批准的只读工具类型，禁止通用 HTTP Tool、任意代码、任意 Header secret 或任意写请求。
 - `ContextBuilder` 与 `xy_agent_execution_events` 共同提供可恢复的安全审计元数据；不得持久化完整 Prompt、reasoning_content、raw HTTP 或凭据。
+- `xy_canonical_conversations` / `xy_canonical_conversation_messages` 是在线会话历史、Agent Context 和人工策略提炼的统一消息事实；Agent Run、Draft、Send Attempt 只作为 provenance 关联，不得再作为第二条历史消息注入。远端事实与本地来源字段必须按字段权威合并，来源未知的卖家历史只能保持 `probable_human` / `external_unknown` 低置信度，不能自动升级为可信人工。
 - Agent Debug 是管理员显式触发的真实买家咨询模拟入口：即使 `enabled=false` 也可运行，但必须保持 `trigger_mode=manual`，不得创建 Draft 或进入任何发送路径。Agent 输出面向手机客服的自然中文纯文本；右侧轨迹只投影服务端持久化 Execution Events，并使用后端决定的安全错误码、retryable、处置建议与 correlation ID；不得展示模型思维链。
 - Debug Fixture 仅限 development/test，必须按当前平台用户隔离并由服务端硬拒绝 production；它只为真实 `product.*` Registry/Router 链路提供有界虚构数据，不创建 Buyer、Cookie、Draft 或发送对象。
 - 上游响应只可短暂存在于 adapter；模型、数据库摘要、普通 API 和 Debug 只可使用安全 DTO 白名单。
@@ -28,6 +29,8 @@
 - `xy_agent_tool_calls` 仅持久化安全参数摘要和安全结果摘要，不持久化原始上游响应。
 - 商品源私网例外仅可由 development/test 服务端精确 allowlist 授权；前端不得提供绕过开关。
 - 历史 Tool Call 读取必须防御性降级，禁止历史字段穿透 Debug 页面。
+- 会话列表和消息同步只能调用既有只读 IM 接口；游标必须在事务成功后推进，同 owner/account/conversation 使用分布式锁和唯一身份幂等。真实发送、远端记录修改和为制造归因样本而发送消息均不属于同步能力。
+- 人工回复策略候选只可使用高置信人工消息或实质性人工修改差异；AI、规则模板、unknown/probable、Debug、Fixture、测试、未发送 Draft 和撤回消息均不得作为人工经验。只有人工审核后形成的 owner-scoped 已发布版本可被 Runtime 按 intent/账号/商品/分类有限召回。
 - Browser smoke 默认使用历史只读数据；当前任务明确授权时，只能创建隔离 Debug Session/Run，且不得创建 Draft、发送或调用非 Fixture 商品源。
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
 - Agent 管理页面专项以亮色主题验收；页面标题下不放默认说明小字，需要长期说明时使用可聚焦的 Help Tooltip，警告、错误和未就绪状态继续显式展示。

@@ -11,6 +11,8 @@
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source，并幂等映射为受管理的数据源工具组；HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
+- `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并，Context 只读取 Canonical Message。
+- `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
 - IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip，异常和未就绪状态显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
@@ -18,7 +20,7 @@
 
 ## 3. 当前范围与非目标
 
-当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail`、`pricing.propose_quote` 工具契约、声明式用户商品源、受保护成本映射、版本化 Sales Strategy / Safety Policy、确定性 Quote Guard、Reply Group、ContextEnvelope、owner-scoped 健康矩阵与 Debug 安全执行轨迹。
+当前范围包括安全的 `product.list_categories`、`product.search_products`、`product.get_product_detail`、`pricing.propose_quote` 工具契约、声明式用户商品源、受保护成本映射、版本化 Sales Strategy / Safety Policy、确定性 Quote Guard、Reply Group、Canonical Conversation Store、provenance-aware ContextEnvelope、人工回复策略审核/版本发布、owner-scoped 健康矩阵与 Debug 安全执行轨迹。
 
 Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填买家式问题而不自动提交；Agent 输出为手机客服风格的自然中文纯文本，不暴露调试、模型、工具、接口或内部错误语义，不承诺未经证实的库存、价格、包邮、退货和售后事实。
 
@@ -57,10 +59,13 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Safety Policy 由一个 owner-scoped、versioned 注册表提供系统硬规则和可配置质量规则；Run 保存 version/hash，输出校验事件保存逐条 PASS/FAIL/SKIPPED 安全证据。硬规则不能由管理员关闭。
 - 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～3 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
+- Canonical Conversation Store 使用 `(platform_user_id, account_id, platform_conversation_id, remote_identity_key)` 幂等保存远端消息；有平台消息 ID 时直接作为身份，没有稳定 ID 时使用发送方、类型、毫秒时间和规范化内容 hash 的低置信 fallback。卖家远端历史没有本地证据时保持 `imported_unknown/external_unknown/probable_human`，不会进入人工策略样本。
+- ContextBuilder 只从 Canonical Message 加载摘要边界后的最近消息和至多三条相关历史，受消息数与 Token 预算双重限制；撤回消息和未发送 Draft 不进入上下文，已实际发送的 AI 消息保留来源进入上下文。ContextEnvelope 记录摘要边界、消息 ID、来源计数和所选策略版本，不保存完整 Prompt。
+- 人工策略候选支持生成、去重、冲突计数、拒绝、一次性特例、编辑后通过、合并、版本发布和停用；候选自身永不进入 Runtime。价格、库存、优惠和补偿类候选默认高风险，正式策略不能绕过实时工具事实和既有 Safety/Pricing/Send Guard。
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源、三个 `product.*` 工具和 `pricing.propose_quote` 完成 grounded 问答。当前 Sales Strategy 已按 `cost_markup_v1` 配置并启用，但实际商品源 freshness 超过策略窗口时 Quote 必须返回 `manual_review`，不得生成数字价格。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；人工确认的 Draft 发送已具备 fail-closed 状态机，自动回复和阶段 7 最终关闭仍未完成。
+当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”；Canonical 会话只读增量同步、Context 去重/滚动摘要和人工策略审核链已接入开发数据库与管理 UI。真实验收已确认会话/消息读取和重复同步幂等，但当前真实历史没有可确定关联的 Agent Send Attempt，因此确定性自动回复 reconciliation 仍以隔离 MySQL Fixture 为验收证据。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；自动回复和最终 Draft E2E 仍未授权。
 
 ## 6. 关键工程约束
 
@@ -70,3 +75,5 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 上游异常正文、URL、堆栈和数据库细节不得进入 API/Debug。
 - 商品源私网/本地地址默认拒绝，仅 development/test 的服务端精确 host:port allowlist 可例外；不允许前端绕过。
 - Execution Event 与 Context snapshot 只保存版本、hash、数量和安全 DTO，绝不保存完整 Prompt、reasoning_content、raw response 或凭据。
+- 会话同步调度默认停用且内部服务 Token 未配置时 fail-closed；远端同步不提供发送方法。同步运行只记录计数、稳定错误码和安全事件计数，不保存完整远端响应或聊天正文。
+- 当前 IM 历史协议能稳定读取 message ID、sender、direction、type 和毫秒时间，但未提供可靠的编辑/撤回版本字段；模型已预留相应字段，实际远端更新能力必须等待协议证据。超长历史相关召回当前使用结构化/关键词方式，不引入向量系统。
