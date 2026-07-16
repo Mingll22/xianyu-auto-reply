@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import uuid
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.services.agent_draft_send_service import AgentDraftSendService
+from app.services.agent_draft_send_service import AgentDraftSendService, DraftSendError, SendCertainty
 from common.agent.runtime import AgentRuntime
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
 from common.agent.pricing import draft_price_validation
@@ -22,6 +20,13 @@ ACTIVE_DRAFT_STATUSES = {"pending", "edited"}
 class Edit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: str = Field(min_length=1, max_length=500)
+    version: int = Field(ge=1)
+
+
+class Reconcile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sent: bool
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class CurrentConversation(BaseModel):
@@ -58,7 +63,7 @@ def view(d: AgentReplyDraft, c: AgentConversation | None = None) -> dict:
     return {
         "id": d.id, "conversation_id": d.conversation_id, "agent_run_id": d.agent_run_id,
         "content": d.content, "edited_content": d.edited_content,
-        "effective_content": d.edited_content or d.content, "status": d.status,
+        "effective_content": d.edited_content or d.content, "status": d.status, "version": d.version,
         "quote_id": d.quote_id, "pricing_policy_version": d.pricing_policy_version,
         "pricing_snapshot_hash": d.pricing_snapshot_hash, "price_validation_status": d.price_validation_status,
         "chat_id": c.chat_id if c else None, "account_id": c.cookie_id if c else None,
@@ -85,7 +90,7 @@ async def _conversation_from_payload(session: AsyncSession, payload: CurrentConv
 @router.get("/drafts/pending")
 async def pending(current_user: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     stmt = select(AgentReplyDraft, AgentConversation).join(AgentConversation, AgentConversation.id == AgentReplyDraft.conversation_id).where(
-        AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES), ~AgentConversation.cookie_id.startswith("debug:"),
+        AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES), ~AgentConversation.cookie_id.startswith("debug:"), AgentConversation.fixture_namespace.is_(None),
     )
     if not is_admin_user(current_user):
         stmt = stmt.join(XYAccount, XYAccount.account_id == AgentConversation.cookie_id).where(XYAccount.owner_id == current_user.id)
@@ -106,11 +111,7 @@ async def _generate(session: AsyncSession, c: AgentConversation, user: User, reg
     if existing and not regenerate:
         return view(existing, c)
     if existing:
-        await session.execute(update(AgentReplyDraft).where(
-            AgentReplyDraft.id == existing.id, AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES),
-        ).values(status="superseded"))
-        session.add(AgentApprovalAction(draft_id=existing.id, actor_user_id=user.id, action="supersede", before_content=existing.edited_content or existing.content, after_content=None, reason="regenerate"))
-        await session.flush()
+        await AgentDraftSendService(session).supersede(draft=existing, actor_user_id=user.id, reason="regenerate")
     source = (await session.execute(select(AgentConversationMessage).where(
         AgentConversationMessage.conversation_id == c.id, AgentConversationMessage.role == "user",
     ).order_by(AgentConversationMessage.created_at.desc()).limit(1))).scalars().first()
@@ -162,16 +163,12 @@ async def edit(draft_id: int, payload: Edit, current_user: User = Depends(deps.g
     if not d:
         raise HTTPException(404, "草稿不存在")
     c = await conversation_for_user(session, d.conversation_id, current_user)
-    before = d.edited_content or d.content
     validation_status = await draft_price_validation(session, content=content, quote_id=d.quote_id, owner_id=current_user.id, conversation_id=d.conversation_id)
-    changed = await session.execute(update(AgentReplyDraft).where(
-        AgentReplyDraft.id == d.id, AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES),
-    ).values(edited_content=content, status="edited", price_validation_status=validation_status))
-    if not changed.rowcount:
-        raise HTTPException(409, "草稿不可编辑")
-    session.add(AgentApprovalAction(draft_id=d.id, actor_user_id=current_user.id, action="edit", before_content=before, after_content=content))
-    await session.commit(); await session.refresh(d)
-    return view(d, c)
+    try:
+        result = await AgentDraftSendService(session).edit(draft=d, content=content, version=payload.version, actor_user_id=current_user.id, validation_status=validation_status)
+    except DraftSendError as exc:
+        raise HTTPException(409, detail={"code": exc.code, "message": "草稿已被更新或不可编辑"}) from exc
+    return view(result, c)
 
 
 @router.post("/drafts/{draft_id}/dismiss")
@@ -180,14 +177,11 @@ async def dismiss(draft_id: int, current_user: User = Depends(deps.get_current_a
     if not d:
         raise HTTPException(404, "草稿不存在")
     c = await conversation_for_user(session, d.conversation_id, current_user)
-    changed = await session.execute(update(AgentReplyDraft).where(
-        AgentReplyDraft.id == d.id, AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES),
-    ).values(status="dismissed"))
-    if not changed.rowcount:
-        raise HTTPException(409, "草稿不可忽略")
-    session.add(AgentApprovalAction(draft_id=d.id, actor_user_id=current_user.id, action="dismiss", before_content=d.edited_content or d.content, after_content=None))
-    await session.commit(); await session.refresh(d)
-    return view(d, c)
+    try:
+        result = await AgentDraftSendService(session).dismiss(draft=d, actor_user_id=current_user.id)
+    except DraftSendError as exc:
+        raise HTTPException(409, detail={"code": exc.code, "message": "草稿不可忽略"}) from exc
+    return view(result, c)
 
 
 @router.post("/drafts/{draft_id}/approve")
@@ -197,32 +191,29 @@ async def approve(draft_id: int, current_user: User = Depends(deps.get_current_a
         raise HTTPException(404, "草稿不存在")
     c = await conversation_for_user(session, d.conversation_id, current_user)
     account = await account_for_user(session, c.cookie_id, current_user)
-    validation_status = await draft_price_validation(session, content=(d.edited_content or d.content).strip(), quote_id=d.quote_id, owner_id=current_user.id, conversation_id=d.conversation_id)
-    if validation_status == "invalid":
-        raise HTTPException(409, detail={"code": "draft_price_invalid", "message": "草稿未通过价格安全校验，无法确认发送"})
     if account.status != "active":
         raise HTTPException(409, detail={"code": "AGENT_ACCOUNT_UNAVAILABLE", "message": "账号已停用，无法发送"})
-    key = uuid.uuid4().hex
-    transitioned = await session.execute(update(AgentReplyDraft).where(
-        AgentReplyDraft.id == d.id, AgentReplyDraft.status.in_(ACTIVE_DRAFT_STATUSES | {"approved", "send_failed"}),
-    ).values(status="sending", send_idempotency_key=key))
-    if not transitioned.rowcount:
-        await session.refresh(d)
-        if d.status == "sent":
-            return view(d, c)
-        raise HTTPException(409, detail={"code": "AGENT_DRAFT_NOT_SENDABLE", "message": "草稿当前不可发送"})
-    text = (d.edited_content or d.content).strip()
-    await session.commit()
-    result = await AgentDraftSendService().send(account_id=c.cookie_id, chat_id=c.chat_id, content=text, idempotency_key=key)
-    if result.success:
-        await session.execute(update(AgentReplyDraft).where(AgentReplyDraft.id == d.id, AgentReplyDraft.status == "sending", AgentReplyDraft.send_idempotency_key == key).values(status="sent"))
-        run = await session.get(AgentRun, d.agent_run_id)
-        if run:
-            run.status = "sent"
-        session.add(AgentApprovalAction(draft_id=d.id, actor_user_id=current_user.id, action="approve", before_content=text, after_content=text))
-        await session.commit(); await session.refresh(d)
-        return view(d, c)
-    await session.execute(update(AgentReplyDraft).where(AgentReplyDraft.id == d.id, AgentReplyDraft.status == "sending", AgentReplyDraft.send_idempotency_key == key).values(status="send_failed"))
-    session.add(AgentApprovalAction(draft_id=d.id, actor_user_id=current_user.id, action="send_failed", before_content=text, after_content=None, reason=result.code))
-    await session.commit()
-    raise HTTPException(502, detail={"code": result.code or "AGENT_SEND_FAILED", "message": "发送失败，可重试"})
+    try:
+        draft_row, result, duplicate = await AgentDraftSendService(session).send(platform_user_id=current_user.id, draft=d, conversation=c, actor_user_id=current_user.id)
+    except DraftSendError as exc:
+        raise HTTPException(409, detail={"code": exc.code, "message": "草稿当前不可发送"}) from exc
+    if duplicate:
+        return {**view(draft_row, c), "send_result": "duplicate_suppressed"}
+    if result.certainty == SendCertainty.CONFIRMED_FAILURE:
+        raise HTTPException(502, detail={"code": result.safe_error_code or "AGENT_SEND_FAILED", "message": "发送失败，可重试"})
+    if result.certainty == SendCertainty.UNKNOWN:
+        raise HTTPException(502, detail={"code": result.safe_error_code or "AGENT_SEND_UNKNOWN", "message": "发送状态未知，需要管理员确认"})
+    return view(draft_row, c)
+
+
+@router.post("/drafts/{draft_id}/reconcile")
+async def reconcile(draft_id: int, payload: Reconcile, current_user: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
+    d = await session.get(AgentReplyDraft, draft_id)
+    if not d:
+        raise HTTPException(404, "草稿不存在")
+    c = await conversation_for_user(session, d.conversation_id, current_user)
+    try:
+        result = await AgentDraftSendService(session).reconcile(draft=d, actor_user_id=current_user.id, sent=payload.sent, reason=payload.reason)
+    except DraftSendError as exc:
+        raise HTTPException(409, detail={"code": exc.code, "message": "草稿当前不可人工确认"}) from exc
+    return view(result, c)

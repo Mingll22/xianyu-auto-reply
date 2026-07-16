@@ -6,6 +6,7 @@ import {
   getCurrentDraft,
   getPendingAgentDrafts,
   updateAgentDraft,
+  reconcileAgentDraft,
   type AgentConversationInput,
   type AgentDraft,
   type AgentRuntimeStatus,
@@ -24,9 +25,10 @@ export interface DraftTransport {
   pending(): Promise<DraftView[]>
   runtime(): Promise<AgentRuntimeStatus>
   generate(input: AgentConversationInput): Promise<DraftView>
-  update(id: DraftView['id'], content: string): Promise<DraftView>
+  update(id: DraftView['id'], content: string, version: number): Promise<DraftView>
   dismiss(id: DraftView['id']): Promise<DraftView>
   approve(id: DraftView['id']): Promise<DraftView>
+  reconcile(id: DraftView['id'], sent: boolean, reason: string): Promise<DraftView>
 }
 
 const toView = (draft: AgentDraft): DraftView => ({ ...draft, id: `draft:${draft.id}` })
@@ -44,9 +46,10 @@ export class RealDraftTransport implements DraftTransport {
   async pending() { return (await getPendingAgentDrafts()).map(toView) }
   runtime() { return getAgentRuntimeStatus() }
   async generate(input: AgentConversationInput) { return toView(await generateCurrentDraft(input)) }
-  async update(id: DraftView['id'], content: string) { return toView(await updateAgentDraft(realId(id), content)) }
+  async update(id: DraftView['id'], content: string, version: number) { return toView(await updateAgentDraft(realId(id), content, version)) }
   async dismiss(id: DraftView['id']) { return toView(await dismissAgentDraft(realId(id))) }
   async approve(id: DraftView['id']) { return toView(await approveAgentDraft(realId(id))) }
+  async reconcile(id: DraftView['id'], sent: boolean, reason: string) { return toView(await reconcileAgentDraft(realId(id), sent, reason)) }
 }
 
 export const realDraftTransport = new RealDraftTransport()

@@ -17,6 +17,7 @@ class AgentConversation(Base):
     buyer_id: Mapped[str | None] = mapped_column(String(80))
     item_id: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    fixture_namespace: Mapped[str | None] = mapped_column(String(128), index=True)
     platform_user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     history_watermark: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -143,6 +144,10 @@ class AgentReplyDraft(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     edited_content: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    # Bumped on each edit.  It is part of the send idempotency family, so an
+    # old confirmation can never send newly edited text.
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    fixture_namespace: Mapped[str | None] = mapped_column(String(128), index=True)
     send_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     quote_id: Mapped[str | None] = mapped_column(String(128))
@@ -164,3 +169,50 @@ class AgentApprovalAction(Base):
     after_content: Mapped[str | None] = mapped_column(Text)
     reason: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AgentDraftSendAttempt(Base):
+    """Privacy-safe, durable record for exactly-one draft send operations."""
+    __tablename__ = "xy_agent_draft_send_attempts"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uk_agent_send_attempt_idempotency"),
+        Index("idx_ads_owner_draft", "platform_user_id", "draft_id", "created_at"),
+        Index("idx_ads_draft_status", "draft_id", "status"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    platform_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    draft_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    draft_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    conversation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    adapter_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="created")
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    final_text_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    quote_id: Mapped[str | None] = mapped_column(String(128))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    latency_ms: Mapped[int | None] = mapped_column(BigInteger)
+    safe_error_code: Mapped[str | None] = mapped_column(String(120))
+    result_certainty: Mapped[str | None] = mapped_column(String(32))
+    external_message_id: Mapped[str | None] = mapped_column(String(160))
+    fixture_namespace: Mapped[str | None] = mapped_column(String(128), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class AgentFixtureNamespace(Base):
+    """Server-side ownership anchor for development/test-only fixture data."""
+    __tablename__ = "xy_agent_fixture_namespaces"
+    __table_args__ = (
+        UniqueConstraint("platform_user_id", "namespace", name="uk_agent_fixture_owner_namespace"),
+        Index("idx_agent_fixture_owner_created", "platform_user_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    platform_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    namespace: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    mock_next_result: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

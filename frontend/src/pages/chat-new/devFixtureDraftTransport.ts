@@ -8,7 +8,7 @@ export const FIXTURE_CONVERSATIONS = [
   { chatId: 'fixture-conversation-none', title: '开发会话 D · 无草稿', buyer: 'Fixture 买家 D' },
 ] as const
 
-export type FixtureState = 'none' | 'generating' | 'pending' | 'edited' | 'dismissed' | 'superseded' | 'send_failed' | 'sent'
+export type FixtureState = 'none' | 'generating' | 'pending' | 'edited' | 'dismissed' | 'superseded' | 'send_failed' | 'send_unknown' | 'sent'
 export type FixtureRetryOutcome = 'success' | 'failure'
 
 const STORAGE_KEY = 'xianyu:agent-draft-fixture:v1'
@@ -30,6 +30,7 @@ const draftFor = (chatId: string, status: FixtureState): DraftView | null => {
     content,
     edited_content: status === 'edited' ? '您好，我已人工核对库存。\n价格和数量请以页面展示为准。' : null,
     effective_content: status === 'edited' ? '您好，我已人工核对库存。\n价格和数量请以页面展示为准。' : content,
+    version: 1,
     status,
     chat_id: chatId,
     account_id: 'fixture-account',
@@ -71,9 +72,9 @@ export class DevFixtureDraftTransport implements DraftTransport {
   pending() { return Promise.resolve(Object.values(readStore().drafts).filter((draft): draft is DraftView => !!draft && ACTIVE_STATES.has(draft.status)).map(clone)) }
   runtime() { return Promise.resolve(fixtureRuntime) }
   async generate(input: AgentConversationInput) { return this.setState(input.chat_id, 'pending') as DraftView }
-  async update(id: DraftView['id'], nextContent: string) {
+  async update(id: DraftView['id'], nextContent: string, _version: number) {
     const draft = this.requireFixture(id)
-    const next = { ...draft, edited_content: nextContent, effective_content: nextContent, status: 'edited' as const, updated_at: timestamp() }
+    const next = { ...draft, edited_content: nextContent, effective_content: nextContent, status: 'edited' as const, version: draft.version + 1, updated_at: timestamp() }
     this.replace(next)
     return clone(next)
   }
@@ -87,6 +88,7 @@ export class DevFixtureDraftTransport implements DraftTransport {
     }
     return this.transition(id, 'sent')
   }
+  async reconcile(id: DraftView['id'], sent: boolean, _reason: string) { return this.transition(id, sent ? 'sent' : 'send_failed') }
   setState(chatId: string, status: FixtureState): DraftView | null {
     const next = draftFor(chatId, status)
     const store = readStore(); store.drafts[chatId] = next; writeStore(store)

@@ -70,7 +70,7 @@ from common.models.agent_provider_credential import AgentProviderCredential
 from common.models.agent_product_source import AgentProductSource
 from common.models.agent_tool_group import AgentToolDefinition, AgentToolGroup, AgentToolPermission
 from common.models.service_health_check import ServiceHealthCheck
-from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent
+from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent, AgentDraftSendAttempt, AgentFixtureNamespace
 from common.models.pricing import PricingPolicySettings, PricingProductOverride, PricingQuoteDecision
 from common.models.agent_debug_fixture import AgentDebugFixture
 
@@ -148,6 +148,6 @@ __all__ = [
     "AgentProductSource",
     "AgentToolGroup", "AgentToolDefinition", "AgentToolPermission",
     "ServiceHealthCheck",
-    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent",
+    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent", "AgentDraftSendAttempt", "AgentFixtureNamespace",
     "PricingPolicySettings", "PricingProductOverride", "PricingQuoteDecision", "AgentDebugFixture",
 ]

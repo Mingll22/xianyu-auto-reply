@@ -24,7 +24,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 当前用户已通过正常管理 API/UI 接入本机开发环境的真实库存商品服务，并将三个 `product.*` 工具授权给真实 DeepSeek Debug Runtime。开发例外只允许 `host.docker.internal:18080` 这一精确 host:port；production 继续 fail-closed。原生商品查询页与 Agent 工具共用 active Product Source、Router、Mapping Adapter 和安全 DTO。
 
-非目标包括自动启用 Product Intelligence、真实闲鱼发送和自动回复；本阶段只把统一 Quote Guard 接入 Draft 确认边界，不执行发送。
+非目标包括自动启用 Product Intelligence 和自动回复。真实闲鱼消息只能经用户显式确认的 Draft 发送路径提交；不支持自动发送或绕过人工确认。
 
 ## 4. 已实现能力
 
@@ -44,6 +44,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - `common/services/product_source_router.py` 的受保护价格映射只允许 `recprice`、`costprice`、`dprecprice`、`preprice` 原始字段进入受保护 Repository；实际值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径，普通商品 DTO、Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
 - `common/agent/pricing.py` 是 `cost_markup_v1`、硬底价、阶段报价、Quote 状态与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和公开 reason code。多个有效正成本候选使用 `max_positive`，旧 gross-margin 配置必须显式升级且默认不启用。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
+- Draft 确认发送使用持久化尝试记录、版本化 idempotency family 和三态结果（已确认成功、已确认失败、未知）；未知发送禁止普通重试，只能由管理员完成审计式确认。development/test 的在线聊天 fixture 按 platform user 隔离并走本地 mock adapter，production 硬拒绝该 fixture 路径。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
 - `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。
 - 同一 Provider Response 中并行执行的工具调用保存一个 parent operation 与多个 child calls，Timeline 合并为一个工具调用 Step，并保留每个子调用的 stable tool name、tool call ID、安全输入/输出、状态和耗时；顺序调用保持独立 Step。
@@ -59,7 +60,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源、三个 `product.*` 工具和 `pricing.propose_quote` 完成 grounded 问答。当前 Sales Strategy 已按 `cost_markup_v1` 配置并启用，但实际商品源 freshness 超过策略窗口时 Quote 必须返回 `manual_review`，不得生成数字价格。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；真实发送、自动回复和阶段 7 最终关闭仍未完成。
+当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”：当前用户可在隔离 Debug 工作台使用真实 DeepSeek、真实商品源、三个 `product.*` 工具和 `pricing.propose_quote` 完成 grounded 问答。当前 Sales Strategy 已按 `cost_markup_v1` 配置并启用，但实际商品源 freshness 超过策略窗口时 Quote 必须返回 `manual_review`，不得生成数字价格。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；人工确认的 Draft 发送已具备 fail-closed 状态机，自动回复和阶段 7 最终关闭仍未完成。
 
 ## 6. 关键工程约束
 

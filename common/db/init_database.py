@@ -1497,7 +1497,7 @@ class DatabaseInitializer:
         """,
 
         "xy_agent_conversations": """
-            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', platform_user_id BIGINT NULL, history_watermark DATETIME(6) NULL, last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id), KEY idx_agent_conversation_owner (platform_user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', fixture_namespace VARCHAR(128) NULL, platform_user_id BIGINT NULL, history_watermark DATETIME(6) NULL, last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id), KEY idx_ac_fixture (fixture_namespace), KEY idx_agent_conversation_owner (platform_user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_conversation_messages": """
             CREATE TABLE IF NOT EXISTS xy_agent_conversation_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, role VARCHAR(16) NOT NULL, content TEXT NOT NULL, message_type VARCHAR(32) NOT NULL DEFAULT 'text', agent_run_id BIGINT NULL, external_message_id VARCHAR(160) NULL, sent_at DATETIME(6) NULL, reply_group_id VARCHAR(64) NULL, dedup_hash VARCHAR(64) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_source_message (conversation_id, source_message_id), KEY idx_acm_conversation_created (conversation_id, created_at), KEY idx_acm_reply_group (reply_group_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -1532,7 +1532,30 @@ class DatabaseInitializer:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='开发调试商品Fixture';
         """,
         "xy_agent_reply_drafts": """
-            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', version INT NOT NULL DEFAULT 1, fixture_namespace VARCHAR(128) NULL, send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id), KEY idx_ard_fixture (fixture_namespace)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_draft_send_attempts": """
+            CREATE TABLE IF NOT EXISTS xy_agent_draft_send_attempts (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, platform_user_id BIGINT NOT NULL, draft_id BIGINT NOT NULL,
+                draft_version INT NOT NULL, conversation_id BIGINT NOT NULL, adapter_type VARCHAR(32) NOT NULL,
+                idempotency_key VARCHAR(128) NOT NULL, attempt_number INT NOT NULL DEFAULT 1, status VARCHAR(32) NOT NULL,
+                request_hash VARCHAR(64) NOT NULL, final_text_hash VARCHAR(64) NOT NULL, quote_id VARCHAR(128) NULL,
+                started_at DATETIME NULL, completed_at DATETIME NULL, latency_ms BIGINT NULL, safe_error_code VARCHAR(120) NULL,
+                result_certainty VARCHAR(32) NULL, external_message_id VARCHAR(160) NULL, fixture_namespace VARCHAR(128) NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_agent_send_attempt_idempotency (idempotency_key),
+                KEY idx_ads_owner_draft (platform_user_id,draft_id,created_at), KEY idx_ads_draft_status (draft_id,status), KEY idx_ads_fixture (fixture_namespace)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_fixture_namespaces": """
+            CREATE TABLE IF NOT EXISTS xy_agent_fixture_namespaces (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, platform_user_id BIGINT NOT NULL,
+                namespace VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'active',
+                mock_next_result VARCHAR(32) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_agent_fixture_owner_namespace (platform_user_id,namespace),
+                KEY idx_agent_fixture_owner_created (platform_user_id,created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """,
         "xy_agent_approval_actions": """
             CREATE TABLE IF NOT EXISTS xy_agent_approval_actions (id BIGINT AUTO_INCREMENT PRIMARY KEY, draft_id BIGINT NOT NULL, actor_user_id BIGINT NOT NULL, action VARCHAR(32) NOT NULL, before_content TEXT NULL, after_content TEXT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_aaa_draft_created (draft_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -1956,9 +1979,12 @@ class DatabaseInitializer:
             ("pricing_policy_version", "INT DEFAULT NULL", "quote_id"),
             ("pricing_snapshot_hash", "VARCHAR(64) DEFAULT NULL", "pricing_policy_version"),
             ("price_validation_status", "VARCHAR(32) NOT NULL DEFAULT 'not_applicable'", "pricing_snapshot_hash"),
+            ("version", "INT NOT NULL DEFAULT 1", "status"),
+            ("fixture_namespace", "VARCHAR(128) DEFAULT NULL", "version"),
         ],
         "xy_agent_conversations": [
-            ("platform_user_id", "BIGINT DEFAULT NULL", "status"),
+            ("fixture_namespace", "VARCHAR(128) DEFAULT NULL", "status"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "fixture_namespace"),
             ("history_watermark", "DATETIME(6) DEFAULT NULL", "platform_user_id"),
         ],
         "xy_agent_conversation_messages": [
@@ -2558,6 +2584,25 @@ class DatabaseInitializer:
                             logger.info("✓ xy_agent_reply_drafts: 创建 %s", index_name)
                 except Exception as e:
                     logger.warning("✗ xy_agent_reply_drafts %s 迁移失败: %s", index_name, e)
+
+            for table_name, index_name, column_name in (
+                ("xy_agent_conversations", "idx_ac_fixture", "fixture_namespace"),
+                ("xy_agent_reply_drafts", "idx_ard_fixture", "fixture_namespace"),
+            ):
+                try:
+                    exists = (await conn.execute(text("""
+                        SELECT COUNT(*) FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                          AND TABLE_NAME = :table_name
+                          AND INDEX_NAME = :index_name
+                    """), {"table_name": table_name, "index_name": index_name})).scalar() > 0
+                    if not exists:
+                        await conn.execute(text(
+                            f"ALTER TABLE {table_name} ADD KEY {index_name} ({column_name})"
+                        ))
+                        logger.info("✓ %s: 创建 %s", table_name, index_name)
+                except Exception as e:
+                    logger.warning("✗ %s %s 迁移失败: %s", table_name, index_name, e)
 
             try:
                 # xy_card_item_relations: 将旧的 uk_card_item(card_id, item_id) 替换为 uk_card_item_dock(card_id, item_id, dock_record_id)

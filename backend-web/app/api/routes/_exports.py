@@ -15,6 +15,7 @@ from . import (
     agent,
     agent_drafts,
     agent_debug_fixtures,
+    agent_fixtures,
     advertisements,
     ai,
     announcements,
@@ -189,6 +190,7 @@ api_router.include_router(search.router, tags=["商品搜索"])  # 已定义pref
 api_router.include_router(agent.status_router)
 api_router.include_router(agent_drafts.router)
 api_router.include_router(agent_debug_fixtures.router, prefix="/admin")
+api_router.include_router(agent_fixtures.router, prefix="/admin")
 api_router.include_router(product_intelligence.router)
 
 # 在线聊天
