@@ -10,6 +10,8 @@ import os
 import random
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -225,10 +227,11 @@ class PlaywrightSliderService:
                     )
                 except Exception as inner_e:
                     logger.warning(
-                        f"【{self.pure_user_id}】清理 {fname} 失败（可忽略）: {inner_e}"
+                        f"【{self.pure_user_id}】清理 {fname} 失败（可忽略）: "
+                        f"{type(inner_e).__name__}"
                     )
         except Exception as e:
-            logger.warning(f"【{self.pure_user_id}】清理 Singleton 锁文件时出错（可忽略）: {e}")
+            logger.warning(f"【{self.pure_user_id}】清理 Singleton 锁文件时出错（可忽略）: {type(e).__name__}")
 
     def init_browser(self, add_stealth_script: bool = True) -> Optional[Page]:
         """初始化浏览器 - 使用持久化上下文（参照旧框架）
@@ -253,7 +256,7 @@ class PlaywrightSliderService:
                     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
                     logger.debug(f"【{self.pure_user_id}】已设置Windows ProactorEventLoop策略")
                 except Exception as e:
-                    logger.warning(f"【{self.pure_user_id}】设置事件循环策略失败: {e}")
+                    logger.warning(f"【{self.pure_user_id}】设置事件循环策略失败: {type(e).__name__}")
             
             # 不要创建新的事件循环，让 Playwright 使用默认的
             # 创建新事件循环会导致线程切换问题
@@ -312,9 +315,9 @@ class PlaywrightSliderService:
                     break
                 except Exception as launch_e:
                     last_launch_error = launch_e
-                    err_text = str(launch_e)
                     logger.warning(
-                        f"【{self.pure_user_id}】第 {attempt}/{launch_attempts} 次启动浏览器失败: {err_text}"
+                        f"【{self.pure_user_id}】第 {attempt}/{launch_attempts} 次启动浏览器失败: "
+                        f"{type(launch_e).__name__}"
                     )
                     # 仅在还有重试机会时才清理并继续
                     if attempt < launch_attempts:
@@ -355,9 +358,7 @@ class PlaywrightSliderService:
             return self.page
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】初始化浏览器失败: {e}")
-            import traceback
-            logger.error(f"【{self.pure_user_id}】详细错误堆栈: {traceback.format_exc()}")
+            logger.error(f"【{self.pure_user_id}】初始化浏览器失败: {type(e).__name__}")
             self._cleanup()
             raise
 
@@ -377,7 +378,7 @@ class PlaywrightSliderService:
         pre_x5sec = self._read_x5sec_value()
         logger.info(
             f"【{self.pure_user_id}】滑动前 x5sec 快照："
-            f"{(pre_x5sec[:40] + '…') if pre_x5sec else '<不存在>'}"
+            f"{'<存在，值已脱敏>' if pre_x5sec else '<不存在>'}"
         )
         self.verification_checker.set_pre_x5sec(pre_x5sec)
         self.verification_checker.set_cookies_reader(self._read_all_cookies_dict)
@@ -416,10 +417,16 @@ class PlaywrightSliderService:
                                 kw in page_content for kw in ["验证码", "captcha", "滑块", "nc_1_n1z", "nc-container"]
                             )
                             if not has_captcha_keywords:
-                                logger.info(f"【{self.pure_user_id}】✅ 页面已不包含验证元素，判定为验证已通过（可能人工完成），URL: {current_url}")
+                                logger.info(
+                                    f"【{self.pure_user_id}】✅ 页面已不包含验证元素，"
+                                    "判定为验证已通过（可能人工完成，链接已脱敏）"
+                                )
                                 return True
                         except Exception as check_e:
-                            logger.warning(f"【{self.pure_user_id}】检查页面状态时出错: {check_e}")
+                            logger.warning(
+                                f"【{self.pure_user_id}】检查页面状态时出错: "
+                                f"{type(check_e).__name__}"
+                            )
                         
                         # 确实未通过，尝试点击重试按钮
                         logger.info(f"【{self.pure_user_id}】验证未通过，尝试点击重试按钮")
@@ -487,7 +494,10 @@ class PlaywrightSliderService:
                             continue
 
                 except Exception as e:
-                    logger.error(f"【{self.pure_user_id}】第{attempt}次处理滑块验证时出错: {str(e)}")
+                    logger.error(
+                        f"【{self.pure_user_id}】第{attempt}次处理滑块验证时出错: "
+                        f"{type(e).__name__}"
+                    )
                     if attempt < max_retries:
                         continue
 
@@ -507,7 +517,7 @@ class PlaywrightSliderService:
             return False
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】滑块验证异常: {e}")
+            logger.error(f"【{self.pure_user_id}】滑块验证异常: {type(e).__name__}")
             return False
 
     def run(
@@ -515,6 +525,7 @@ class PlaywrightSliderService:
         url: str,
         browser_timeout: int = 20,
         url_provider: Optional[Callable[[], Optional[str]]] = None,
+        existing_cookies_str: str = "",
     ) -> Tuple[bool, Optional[Dict[str, str]]]:
         """
         运行滑块验证流程
@@ -538,60 +549,33 @@ class PlaywrightSliderService:
         timed_out = False
         
         def _force_close_on_timeout():
-            """超时后强制关闭浏览器，解除阻塞的 Playwright 调用"""
+            """超时后强制杀掉浏览器进程树，解除阻塞的 Playwright 调用。
+
+            关键：这里绝不能调用 self.context.close()/self.browser.close()。
+            本回调运行在 threading.Timer 的独立线程，而 sync Playwright 对象
+            绑定其创建线程（浏览器任务线程池的某个线程）。跨线程关闭会抛
+            "cannot switch to a different thread" 而失败，历史上正因如此导致
+            Chrome 无法回收、堆积成 <defunct> 僵尸进程，最终 "can't start new
+            thread"。因此超时路径只按 user_data_dir 做 OS 级进程强杀（跨线程
+            安全）；强杀后创建线程上阻塞的 Playwright 调用会立即抛错返回，再由
+            run() 的 finally 在正确的线程上执行 self.close() 完成 Playwright
+            侧清理。
+            """
             nonlocal timed_out
             timed_out = True
-            logger.error(f"【{self.pure_user_id}】⏰ 浏览器超时守护触发（{browser_timeout}秒），强制关闭浏览器释放资源")
-            
-            # 先记录浏览器进程PID（用于兜底强杀）
-            browser_pid = None
-            try:
-                if hasattr(self, 'context') and self.context:
-                    # persistent_context 模式下，browser 属性可能不存在
-                    # 尝试从 context 获取 browser 再获取 PID
-                    ctx_browser = getattr(self.context, 'browser', None)
-                    if ctx_browser:
-                        proc = getattr(ctx_browser, 'process', None)
-                        if proc:
-                            browser_pid = proc.pid
-                elif hasattr(self, 'browser') and self.browser:
-                    proc = getattr(self.browser, 'process', None)
-                    if proc:
-                        browser_pid = proc.pid
-            except Exception:
-                pass
-            
-            # 尝试通过 Playwright API 关闭
-            try:
-                if hasattr(self, 'context') and self.context:
-                    self.context.close()
-                elif hasattr(self, 'browser') and self.browser:
-                    self.browser.close()
-                logger.info(f"【{self.pure_user_id}】超时守护：浏览器已通过API关闭")
-                return
-            except Exception as e:
-                logger.warning(f"【{self.pure_user_id}】超时关闭浏览器API调用失败: {e}")
-            
-            # 兜底：通过PID强制杀掉浏览器进程树
-            if browser_pid:
-                try:
-                    import subprocess
-                    import sys
-                    if sys.platform == 'win32':
-                        subprocess.run(
-                            ['taskkill', '/F', '/PID', str(browser_pid), '/T'],
-                            capture_output=True, timeout=5
-                        )
-                    else:
-                        import signal
-                        os.killpg(os.getpgid(browser_pid), signal.SIGKILL)
-                    logger.info(f"【{self.pure_user_id}】超时守护：已强制终止浏览器进程 PID={browser_pid}")
-                except Exception as kill_e:
-                    logger.warning(f"【{self.pure_user_id}】强制杀进程失败: {kill_e}")
+            logger.error(f"【{self.pure_user_id}】⏰ 浏览器超时守护触发（{browser_timeout}秒），强制杀掉浏览器进程释放资源")
+            killed = self._kill_browser_processes()
+            if killed > 0:
+                logger.info(f"【{self.pure_user_id}】超时守护：已强杀 {killed} 个浏览器进程")
+            elif killed < 0:
+                logger.info(f"【{self.pure_user_id}】超时守护：已尝试强杀本次浏览器进程")
+            else:
+                logger.warning(f"【{self.pure_user_id}】超时守护：未匹配到需强杀的浏览器进程（可能尚未启动或已退出）")
         
         try:
             # 初始化浏览器
             self.init_browser()
+            self._inject_cookies_from_string(existing_cookies_str)
             browser_start_time = time.time()
             logger.info(f"【{self.pure_user_id}】浏览器已启动，{browser_timeout}秒内未完成验证将自动关闭")
 
@@ -611,12 +595,15 @@ class PlaywrightSliderService:
                         return fresh
                     logger.info(f"【{self.pure_user_id}】重新获取验证链接返回空，沿用原链接")
                 except Exception as up_e:
-                    logger.warning(f"【{self.pure_user_id}】重新获取验证链接异常，沿用原链接: {up_e}")
+                    logger.warning(
+                        f"【{self.pure_user_id}】重新获取验证链接异常，沿用原链接: "
+                        f"{type(up_e).__name__}"
+                    )
                 return None
 
             def _load_and_read(target_url: str) -> Optional[str]:
                 """导航到目标URL并读取页面内容。返回 page_content；需要中止时返回 None。"""
-                logger.info(f"【{self.pure_user_id}】导航到URL: {target_url}")
+                logger.info(f"【{self.pure_user_id}】导航到验证页面（链接已脱敏）")
                 try:
                     # goto 超时设为 browser_timeout 的一半，确保不会卡住超过总超时
                     goto_timeout = min(browser_timeout * 1000 // 2, 15000)
@@ -626,7 +613,10 @@ class PlaywrightSliderService:
                         logger.warning(f"【{self.pure_user_id}】页面加载被超时守护中断")
                         return None
                     # 页面加载可能会有各种异常，但只要页面对象存在就继续
-                    logger.warning(f"【{self.pure_user_id}】页面加载异常，尝试继续: {str(e)}")
+                    logger.warning(
+                        f"【{self.pure_user_id}】页面加载异常，尝试继续"
+                        f"（error_type={type(e).__name__}，链接已脱敏）"
+                    )
                     time.sleep(1)
 
                 if timed_out:
@@ -715,14 +705,18 @@ class PlaywrightSliderService:
                         # 不等待networkidle，直接继续（参照旧框架）
                         logger.info(f"【{self.pure_user_id}】开始获取cookie")
                     except Exception as e:
-                        logger.debug(f"【{self.pure_user_id}】等待页面响应时出错: {str(e)}")
+                        logger.debug(
+                            f"【{self.pure_user_id}】等待页面响应时出错: {type(e).__name__}"
+                        )
 
                     # 获取cookie
                     try:
                         cookies = self._get_cookies_after_success()
                         logger.info(f"【{self.pure_user_id}】已获取cookie，准备关闭浏览器")
                     except Exception as e:
-                        logger.warning(f"【{self.pure_user_id}】获取cookie时出错: {str(e)}")
+                        logger.warning(
+                            f"【{self.pure_user_id}】获取cookie时出错: {type(e).__name__}"
+                        )
 
                     return success, cookies
                 else:
@@ -734,9 +728,13 @@ class PlaywrightSliderService:
 
         except Exception as e:
             if timed_out:
-                logger.warning(f"【{self.pure_user_id}】执行过程被超时守护中断: {str(e)}")
+                logger.warning(
+                    f"【{self.pure_user_id}】执行过程被超时守护中断: {type(e).__name__}"
+                )
             else:
-                logger.error(f"【{self.pure_user_id}】执行过程中出错: {str(e)}")
+                logger.error(
+                    f"【{self.pure_user_id}】执行过程中出错: {type(e).__name__}"
+                )
             return False, None
 
         finally:
@@ -785,6 +783,52 @@ class PlaywrightSliderService:
             return {c["name"]: c["value"] for c in (self.context.cookies() if self.context else [])}
         except Exception:
             return {}
+
+    def _inject_cookies_from_string(self, cookies_str: str) -> None:
+        """Seed the challenge browser with the backend's current credentials.
+
+        The database contract is a flat Cookie header, so the original scope is
+        unavailable.  Existing Goofish cookies with the same names are removed
+        before applying the repository's canonical ``.goofish.com``/``/``
+        scope; otherwise a persistent profile can send both stale and current
+        values.  ``__Host-`` cookies cannot be reconstructed safely and are
+        deliberately skipped.
+        """
+        if not cookies_str or not self.context:
+            return
+        from common.utils.xianyu_utils import trans_cookies
+
+        all_cookies = trans_cookies(cookies_str)
+        parsed_cookies = {
+            str(name): str(value)
+            for name, value in all_cookies.items()
+            if not str(name).startswith("__Host-")
+        }
+        cookie_records = [
+            {
+                "name": name,
+                "value": value,
+                "domain": ".goofish.com",
+                "path": "/",
+                "secure": True,
+            }
+            for name, value in parsed_cookies.items()
+        ]
+        if not cookie_records:
+            return
+        cookie_name_pattern = re.compile(
+            "^(?:" + "|".join(re.escape(name) for name in parsed_cookies) + ")$"
+        )
+        self.context.clear_cookies(
+            name=cookie_name_pattern,
+            domain=re.compile(r"(^|\.)goofish\.com$"),
+        )
+        self.context.add_cookies(cookie_records)
+        logger.info(
+            f"【{self.pure_user_id}】验证浏览器已同步当前后端 Cookie"
+            f"（{len(cookie_records)} 个，跳过 {len(all_cookies) - len(cookie_records)} 个"
+            "无法安全恢复作用域的 Cookie，值已脱敏）"
+        )
 
     def _click_slider_refresh(self) -> None:
         """点击滑块验证失败后的重试/刷新按钮，让滑块重新加载。
@@ -847,7 +891,7 @@ class PlaywrightSliderService:
         pre_x5sec = self._read_x5sec_value()
         logger.info(
             f"【{self.pure_user_id}】滑动前 x5sec 快照："
-            f"{(pre_x5sec[:40] + '…') if pre_x5sec else '<不存在>'}"
+            f"{'<存在，值已脱敏>' if pre_x5sec else '<不存在>'}"
         )
         # 同步给 checker，后续二次确认会用
         self.verification_checker.set_pre_x5sec(pre_x5sec)
@@ -893,10 +937,16 @@ class PlaywrightSliderService:
                                 kw in page_content for kw in ["验证码", "captcha", "滑块", "nc_1_n1z", "nc-container"]
                             )
                             if not has_captcha_keywords:
-                                logger.info(f"【{self.pure_user_id}】✅ 页面已不包含验证元素，判定为验证已通过（可能人工完成），URL: {current_url}")
+                                logger.info(
+                                    f"【{self.pure_user_id}】✅ 页面已不包含验证元素，"
+                                    "判定为验证已通过（可能人工完成，链接已脱敏）"
+                                )
                                 return True
                         except Exception as check_e:
-                            logger.warning(f"【{self.pure_user_id}】检查页面状态时出错: {check_e}")
+                            logger.warning(
+                                f"【{self.pure_user_id}】检查页面状态时出错: "
+                                f"{type(check_e).__name__}"
+                            )
                         
                         # 确实未通过，尝试点击重试按钮
                         logger.info(f"【{self.pure_user_id}】验证未通过，尝试点击重试按钮")
@@ -931,7 +981,13 @@ class PlaywrightSliderService:
                         continue
 
                     # 检查验证结果
-                    success = self.verification_checker.check_verification_success_fast(slider_button)
+                    # 二次确认（等 x5sec 落盘）的等待上限按"距浏览器超时的剩余预算"动态给定，
+                    # 预留 3 秒安全边际给后续取 cookie，避免二次确认等太久被超时守护强杀。
+                    elapsed = time.time() - browser_start_time
+                    confirm_budget = max(1.0, browser_timeout - elapsed - 3.0)
+                    success = self.verification_checker.check_verification_success_fast(
+                        slider_button, max_confirm_wait=confirm_budget
+                    )
 
                     if success:
                         logger.info(f"【{self.pure_user_id}】✅ 滑块验证成功（第{attempt}次）")
@@ -968,7 +1024,10 @@ class PlaywrightSliderService:
                             continue
 
                 except Exception as e:
-                    logger.error(f"【{self.pure_user_id}】第{attempt}次处理滑块验证时出错: {str(e)}")
+                    logger.error(
+                        f"【{self.pure_user_id}】第{attempt}次处理滑块验证时出错: "
+                        f"{type(e).__name__}"
+                    )
                     if attempt < max_retries:
                         continue
 
@@ -988,7 +1047,7 @@ class PlaywrightSliderService:
             return False
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】滑块验证异常: {e}")
+            logger.error(f"【{self.pure_user_id}】滑块验证异常: {type(e).__name__}")
             return False
 
     def _simulate_slide(self, slider_button: ElementHandle, trajectory: List[Tuple[float, float, float]]) -> bool:
@@ -1035,14 +1094,14 @@ class PlaywrightSliderService:
                 )
                 time.sleep(random.uniform(0.1, 0.25))
             except Exception as e:
-                logger.warning(f"【{self.pure_user_id}】移动到滑块失败: {e}，继续尝试")
+                logger.warning(f"【{self.pure_user_id}】移动到滑块失败: {type(e).__name__}，继续尝试")
 
             # 第二阶段：悬停在滑块上
             try:
                 slider_button.hover(timeout=2000)
                 time.sleep(random.uniform(0.1, 0.3))
             except Exception as e:
-                logger.warning(f"【{self.pure_user_id}】悬停滑块失败: {e}")
+                logger.warning(f"【{self.pure_user_id}】悬停滑块失败: {type(e).__name__}")
 
             # 第三阶段：按下鼠标
             try:
@@ -1051,7 +1110,7 @@ class PlaywrightSliderService:
                 self.page.mouse.down()
                 time.sleep(random.uniform(0.05, 0.15))
             except Exception as e:
-                logger.error(f"【{self.pure_user_id}】按下鼠标失败: {e}")
+                logger.error(f"【{self.pure_user_id}】按下鼠标失败: {type(e).__name__}")
                 return False
 
             # 第四阶段：执行滑动轨迹
@@ -1115,7 +1174,10 @@ class PlaywrightSliderService:
                         }}
                     """)
                 except Exception as e:
-                    logger.debug(f"【{self.pure_user_id}】触发click事件失败（可忽略）: {e}")
+                    logger.debug(
+                        f"【{self.pure_user_id}】触发click事件失败（可忽略）: "
+                        f"{type(e).__name__}"
+                    )
 
                 elapsed_time = time.time() - start_time
                 logger.info(f"【{self.pure_user_id}】滑动完成: 耗时={elapsed_time:.2f}秒, 最终位置=({current_x:.1f}, {current_y:.1f})")
@@ -1123,9 +1185,9 @@ class PlaywrightSliderService:
                 return True
 
             except Exception as e:
-                logger.error(f"【{self.pure_user_id}】执行滑动轨迹失败: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
+                logger.error(
+                    f"【{self.pure_user_id}】执行滑动轨迹失败: {type(e).__name__}"
+                )
                 try:
                     self.page.mouse.up()
                 except Exception:
@@ -1133,9 +1195,7 @@ class PlaywrightSliderService:
                 return False
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】滑动模拟异常: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
+            logger.error(f"【{self.pure_user_id}】滑动模拟异常: {type(e).__name__}")
             return False
 
     def _get_cookies_after_success(self) -> Optional[Dict[str, str]]:
@@ -1155,7 +1215,10 @@ class PlaywrightSliderService:
                 current_url = self.page.url or ""
             except Exception:
                 pass
-            logger.info(f"【{self.pure_user_id}】当前页面URL: {current_url}")
+            logger.info(
+                f"【{self.pure_user_id}】当前页面状态: "
+                f"{'仍在验证页' if 'punish' in current_url else '已离开验证页'}"
+            )
 
             try:
                 logger.info(f"【{self.pure_user_id}】当前页面标题: {self.page.title()}")
@@ -1170,7 +1233,7 @@ class PlaywrightSliderService:
             if any(k in current_url for k in punish_kw):
                 logger.error(
                     f"【{self.pure_user_id}】❌ 取cookie前发现URL仍在punish，"
-                    f"验证未真正通过，跳过cookie获取: {current_url[:120]}"
+                    "验证未真正通过，跳过cookie获取（链接已脱敏）"
                 )
                 return None
 
@@ -1194,10 +1257,7 @@ class PlaywrightSliderService:
                 lname = name.lower()
                 if lname.startswith("x5") or "x5sec" in lname:
                     filtered[name] = value
-                    logger.info(
-                        f"【{self.pure_user_id}】x5相关cookie已获取: {name} = "
-                        f"{value[:80]}{'...' if len(value) > 80 else ''}"
-                    )
+                    logger.info(f"【{self.pure_user_id}】x5相关cookie已获取: {name}（值已脱敏）")
 
             logger.info(
                 f"【{self.pure_user_id}】找到{len(filtered)}个x5相关cookies: "
@@ -1215,8 +1275,117 @@ class PlaywrightSliderService:
             return filtered
 
         except Exception as e:
-            logger.error(f"【{self.pure_user_id}】获取滑块验证成功后的cookie失败: {str(e)}")
+            logger.error(
+                f"【{self.pure_user_id}】获取滑块验证成功后的cookie失败: "
+                f"{type(e).__name__}"
+            )
             return None
+
+    def _kill_browser_processes(self) -> int:
+        """按本次唯一的 user_data_dir 精确强杀 Chromium 进程（含子进程）。
+
+        仅用于超时守护等"跨线程"场景：sync Playwright 对象绑定创建线程，
+        无法在定时器线程上安全关闭；OS 级按进程强杀则跨线程安全、Linux/
+        Windows 均可靠。BROWSER_ARGS 含 --no-zygote，Chromium 各子进程命令行
+        都会带 --user-data-dir，故按 user_data_dir 匹配可覆盖主进程与子进程。
+
+        user_data_dir 每个实例唯一（见 __init__），只匹配命令行包含该目录的
+        进程，绝不误伤用户自己的 Chrome。
+
+        Returns:
+            实际强杀的进程数量；Windows 无法精确计数时返回 -1 表示"已尝试"；
+            未匹配到任何进程返回 0。
+        """
+        udir = getattr(self, 'user_data_dir', '') or ''
+        if not udir:
+            return 0
+        try:
+            if sys.platform == 'win32':
+                # Windows：用 WMI 精确匹配 --user-data-dir 启动参数后强杀。
+                # 用 -match + [regex]::Escape + 右边界，避免 user_1 误伤 user_10，
+                # 也不会命中用户自己的 Chrome（该目录为本项目专用）。
+                ps = (
+                    "$re = '--user-data-dir[= ]' + [regex]::Escape('" + udir + "') "
+                    "+ '($|[\\s\"''])'; "
+                    "Get-CimInstance Win32_Process | "
+                    "Where-Object { $_.CommandLine -match $re } | "
+                    "ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force "
+                    "-ErrorAction SilentlyContinue } catch {} }"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                    capture_output=True, timeout=15,
+                )
+                return -1
+            # Linux/macOS：按命令行匹配后逐个 SIGKILL
+            return self._kill_by_cmdline_match(udir)
+        except Exception as e:
+            logger.warning(f"【{self.pure_user_id}】超时强杀浏览器进程失败（可忽略）: {type(e).__name__}")
+            return 0
+
+    def _kill_by_cmdline_match(self, udir: str) -> int:
+        """（非 Windows）扫描进程命令行，SIGKILL 所有以本次 user_data_dir 启动的进程。
+
+        优先读取 /proc（Linux/Docker 主场景，纯 stdlib、无需 psutil）；无 /proc
+        的环境（如 macOS）退回 ps 命令兜底。
+
+        为避免 user_1 误伤 user_10 这类前缀包含，匹配 --user-data-dir 启动参数
+        且其后为边界（空格/引号/结尾），而不是简单的子串包含；同时该目录
+        （browser_data/user_*）为本项目专用，绝不会命中用户自己的 Chrome。
+
+        Args:
+            udir: 本次实例唯一的 user_data_dir，用于精确匹配
+
+        Returns:
+            实际强杀的进程数量
+        """
+        # --user-data-dir=<udir> 或 --user-data-dir <udir>，其后必须是边界字符
+        pattern = re.compile(r"--user-data-dir[= ]" + re.escape(udir) + r"(?=$|[\s\"'])")
+        self_pid = os.getpid()
+        killed = 0
+        if os.path.isdir("/proc"):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == self_pid:
+                    continue
+                try:
+                    with open(f"/proc/{entry}/cmdline", "rb") as f:
+                        cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                if pattern.search(cmdline):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        killed += 1
+                    except (ProcessLookupError, PermissionError):
+                        continue
+            return killed
+        # 无 /proc：用 ps 兜底
+        try:
+            out = subprocess.run(
+                ["ps", "-eo", "pid=,command="],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        except Exception:
+            return killed
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or not pattern.search(line):
+                continue
+            pid_str = line.split(None, 1)[0]
+            if not pid_str.isdigit():
+                continue
+            pid = int(pid_str)
+            if pid == self_pid:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                continue
+        return killed
 
     def _cleanup(self):
         """清理资源 - 与旧框架保持一致的简洁实现"""
@@ -1231,7 +1400,7 @@ class PlaywrightSliderService:
         except Exception as e:
             # 忽略线程错误，这是正常的清理过程
             if "cannot switch to a different thread" not in str(e):
-                logger.warning(f"【{pure_id}】关闭页面时出错: {e}")
+                logger.warning(f"【{pure_id}】关闭页面时出错: {type(e).__name__}")
 
         # 关闭上下文（持久化上下文模式下，关闭context即可）
         try:
@@ -1242,7 +1411,7 @@ class PlaywrightSliderService:
         except Exception as e:
             # 忽略线程错误，这是正常的清理过程
             if "cannot switch to a different thread" not in str(e):
-                logger.warning(f"【{pure_id}】关闭上下文时出错: {e}")
+                logger.warning(f"【{pure_id}】关闭上下文时出错: {type(e).__name__}")
 
         # 持久化上下文模式下，browser可能为None，跳过关闭
         try:
@@ -1253,7 +1422,7 @@ class PlaywrightSliderService:
         except Exception as e:
             # 忽略线程错误，这是正常的清理过程
             if "cannot switch to a different thread" not in str(e):
-                logger.warning(f"【{pure_id}】关闭浏览器时出错: {e}")
+                logger.warning(f"【{pure_id}】关闭浏览器时出错: {type(e).__name__}")
 
         # 【修复】同步停止Playwright，确保资源真正释放
         try:
@@ -1264,7 +1433,7 @@ class PlaywrightSliderService:
         except Exception as e:
             # 忽略线程错误，这是正常的清理过程
             if "cannot switch to a different thread" not in str(e):
-                logger.warning(f"【{pure_id}】停止Playwright时出错: {e}")
+                logger.warning(f"【{pure_id}】停止Playwright时出错: {type(e).__name__}")
 
         # 注意：不清理user_data_dir，保持浏览器数据持久化
 
@@ -1283,7 +1452,7 @@ class PlaywrightSliderService:
                 self._account_lock_acquired = False
                 logger.info(f"【{pure_id}】账号级浏览器互斥锁已释放")
             except Exception as e:
-                logger.warning(f"【{pure_id}】释放账号锁时出错: {e}")
+                logger.warning(f"【{pure_id}】释放账号锁时出错: {type(e).__name__}")
 
         # 释放槽位（只有获取过槽位才释放）
         if getattr(self, '_slot_acquired', False):
@@ -1292,7 +1461,7 @@ class PlaywrightSliderService:
                 self._slot_acquired = False
                 logger.info(f"【{pure_id}】槽位已释放")
             except Exception as e:
-                logger.warning(f"【{pure_id}】释放槽位时出错: {e}")
+                logger.warning(f"【{pure_id}】释放槽位时出错: {type(e).__name__}")
 
         logger.info(f"【{pure_id}】资源清理完成")
 
@@ -1314,7 +1483,7 @@ class PlaywrightSliderService:
         except Exception as e:
             try:
                 pure_id = getattr(self, 'pure_user_id', 'unknown')
-                logger.debug(f"【{pure_id}】析构函数清理时出错: {e}")
+                logger.debug(f"【{pure_id}】析构函数清理时出错: {type(e).__name__}")
             except Exception:
                 pass
 
@@ -1338,6 +1507,7 @@ def run_slider_verification(
     headless: bool = False,
     browser_timeout: int = 20,
     url_provider: Optional[Callable[[], Optional[str]]] = None,
+    existing_cookies_str: str = "",
 ) -> Tuple[bool, Optional[Dict[str, str]]]:
     """在独立进程中运行滑块验证（模块级别函数，支持ProcessPoolExecutor）
     
@@ -1348,6 +1518,7 @@ def run_slider_verification(
         headless: 是否无头模式
         browser_timeout: 浏览器验证超时时间（秒），默认20秒
         url_provider: 可选回调，浏览器就绪后用于重新获取新鲜验证链接，避免链接过期
+        existing_cookies_str: 后端当前 Cookie 快照，导航前注入浏览器上下文
         
     Returns:
         (是否成功, cookies字典)
@@ -1359,9 +1530,14 @@ def run_slider_verification(
             enable_learning=enable_learning,
             headless=headless
         )
-        return slider.run(url, browser_timeout=browser_timeout, url_provider=url_provider)
+        return slider.run(
+            url,
+            browser_timeout=browser_timeout,
+            url_provider=url_provider,
+            existing_cookies_str=existing_cookies_str,
+        )
     except Exception as e:
-        logger.error(f"【{user_id}】滑块验证进程执行失败: {e}")
+        logger.error(f"【{user_id}】滑块验证进程执行失败: {type(e).__name__}")
         return False, None
     finally:
         # 确保资源被释放，即使发生异常
@@ -1369,5 +1545,8 @@ def run_slider_verification(
             try:
                 slider.close()
             except Exception as close_e:
-                logger.warning(f"【{user_id}】滑块验证清理资源时出错: {close_e}")
+                logger.warning(
+                    f"【{user_id}】滑块验证清理资源时出错: "
+                    f"{type(close_e).__name__}"
+                )
 

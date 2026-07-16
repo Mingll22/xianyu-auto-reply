@@ -1,0 +1,11 @@
+# Vite 开发镜像：仅安装 Node 依赖，不安装 Playwright 或构建 Nginx 静态产物。
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+EXPOSE 9000
+
+CMD ["npm", "run", "dev"]

@@ -1,0 +1,852 @@
+"""Incremental canonical conversation synchronization and provenance reconciliation."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Protocol
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from common.core.config import get_settings
+from common.db.redis_client import distributed_lock
+from common.models import (
+    AgentApprovalAction,
+    AgentConversation,
+    AgentDraftSendAttempt,
+    AgentReplyDraft,
+    AgentRun,
+    CanonicalConversation,
+    CanonicalConversationMessage,
+    ConversationMessageProvenance,
+    ConversationSyncCursor,
+    ConversationSyncRun,
+)
+
+
+class ConversationSyncError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def utc_now() -> datetime:
+    # MySQL DATETIME does not preserve timezone offsets. Store UTC-naive values
+    # consistently so a persisted cursor remains comparable after reload.
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def normalize_message_content(content: str) -> str:
+    """Stable, conservative normalization used only for identity/reconciliation."""
+    return re.sub(r"\s+", " ", (content or "").strip()).casefold()
+
+
+def normalized_content_hash(content: str) -> str:
+    return hashlib.sha256(normalize_message_content(content).encode("utf-8")).hexdigest()
+
+
+def remote_identity_key(message: "RemoteMessage") -> tuple[str, str]:
+    if message.platform_message_id:
+        return f"id:{message.platform_message_id}", "high"
+    material = "|".join(
+        (
+            message.sender_platform_id or "",
+            message.message_type,
+            message.created_at.isoformat(timespec="milliseconds"),
+            normalized_content_hash(message.content),
+        )
+    )
+    return f"fallback:{hashlib.sha256(material.encode('utf-8')).hexdigest()}", "low"
+
+
+@dataclass(frozen=True)
+class RemoteConversation:
+    platform_conversation_id: str
+    counterparty_id: str | None
+    remote_updated_at: datetime | None
+    last_message_at: datetime | None
+
+
+@dataclass(frozen=True)
+class RemoteMessage:
+    platform_conversation_id: str
+    platform_message_id: str | None
+    client_message_id: str | None
+    sender_platform_id: str | None
+    sender_role: str
+    direction: str
+    message_type: str
+    content: str
+    created_at: datetime
+    updated_at: datetime | None = None
+    delivery_status: str = "observed"
+    is_recalled: bool = False
+    is_edited: bool = False
+    attachment_count: int = 0
+    attachment_fingerprints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RemotePage:
+    items: tuple[RemoteConversation | RemoteMessage, ...]
+    next_cursor: str | None
+    has_more: bool
+
+
+class ConversationSyncProvider(Protocol):
+    async def list_conversations(self, *, cursor: str | None, limit: int) -> RemotePage: ...
+
+    async def list_messages(
+        self, *, platform_conversation_id: str, cursor: str | None, limit: int
+    ) -> RemotePage: ...
+
+
+@dataclass(frozen=True)
+class ConversationSyncSettings:
+    page_size: int = 50
+    max_pages: int = 20
+    overlap_seconds: int = 300
+    reconciliation_window_seconds: int = 120
+    lock_seconds: int = 180
+
+    @classmethod
+    def configured(cls) -> "ConversationSyncSettings":
+        settings = get_settings()
+        return cls(
+            page_size=settings.conversation_sync_page_size,
+            max_pages=settings.conversation_sync_max_pages,
+            overlap_seconds=settings.conversation_sync_overlap_seconds,
+            reconciliation_window_seconds=settings.conversation_reconciliation_window_seconds,
+            lock_seconds=settings.conversation_sync_lock_seconds,
+        )
+
+
+@dataclass
+class SyncCounters:
+    fetched: int = 0
+    inserted: int = 0
+    updated: int = 0
+    deduplicated: int = 0
+    ambiguous: int = 0
+    events: dict[str, int] = field(default_factory=dict)
+
+    def event(self, name: str, amount: int = 1) -> None:
+        self.events[name] = self.events.get(name, 0) + amount
+
+
+def default_remote_origin(message: RemoteMessage, identity_confidence: str) -> dict[str, object]:
+    if message.sender_role == "buyer":
+        return {
+            "content_origin": "human",
+            "dispatch_origin": "external_unknown",
+            "reply_type": "human",
+            "origin_confidence": identity_confidence,
+        }
+    if message.sender_role == "system":
+        return {
+            "content_origin": "system",
+            "dispatch_origin": "system",
+            "reply_type": "unknown",
+            "origin_confidence": "high",
+        }
+    if message.sender_role == "seller":
+        return {
+            "content_origin": "imported_unknown",
+            "dispatch_origin": "external_unknown",
+            "reply_type": "probable_human" if identity_confidence == "high" else "unknown",
+            "origin_confidence": "low",
+        }
+    return {
+        "content_origin": "imported_unknown",
+        "dispatch_origin": "external_unknown",
+        "reply_type": "unknown",
+        "origin_confidence": "low",
+    }
+
+
+class ConversationSyncService:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        platform_user_id: int,
+        account_id: str,
+        provider: ConversationSyncProvider,
+        settings: ConversationSyncSettings | None = None,
+    ):
+        self.session = session
+        self.platform_user_id = platform_user_id
+        self.account_id = account_id
+        self.provider = provider
+        self.settings = settings or ConversationSyncSettings.configured()
+
+    async def sync_conversations(self, *, trigger_source: str = "manual") -> ConversationSyncRun:
+        return await self._with_run_and_lock(
+            scope="conversations",
+            platform_conversation_id=None,
+            trigger_source=trigger_source,
+            operation=self._sync_conversations_locked,
+        )
+
+    async def sync_messages(
+        self, *, platform_conversation_id: str, trigger_source: str = "manual"
+    ) -> ConversationSyncRun:
+        if not platform_conversation_id or len(platform_conversation_id) > 160:
+            raise ConversationSyncError("CONVERSATION_SYNC_INVALID_ID", "会话 ID 无效")
+
+        async def operation(run: ConversationSyncRun, counters: SyncCounters) -> None:
+            await self._sync_messages_locked(platform_conversation_id, run, counters)
+
+        return await self._with_run_and_lock(
+            scope="messages",
+            platform_conversation_id=platform_conversation_id,
+            trigger_source=trigger_source,
+            operation=operation,
+        )
+
+    async def _with_run_and_lock(
+        self, *, scope: str, platform_conversation_id: str | None, trigger_source: str, operation
+    ) -> ConversationSyncRun:
+        started = utc_now()
+        run = ConversationSyncRun(
+            sync_run_id=uuid.uuid4().hex,
+            platform_user_id=self.platform_user_id,
+            account_id=self.account_id,
+            scope=scope,
+            platform_conversation_id=platform_conversation_id,
+            trigger_source=trigger_source,
+            started_at=started,
+            status="running",
+            safe_event_counts_json={"sync_started": 1},
+        )
+        self.session.add(run)
+        await self.session.commit()
+        run_db_id = run.id
+        counters = SyncCounters(events={"sync_started": 1})
+        lock_name = ":".join(
+            (
+                "conversation_sync",
+                str(self.platform_user_id),
+                self.account_id,
+                scope,
+                platform_conversation_id or "account",
+            )
+        )
+        try:
+            async with distributed_lock(
+                lock_name,
+                expire=self.settings.lock_seconds,
+                blocking=False,
+                timeout=0,
+            ) as lock:
+                if not lock.is_locked:
+                    raise ConversationSyncError("CONVERSATION_SYNC_LOCKED", "同一同步范围已有任务运行")
+                await operation(run, counters)
+                run.status = "success"
+                run.finished_at = utc_now()
+                self._apply_counters(run, counters)
+                await self.session.commit()
+                return run
+        except Exception as exc:
+            await self.session.rollback()
+            persisted = (
+                await self.session.execute(
+                    select(ConversationSyncRun).where(ConversationSyncRun.id == run_db_id)
+                )
+            ).scalar_one()
+            persisted.status = "failed"
+            persisted.finished_at = utc_now()
+            persisted.error_code = getattr(exc, "code", "CONVERSATION_SYNC_FAILED")
+            counters.event("sync_failed")
+            self._apply_counters(persisted, counters)
+            await self._mark_cursor_failure(scope, platform_conversation_id, persisted.error_code)
+            await self.session.commit()
+            if isinstance(exc, ConversationSyncError):
+                raise
+            raise ConversationSyncError("CONVERSATION_SYNC_FAILED", "会话同步失败") from exc
+
+    @staticmethod
+    def _apply_counters(run: ConversationSyncRun, counters: SyncCounters) -> None:
+        run.fetched_count = counters.fetched
+        run.inserted_count = counters.inserted
+        run.updated_count = counters.updated
+        run.deduplicated_count = counters.deduplicated
+        run.ambiguous_count = counters.ambiguous
+        run.safe_event_counts_json = dict(counters.events)
+
+    async def _cursor(self, scope: str, platform_conversation_id: str | None) -> ConversationSyncCursor:
+        key = platform_conversation_id or ""
+        row = (
+            await self.session.execute(
+                select(ConversationSyncCursor)
+                .where(
+                    ConversationSyncCursor.platform_user_id == self.platform_user_id,
+                    ConversationSyncCursor.account_id == self.account_id,
+                    ConversationSyncCursor.scope == scope,
+                    ConversationSyncCursor.platform_conversation_id == key,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = ConversationSyncCursor(
+                platform_user_id=self.platform_user_id,
+                account_id=self.account_id,
+                scope=scope,
+                platform_conversation_id=key,
+            )
+            self.session.add(row)
+            await self.session.flush()
+        row.last_attempt_at = utc_now()
+        return row
+
+    async def _mark_cursor_failure(
+        self, scope: str, platform_conversation_id: str | None, error_code: str
+    ) -> None:
+        cursor = await self._cursor(scope, platform_conversation_id)
+        cursor.consecutive_failures += 1
+        cursor.last_error_code = error_code
+
+    async def _sync_conversations_locked(
+        self, run: ConversationSyncRun, counters: SyncCounters
+    ) -> None:
+        cursor_row = await self._cursor("conversations", None)
+        cutoff = (
+            cursor_row.watermark_at - timedelta(seconds=self.settings.overlap_seconds)
+            if cursor_row.watermark_at
+            else None
+        )
+        remote_cursor: str | None = None
+        newest_seen = cursor_row.watermark_at
+        for _ in range(self.settings.max_pages):
+            page = await self.provider.list_conversations(
+                cursor=remote_cursor, limit=self.settings.page_size
+            )
+            conversations = [row for row in page.items if isinstance(row, RemoteConversation)]
+            counters.fetched += len(conversations)
+            counters.event("conversations_fetched", len(conversations))
+            stop = False
+            for remote in conversations:
+                if cutoff and remote.remote_updated_at and remote.remote_updated_at < cutoff:
+                    stop = True
+                    continue
+                row = (
+                    await self.session.execute(
+                        select(CanonicalConversation).where(
+                            CanonicalConversation.platform_user_id == self.platform_user_id,
+                            CanonicalConversation.account_id == self.account_id,
+                            CanonicalConversation.platform_conversation_id
+                            == remote.platform_conversation_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    row = CanonicalConversation(
+                        platform_user_id=self.platform_user_id,
+                        account_id=self.account_id,
+                        platform_conversation_id=remote.platform_conversation_id,
+                        counterparty_id=remote.counterparty_id,
+                        remote_updated_at=remote.remote_updated_at,
+                        last_message_at=remote.last_message_at,
+                        needs_message_sync=True,
+                    )
+                    self.session.add(row)
+                    counters.inserted += 1
+                    counters.event("conversation_inserted")
+                else:
+                    changed = (
+                        row.remote_updated_at != remote.remote_updated_at
+                        or row.counterparty_id != remote.counterparty_id
+                        or row.last_message_at != remote.last_message_at
+                    )
+                    row.counterparty_id = remote.counterparty_id
+                    row.remote_updated_at = remote.remote_updated_at
+                    row.last_message_at = remote.last_message_at
+                    row.needs_message_sync = row.needs_message_sync or changed
+                    counters.updated += int(changed)
+                if remote.remote_updated_at and (
+                    newest_seen is None or remote.remote_updated_at > newest_seen
+                ):
+                    newest_seen = remote.remote_updated_at
+            remote_cursor = page.next_cursor
+            if stop or not page.has_more or not remote_cursor:
+                break
+        cursor_row.remote_cursor = remote_cursor
+        cursor_row.watermark_at = newest_seen or utc_now()
+        cursor_row.last_success_at = utc_now()
+        cursor_row.consecutive_failures = 0
+        cursor_row.last_error_code = None
+        cursor_row.cursor_version += 1
+        counters.event("cursor_advanced")
+
+    async def _sync_messages_locked(
+        self,
+        platform_conversation_id: str,
+        run: ConversationSyncRun,
+        counters: SyncCounters,
+    ) -> None:
+        conversation = (
+            await self.session.execute(
+                select(CanonicalConversation).where(
+                    CanonicalConversation.platform_user_id == self.platform_user_id,
+                    CanonicalConversation.account_id == self.account_id,
+                    CanonicalConversation.platform_conversation_id == platform_conversation_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if conversation is None:
+            conversation = CanonicalConversation(
+                platform_user_id=self.platform_user_id,
+                account_id=self.account_id,
+                platform_conversation_id=platform_conversation_id,
+                needs_message_sync=True,
+            )
+            self.session.add(conversation)
+            await self.session.flush()
+
+        cursor_row = await self._cursor("messages", platform_conversation_id)
+        cutoff = (
+            cursor_row.watermark_at - timedelta(seconds=self.settings.overlap_seconds)
+            if cursor_row.watermark_at
+            else None
+        )
+        remote_cursor: str | None = None
+        newest_seen = cursor_row.watermark_at
+        for _ in range(self.settings.max_pages):
+            page = await self.provider.list_messages(
+                platform_conversation_id=platform_conversation_id,
+                cursor=remote_cursor,
+                limit=self.settings.page_size,
+            )
+            messages = [row for row in page.items if isinstance(row, RemoteMessage)]
+            counters.fetched += len(messages)
+            counters.event("messages_fetched", len(messages))
+            stop = False
+            for remote in messages:
+                if cutoff and remote.created_at < cutoff:
+                    stop = True
+                    continue
+                await self._upsert_message(conversation, remote, counters)
+                if newest_seen is None or remote.created_at > newest_seen:
+                    newest_seen = remote.created_at
+            remote_cursor = page.next_cursor
+            if stop or not page.has_more or not remote_cursor:
+                break
+        conversation.needs_message_sync = False
+        conversation.last_message_at = newest_seen or conversation.last_message_at
+        cursor_row.remote_cursor = remote_cursor
+        cursor_row.watermark_at = newest_seen or utc_now()
+        cursor_row.last_success_at = utc_now()
+        cursor_row.consecutive_failures = 0
+        cursor_row.last_error_code = None
+        cursor_row.cursor_version += 1
+        counters.event("cursor_advanced")
+
+    async def _upsert_message(
+        self,
+        conversation: CanonicalConversation,
+        remote: RemoteMessage,
+        counters: SyncCounters,
+    ) -> CanonicalConversationMessage:
+        identity_key, identity_confidence = remote_identity_key(remote)
+        row = (
+            await self.session.execute(
+                select(CanonicalConversationMessage).where(
+                    CanonicalConversationMessage.platform_user_id == self.platform_user_id,
+                    CanonicalConversationMessage.account_id == self.account_id,
+                    CanonicalConversationMessage.platform_conversation_id
+                    == remote.platform_conversation_id,
+                    CanonicalConversationMessage.remote_identity_key == identity_key,
+                )
+            )
+        ).scalar_one_or_none()
+        content_hash = normalized_content_hash(remote.content)
+        origin = default_remote_origin(remote, identity_confidence)
+        if row is None:
+            row = CanonicalConversationMessage(
+                platform_user_id=self.platform_user_id,
+                account_id=self.account_id,
+                conversation_id=conversation.id,
+                platform_conversation_id=remote.platform_conversation_id,
+                platform_message_id=remote.platform_message_id,
+                remote_identity_key=identity_key,
+                sender_role=remote.sender_role,
+                direction=remote.direction,
+                sender_platform_id=remote.sender_platform_id,
+                message_type=remote.message_type,
+                content=remote.content,
+                content_normalized_hash=content_hash,
+                attachment_summary_json={
+                    "count": remote.attachment_count,
+                    "fingerprints": list(remote.attachment_fingerprints),
+                },
+                origin_evidence_json={"identity": "platform_message_id" if remote.platform_message_id else "fallback_hash"},
+                remote_created_at=remote.created_at,
+                remote_updated_at=remote.updated_at,
+                delivery_status=remote.delivery_status,
+                is_recalled=remote.is_recalled,
+                is_edited=remote.is_edited,
+                **origin,
+            )
+            self.session.add(row)
+            await self.session.flush()
+            counters.inserted += 1
+            counters.event("message_inserted")
+        else:
+            changed = any(
+                (
+                    row.content != remote.content,
+                    row.remote_updated_at != remote.updated_at,
+                    row.delivery_status != remote.delivery_status,
+                    row.is_recalled != remote.is_recalled,
+                    row.is_edited != remote.is_edited,
+                )
+            )
+            if changed:
+                row.content = remote.content
+                row.content_normalized_hash = content_hash
+                row.remote_updated_at = remote.updated_at
+                row.delivery_status = remote.delivery_status
+                row.is_recalled = remote.is_recalled
+                row.is_edited = remote.is_edited
+                row.revision += 1
+                counters.updated += 1
+                counters.event("message_updated")
+            else:
+                counters.deduplicated += 1
+                counters.event("message_deduplicated")
+        await self._reconcile(row, remote, counters)
+        return row
+
+    async def _reconcile(
+        self,
+        message: CanonicalConversationMessage,
+        remote: RemoteMessage,
+        counters: SyncCounters,
+    ) -> None:
+        if remote.sender_role != "seller":
+            message.reconciliation_status = "not_applicable"
+            return
+        evidence = await self._deterministic_evidence(remote)
+        method = None
+        candidates: list[object] = []
+        if evidence is not None:
+            method = "provenance_id"
+            candidates = [evidence]
+        else:
+            attempts = await self._send_attempt_candidates(remote)
+            provenance = await self._automatic_dispatch_candidates(remote)
+            composite_candidates = [*attempts, *provenance]
+            if len(composite_candidates) == 1:
+                method = "composite"
+                candidates = composite_candidates
+            elif len(composite_candidates) > 1:
+                message.reconciliation_status = "ambiguous"
+                message.origin_evidence_json = {"match_method": "composite", "candidate_count": len(composite_candidates)}
+                counters.ambiguous += 1
+                counters.event("message_ambiguous")
+                self.session.add(
+                    ConversationMessageProvenance(
+                        event_id=uuid.uuid4().hex,
+                        platform_user_id=self.platform_user_id,
+                        account_id=self.account_id,
+                        platform_conversation_id=remote.platform_conversation_id,
+                        canonical_message_id=message.id,
+                        event_type="message_ambiguous",
+                        source_type="remote_sync",
+                        match_method="composite",
+                        match_confidence="low",
+                        platform_message_id=remote.platform_message_id,
+                        client_message_id=remote.client_message_id,
+                        content_normalized_hash=message.content_normalized_hash,
+                        candidate_count=len(composite_candidates),
+                        safe_evidence_json={"window_seconds": self.settings.reconciliation_window_seconds},
+                    )
+                )
+                return
+        if not candidates:
+            return
+        candidate = candidates[0]
+        await self._apply_local_evidence(message, candidate, method or "unknown")
+        counters.event("message_reconciled")
+
+    async def _deterministic_evidence(self, remote: RemoteMessage):
+        provenance_conditions = []
+        if remote.platform_message_id:
+            provenance_conditions.append(
+                ConversationMessageProvenance.platform_message_id == remote.platform_message_id
+            )
+        if remote.client_message_id:
+            provenance_conditions.append(
+                ConversationMessageProvenance.client_message_id == remote.client_message_id
+            )
+        if not provenance_conditions and not remote.platform_message_id:
+            return None
+        provenance = None
+        if provenance_conditions:
+            provenance = (
+                await self.session.execute(
+                    select(ConversationMessageProvenance).where(
+                        ConversationMessageProvenance.platform_user_id == self.platform_user_id,
+                        ConversationMessageProvenance.account_id == self.account_id,
+                        or_(*provenance_conditions),
+                    )
+                )
+            ).scalars().first()
+        if provenance:
+            return provenance
+        if remote.platform_message_id:
+            return (
+                await self.session.execute(
+                    select(AgentDraftSendAttempt).where(
+                        AgentDraftSendAttempt.platform_user_id == self.platform_user_id,
+                        AgentDraftSendAttempt.external_message_id == remote.platform_message_id,
+                    )
+                )
+            ).scalars().first()
+        return None
+
+    async def _send_attempt_candidates(self, remote: RemoteMessage) -> list[AgentDraftSendAttempt]:
+        start = remote.created_at - timedelta(seconds=self.settings.reconciliation_window_seconds)
+        end = remote.created_at + timedelta(seconds=self.settings.reconciliation_window_seconds)
+        local_conversations = select(AgentConversation.id).where(
+            AgentConversation.platform_user_id == self.platform_user_id,
+            AgentConversation.cookie_id == self.account_id,
+            AgentConversation.chat_id == remote.platform_conversation_id,
+        )
+        rows = (
+            await self.session.execute(
+                select(AgentDraftSendAttempt).where(
+                    AgentDraftSendAttempt.platform_user_id == self.platform_user_id,
+                    AgentDraftSendAttempt.conversation_id.in_(local_conversations),
+                    AgentDraftSendAttempt.final_text_hash.in_((
+                        normalized_content_hash(remote.content),
+                        hashlib.sha256(remote.content.encode("utf-8")).hexdigest(),
+                    )),
+                    AgentDraftSendAttempt.created_at >= start,
+                    AgentDraftSendAttempt.created_at <= end,
+                    AgentDraftSendAttempt.status.in_(("confirmed_success", "unknown")),
+                )
+            )
+        ).scalars().all()
+        return list(rows)
+
+    async def _automatic_dispatch_candidates(
+        self, remote: RemoteMessage
+    ) -> list[ConversationMessageProvenance]:
+        start = remote.created_at - timedelta(seconds=self.settings.reconciliation_window_seconds)
+        end = remote.created_at + timedelta(seconds=self.settings.reconciliation_window_seconds)
+        rows = (
+            await self.session.execute(
+                select(ConversationMessageProvenance).where(
+                    ConversationMessageProvenance.platform_user_id == self.platform_user_id,
+                    ConversationMessageProvenance.account_id == self.account_id,
+                    ConversationMessageProvenance.platform_conversation_id
+                    == remote.platform_conversation_id,
+                    ConversationMessageProvenance.source_type.in_(
+                        ("rule_template_dispatch", "agent_ai_dispatch")
+                    ),
+                    ConversationMessageProvenance.content_normalized_hash
+                    == normalized_content_hash(remote.content),
+                    ConversationMessageProvenance.created_at >= start,
+                    ConversationMessageProvenance.created_at <= end,
+                )
+            )
+        ).scalars().all()
+        return list(rows)
+
+    async def _apply_local_evidence(self, message, evidence, method: str) -> None:
+        provenance = evidence if isinstance(evidence, ConversationMessageProvenance) else None
+        attempt = None
+        if isinstance(evidence, AgentDraftSendAttempt):
+            attempt = evidence
+        elif provenance and provenance.send_attempt_id:
+            attempt = await self.session.get(AgentDraftSendAttempt, provenance.send_attempt_id)
+
+        if provenance and provenance.source_type == "human_action" and not attempt:
+            message.content_origin = "human"
+            message.dispatch_origin = "human_action"
+            message.reply_type = "human"
+            message.origin_confidence = "high"
+            message.reconciliation_status = "reconciled"
+            provenance.canonical_message_id = message.id
+            provenance.match_method = method
+            provenance.match_confidence = "high"
+            return
+
+        if provenance and provenance.source_type in {
+            "rule_template_dispatch",
+            "agent_ai_dispatch",
+        } and not attempt:
+            is_rule = provenance.source_type == "rule_template_dispatch"
+            message.content_origin = "rule_template" if is_rule else "agent_ai"
+            message.dispatch_origin = "automatic"
+            message.reply_type = "rule_automatic" if is_rule else "ai_automatic"
+            message.origin_confidence = "high" if method == "provenance_id" else "medium"
+            message.reconciliation_status = "reconciled"
+            message.origin_evidence_json = {
+                "match_method": method,
+                "source_type": provenance.source_type,
+            }
+            provenance.canonical_message_id = message.id
+            provenance.match_method = method
+            provenance.match_confidence = message.origin_confidence
+            return
+
+        if not attempt:
+            return
+        draft = await self.session.get(AgentReplyDraft, attempt.draft_id)
+        run = await self.session.get(AgentRun, draft.agent_run_id) if draft else None
+        edited = bool(draft and draft.edited_content and normalize_message_content(draft.edited_content) != normalize_message_content(draft.content))
+        message.content_origin = "agent_ai_edited" if edited else "agent_ai"
+        message.dispatch_origin = "human_action" if await self._has_human_approval(draft) else "automatic"
+        message.reply_type = "ai_assisted_human" if message.dispatch_origin == "human_action" else "ai_automatic"
+        message.origin_confidence = "high" if method != "composite" else "medium"
+        message.reconciliation_status = "reconciled"
+        message.agent_run_id = run.id if run else None
+        message.agent_draft_id = draft.id if draft else None
+        message.send_attempt_id = attempt.id
+        message.origin_evidence_json = {
+            "match_method": method,
+            "edited": edited,
+            "send_certainty": attempt.result_certainty,
+        }
+        event = provenance or ConversationMessageProvenance(
+            event_id=uuid.uuid4().hex,
+            platform_user_id=self.platform_user_id,
+            account_id=self.account_id,
+            platform_conversation_id=message.platform_conversation_id,
+            event_type="message_reconciled",
+            source_type="agent_send",
+            match_confidence=message.origin_confidence,
+            platform_message_id=message.platform_message_id,
+            content_normalized_hash=message.content_normalized_hash,
+            agent_run_id=message.agent_run_id,
+            agent_draft_id=message.agent_draft_id,
+            send_attempt_id=message.send_attempt_id,
+            safe_evidence_json={"edited": edited},
+        )
+        event.canonical_message_id = message.id
+        event.match_method = method
+        event.match_confidence = message.origin_confidence
+        if provenance is None:
+            self.session.add(event)
+
+    async def _has_human_approval(self, draft: AgentReplyDraft | None) -> bool:
+        if not draft:
+            return False
+        return (
+            await self.session.execute(
+                select(AgentApprovalAction.id).where(
+                    AgentApprovalAction.draft_id == draft.id,
+                    AgentApprovalAction.action.in_(("approve", "edit")),
+                )
+            )
+        ).first() is not None
+
+
+async def record_human_dispatch_evidence(
+    session: AsyncSession,
+    *,
+    platform_user_id: int,
+    account_id: str,
+    platform_conversation_id: str,
+    platform_message_id: str | None,
+    client_message_id: str | None,
+    content: str,
+) -> ConversationMessageProvenance:
+    """Record a successful system-internal human action without claiming remote observation."""
+    row = ConversationMessageProvenance(
+        event_id=uuid.uuid4().hex,
+        platform_user_id=platform_user_id,
+        account_id=account_id,
+        platform_conversation_id=platform_conversation_id,
+        event_type="local_human_dispatch_recorded",
+        source_type="human_action",
+        match_method="platform_message_id" if platform_message_id else "client_message_id",
+        match_confidence="high" if platform_message_id or client_message_id else "medium",
+        platform_message_id=platform_message_id,
+        client_message_id=client_message_id,
+        content_normalized_hash=normalized_content_hash(content),
+        safe_evidence_json={"dispatch_recorded": True},
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def record_remote_incoming_observation(
+    session: AsyncSession,
+    *,
+    platform_user_id: int,
+    account_id: str,
+    platform_conversation_id: str,
+    platform_message_id: str,
+    sender_platform_id: str | None,
+    content: str,
+    observed_at: datetime | None = None,
+) -> CanonicalConversationMessage:
+    """Persist a stable-ID incoming WebSocket observation idempotently."""
+    conversation = (
+        await session.execute(
+            select(CanonicalConversation).where(
+                CanonicalConversation.platform_user_id == platform_user_id,
+                CanonicalConversation.account_id == account_id,
+                CanonicalConversation.platform_conversation_id == platform_conversation_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if conversation is None:
+        conversation = CanonicalConversation(
+            platform_user_id=platform_user_id,
+            account_id=account_id,
+            platform_conversation_id=platform_conversation_id,
+            counterparty_id=sender_platform_id,
+            needs_message_sync=True,
+        )
+        session.add(conversation)
+        await session.flush()
+    identity_key = f"id:{platform_message_id}"
+    row = (
+        await session.execute(
+            select(CanonicalConversationMessage).where(
+                CanonicalConversationMessage.platform_user_id == platform_user_id,
+                CanonicalConversationMessage.account_id == account_id,
+                CanonicalConversationMessage.platform_conversation_id == platform_conversation_id,
+                CanonicalConversationMessage.remote_identity_key == identity_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        created_at = observed_at or utc_now()
+        row = CanonicalConversationMessage(
+            platform_user_id=platform_user_id,
+            account_id=account_id,
+            conversation_id=conversation.id,
+            platform_conversation_id=platform_conversation_id,
+            platform_message_id=platform_message_id,
+            remote_identity_key=identity_key,
+            sender_role="buyer",
+            direction="inbound",
+            sender_platform_id=sender_platform_id,
+            message_type="text",
+            content=content,
+            content_normalized_hash=normalized_content_hash(content),
+            attachment_summary_json={"count": 0, "fingerprints": []},
+            content_origin="human",
+            dispatch_origin="external_unknown",
+            reply_type="human",
+            origin_confidence="high",
+            origin_evidence_json={"identity": "platform_message_id", "source": "websocket_push"},
+            reconciliation_status="not_applicable",
+            remote_created_at=created_at,
+            delivery_status="observed",
+        )
+        session.add(row)
+        await session.flush()
+        conversation.last_message_at = created_at
+    return row

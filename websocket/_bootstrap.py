@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +31,14 @@ from common.utils.network_utils import resolve_listen_host
 faulthandler.enable()
 
 settings = get_settings()
+
+
+def _cors_origins() -> list[str]:
+    """Allow only explicit browser origins when credentials are enabled."""
+    raw = os.getenv("CORS_ORIGINS", "http://localhost:9000,http://127.0.0.1:9000").strip()
+    if not raw or raw == "*":
+        return []
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 # 配置日志（控制台 + 文件 + 第三方库拦截）
 setup_logging(
@@ -125,7 +134,7 @@ app = FastAPI(
 # 配置CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -157,19 +166,10 @@ async def health_check():
     Returns:
         服务健康状态
     """
-    from common.db.session import async_engine
-    from sqlalchemy import text
-    
-    # 检查数据库连接
-    db_status = "unknown"
-    try:
-        async with async_engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-            db_status = "connected"
-    except Exception as e:
-        logger.error(f"数据库连接检查失败: {str(e)}")
-        db_status = "disconnected"
-    
+    # Docker healthcheck must remain a fast process-liveness probe.  A database
+    # checkout can queue indefinitely while a risk task is recovering, which
+    # would make a healthy event loop look dead.  Startup still verifies the
+    # database, and database-dependent APIs report their own failures.
     return {
         "success": True,
         "code": 200,
@@ -177,7 +177,7 @@ async def health_check():
         "data": {
             "service": settings.project_name,
             "status": "running",
-            "database": db_status,
+            "database": "not_checked",
         },
     }
 

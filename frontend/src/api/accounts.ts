@@ -62,6 +62,7 @@ export const getAccountDetailsPaginated = async (
     value: string
     enabled: boolean
     online?: boolean
+    online_state?: 'online' | 'offline' | 'unknown' | 'risk_cooldown' | 'authentication_required'
     auto_confirm: boolean
     scheduled_redelivery?: boolean
     scheduled_rate?: boolean
@@ -134,6 +135,7 @@ export const getAccountDetailsPaginated = async (
       cookie: item.value,
       enabled: item.enabled,
       online: item.online ?? false,
+      online_state: item.online_state ?? (item.online ? 'online' : 'offline'),
       auto_confirm: item.auto_confirm,
       scheduled_redelivery: item.scheduled_redelivery || false,
       scheduled_rate: item.scheduled_rate || false,
@@ -364,6 +366,8 @@ export const checkQRLoginStatus = async (sessionId: string): Promise<{
   success: boolean
   status: 'pending' | 'scanned' | 'success' | 'failed' | 'expired' | 'cancelled' | 'verification_required' | 'processing' | 'already_processed' | 'error'
   message?: string
+  face_qr_url?: string
+  verification_url?: string
   account_info?: {
     account_id: string
     is_new_account: boolean
@@ -375,6 +379,8 @@ export const checkQRLoginStatus = async (sessionId: string): Promise<{
     data?: {
       status: string
       message?: string
+      face_qr_url?: string
+      verification_url?: string
       account_info?: { account_id: string; is_new_account: boolean }
     }
   }>(`${QR_LOGIN_PREFIX}/status/${sessionId}`)
@@ -384,6 +390,8 @@ export const checkQRLoginStatus = async (sessionId: string): Promise<{
     success: result.success,
     status: status as 'pending' | 'scanned' | 'success' | 'failed' | 'expired' | 'cancelled' | 'verification_required' | 'processing' | 'already_processed' | 'error',
     message: result.message || result.data?.message,
+    face_qr_url: result.data?.face_qr_url,
+    verification_url: result.data?.verification_url,
     account_info: result.data?.account_info,
   }
 }
@@ -545,6 +553,32 @@ export const updateProxyConfig = (accountId: string, config: ProxyConfig): Promi
 // 清除代理配置
 export const clearProxyConfig = (accountId: string): Promise<ProxyConfigResponse> => {
   return del(`${PROXY_PREFIX}/${accountId}`)
+}
+
+// ==================== 退款订单注销配置 ====================
+
+const REFUND_CANCEL_PREFIX = '/api/v1/refund-cancel'
+
+export interface RefundCancelConfig {
+  enabled: boolean      // 是否开启退款订单注销
+  url?: string | null   // 注销接口请求URL
+  timeout?: number      // 请求超时时间(秒)
+}
+
+export interface RefundCancelConfigResponse {
+  success: boolean
+  message?: string
+  data?: RefundCancelConfig
+}
+
+// 获取退款订单注销配置
+export const getRefundCancelConfig = (accountId: string): Promise<RefundCancelConfigResponse> => {
+  return get(`${REFUND_CANCEL_PREFIX}/${accountId}`)
+}
+
+// 更新退款订单注销配置
+export const updateRefundCancelConfig = (accountId: string, config: RefundCancelConfig): Promise<RefundCancelConfigResponse> => {
+  return put(`${REFUND_CANCEL_PREFIX}/${accountId}`, config)
 }
 
 // ==================== 人脸验证相关 ====================

@@ -33,6 +33,13 @@ class SchedulerConfig(BaseConfig):
         default="http://localhost:8090",
         alias="WEBSOCKET_SERVICE_URL"
     )
+    backend_web_service_url: str = Field(
+        default="http://localhost:8089", alias="BACKEND_WEB_SERVICE_URL"
+    )
+
+    # 开发 reload 模式只保留无业务副作用的 Agent 健康探测，避免每次保存代码触发订单、
+    # 备份、私信等旧定时任务。生产默认 False，保持现有行为。
+    dev_health_only: bool = Field(default=False, alias="SCHEDULER_DEV_HEALTH_ONLY")
 
 
 @lru_cache

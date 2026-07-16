@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { X, Home } from 'lucide-react'
+import { ChevronLeft, ChevronRight, X, Home } from 'lucide-react'
 import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
 import { getMenuAccessFallbackPath, isPathBlockedForUser } from '@/config/navigation'
@@ -26,7 +26,23 @@ interface TabsStore {
 }
 
 // 路由标题映射
-const routeTitles: Record<string, string> = {
+export const routeTitles: Record<string, string> = {
+  '/admin/agent/overview': 'Agent 概览',
+  '/admin/agent/config': 'Agent 配置',
+  '/admin/agent/model': '模型与凭据',
+  '/admin/agent/reply-policy': '回复策略',
+  '/admin/agent/product-sources': '商品数据源',
+  '/admin/agent/pricing': '销售策略',
+  '/admin/agent/safety': '安全策略',
+  '/admin/agent/debug': 'Agent 调试',
+  '/admin/agent/conversations': '会话与策略',
+  '/admin/agent/runs': '运行记录',
+  '/admin/agent/key': 'Agent 配置',
+  '/admin/agent/prompt': 'Agent 配置',
+  '/admin/agent/status': 'Agent 概览',
+  '/admin/agent/logs': '运行记录',
+  '/admin/agent/products': '商品查询',
+  '/admin/agent/config?section=product': 'Agent 配置',
   '/dashboard': '仪表盘',
   '/accounts': '账号管理',
   '/items': '商品管理',
@@ -90,6 +106,13 @@ const routeTitles: Record<string, string> = {
   '/product-monitor/order-fallback-accounts': '下单账号',
   '/product-monitor/collect-fallback-accounts': '采集账号',
   '/blacklist': '黑名单管理',
+}
+
+const legacyAgentTabTargets: Record<string, string> = {
+  '/admin/agent/key': '/admin/agent/model',
+  '/admin/agent/prompt': '/admin/agent/reply-policy',
+  '/admin/agent/status': '/admin/agent/overview',
+  '/admin/agent/logs': '/admin/agent/runs',
 }
 
 const hiddenAliasPaths = new Set(['/shared-scan'])
@@ -175,7 +198,7 @@ interface ContextMenuState {
   targetPath: string
 }
 
-export function TabsBar() {
+export function TabsBar({ systemName = '闲鱼管理系统' }: { systemName?: string }) {
   const location = useLocation()
   const navigate = useNavigate()
   const { user } = useAuthStore()
@@ -188,8 +211,24 @@ export function TabsBar() {
     targetPath: ''
   })
   const menuRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [tabsOverflow, setTabsOverflow] = useState(false)
   const isAdmin = Boolean(user?.is_admin)
   const visibleTabs = tabs.filter((tab) => !hiddenAliasPaths.has(tab.path) && !isPathBlockedForUser(tab.path, hiddenMenuKeys, isAdmin, isExeMode))
+
+  // Migrate persisted tabs so a historic six-page Agent workspace cannot remain
+  // visible as duplicated or dead navigation after the IA consolidation.
+  useEffect(() => {
+    const legacyTabs = tabs.filter(tab => legacyAgentTabTargets[tab.path])
+    if (legacyTabs.length === 0) return
+    for (const tab of legacyTabs) {
+      const target = legacyAgentTabTargets[tab.path]
+      removeTab(tab.path)
+      addTab({ path: target, title: routeTitles[target], closable: true })
+    }
+    const activeTarget = legacyAgentTabTargets[activeTab]
+    if (activeTarget) navigate(activeTarget, { replace: true })
+  }, [activeTab, addTab, navigate, removeTab, tabs])
 
   // 监听路由变化，自动添加标签
   useEffect(() => {
@@ -206,6 +245,11 @@ export function TabsBar() {
   }, [location.pathname])
 
   useEffect(() => {
+    const title = routeTitles[location.pathname]
+    if (title) document.title = `${title} · ${systemName}`
+  }, [location.pathname, systemName])
+
+  useEffect(() => {
     const blockedTabs = tabs.filter((tab) => tab.path !== '/dashboard' && (hiddenAliasPaths.has(tab.path) || isPathBlockedForUser(tab.path, hiddenMenuKeys, isAdmin, isExeMode)))
     if (blockedTabs.length === 0) {
       return
@@ -219,6 +263,22 @@ export function TabsBar() {
       navigate(getMenuAccessFallbackPath(hiddenMenuKeys, isAdmin, isExeMode))
     }
   }, [tabs, hiddenMenuKeys, isAdmin, isExeMode, activeTab, navigate, removeTab])
+
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const measure = () => setTabsOverflow(element.scrollWidth > element.clientWidth + 2)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    element.addEventListener('scroll', measure, { passive: true })
+    return () => { observer.disconnect(); element.removeEventListener('scroll', measure) }
+  }, [visibleTabs.length])
+
+  useEffect(() => {
+    const activeTabElement = scrollRef.current?.querySelector<HTMLElement>(`[data-tab-path="${activeTab}"]`)
+    activeTabElement?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeTab])
 
   // 点击其他地方关闭右键菜单
   useEffect(() => {
@@ -261,6 +321,10 @@ export function TabsBar() {
     })
   }
 
+  const scrollTabs = (direction: 'left' | 'right') => {
+    scrollRef.current?.scrollBy({ left: direction === 'left' ? -240 : 240, behavior: 'smooth' })
+  }
+
   const handleCloseCurrentTab = () => {
     const { targetPath } = contextMenu
     if (targetPath !== '/dashboard') {
@@ -294,11 +358,14 @@ export function TabsBar() {
 
   return (
     <>
-      <div className="tabs-bar overflow-x-auto scrollbar-hide">
-        <div className="flex min-w-max">
+      <div className="tabs-bar relative overflow-hidden px-0">
+        {tabsOverflow && <button type="button" className="absolute left-0 top-0 z-10 flex h-full w-8 items-center justify-center border-r border-slate-200 bg-white/95 text-slate-600 shadow-sm backdrop-blur hover:text-emerald-700 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300 dark:hover:text-emerald-300" onClick={() => scrollTabs('left')} aria-label="显示左侧标签"><ChevronLeft size={16}/></button>}
+        <div ref={scrollRef} className={`h-full overflow-x-auto scrollbar-hide ${tabsOverflow ? 'px-8' : ''}`}>
+          <div className="flex min-w-max">
           {visibleTabs.map((tab) => (
             <div
               key={tab.path}
+              data-tab-path={tab.path}
               onClick={() => handleTabClick(tab.path)}
               onContextMenu={(e) => handleContextMenu(e, tab.path)}
               className={cn(
@@ -310,15 +377,19 @@ export function TabsBar() {
               <span className="text-xs sm:text-sm">{tab.title}</span>
               {tab.closable && (
                 <button
+                  type="button"
                   onClick={(e) => handleTabClose(e, tab.path)}
                   className="tab-close"
+                  aria-label={`关闭 ${tab.title} 标签`}
                 >
-                  <X className="w-3 h-3" />
+                  <X aria-hidden="true" className="w-3 h-3" />
                 </button>
               )}
             </div>
           ))}
+          </div>
         </div>
+        {tabsOverflow && <button type="button" className="absolute right-0 top-0 z-10 flex h-full w-8 items-center justify-center border-l border-slate-200 bg-white/95 text-slate-600 shadow-sm backdrop-blur hover:text-emerald-700 dark:border-slate-700 dark:bg-slate-800/95 dark:text-slate-300 dark:hover:text-emerald-300" onClick={() => scrollTabs('right')} aria-label="显示右侧标签"><ChevronRight size={16}/></button>}
       </div>
 
       {/* 右键菜单 */}

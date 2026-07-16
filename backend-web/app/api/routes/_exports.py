@@ -12,6 +12,10 @@ from fastapi import APIRouter
 from . import (
     activation,
     admin,
+    agent,
+    agent_drafts,
+    agent_debug_fixtures,
+    agent_fixtures,
     advertisements,
     ai,
     announcements,
@@ -32,6 +36,7 @@ from . import (
     payment,
     popup_announcements,
     confirm_receipt_messages,
+    conversation_sync,
     api_cookie_renew_logs,
     cookie_refresh,
     cookies,
@@ -51,6 +56,7 @@ from . import (
     orders,
     password_login,
     product_publish,
+    product_intelligence,
     publish_addresses,
     personal_addresses,
     listing_monitor_category,
@@ -59,6 +65,8 @@ from . import (
     order_fallback_account,
     external_cookie,
     proxy,
+    refund_cancel,
+    reply_policies,
     qr_login,
     qrcode,
     risk_control_logs,
@@ -66,6 +74,7 @@ from . import (
     db_backup_logs,
     search,
     shared_scan,
+    system_control,
     system_settings,
     upload,
     user_settings,
@@ -132,6 +141,7 @@ api_router.include_router(auto_rate.router, prefix="/auto-rate", tags=["自动�
 
 # 系统设置
 api_router.include_router(system_settings.router, prefix="/system-settings", tags=["系统设置"])
+api_router.include_router(system_control.router, tags=["系统管理"])  # 已定义prefix="/system-control"
 api_router.include_router(announcements.router, prefix="/announcements", tags=["公告管理"])
 api_router.include_router(popup_announcements.router, prefix="/popup-announcements", tags=["弹窗公告"])
 api_router.include_router(feedback.router, prefix="/feedbacks", tags=["反馈管理"])
@@ -143,11 +153,18 @@ api_router.include_router(risk_control_logs.router, tags=["风控日志"])
 
 # 管理员功能
 api_router.include_router(admin.router, prefix="/admin", tags=["管理员功能"])
+api_router.include_router(agent.admin_settings_router, prefix="/admin")
+api_router.include_router(agent.product_sources_router, prefix="/admin")
+api_router.include_router(agent.tool_groups_router, prefix="/admin")
+api_router.include_router(agent.pricing_router, prefix="/admin")
+api_router.include_router(agent.admin_observability_router, prefix="/admin")
+api_router.include_router(agent.debug_router, prefix="/admin")
 api_router.include_router(cookies_refresh_logs.router, prefix="/admin", tags=["COOKIES刷新日志"])
 api_router.include_router(api_cookie_renew_logs.router, prefix="/admin", tags=["接口续期Cookies日志"])
 
 # 代理和上传
 api_router.include_router(proxy.router, prefix="/proxy", tags=["代理配置"])
+api_router.include_router(refund_cancel.router, prefix="/refund-cancel", tags=["退款订单注销配置"])
 api_router.include_router(upload.router, prefix="/upload", tags=["文件上传"])
 api_router.include_router(qrcode.router, tags=["群二维码"])  # 已定义prefix="/qrcode"
 
@@ -172,6 +189,13 @@ api_router.include_router(blacklist.router, tags=["黑名单管理"])  # 已定�
 
 # 搜索
 api_router.include_router(search.router, tags=["商品搜索"])  # 已定义prefix="/search"
+api_router.include_router(agent.status_router)
+api_router.include_router(agent_drafts.router)
+api_router.include_router(agent_debug_fixtures.router, prefix="/admin")
+api_router.include_router(agent_fixtures.router, prefix="/admin")
+api_router.include_router(conversation_sync.router, prefix="/admin")
+api_router.include_router(reply_policies.router, prefix="/admin")
+api_router.include_router(product_intelligence.router)
 
 # 在线聊天
 api_router.include_router(chat_new.router, tags=["在线聊天(新)"])  # 已定义prefix="/chat-new"

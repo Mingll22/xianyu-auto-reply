@@ -227,6 +227,24 @@ curl -fsSL https://xy-update.zhinianboke.com/deploy_remote.sh | sed 's/\r$//' | 
 bash build.sh rebuild
 ```
 
+### Docker 开发/生产运行模式
+
+根 Compose 只运行共享基础设施 `mysql`、`redis` 和固定命名数据卷；应用服务由运行模式覆盖文件完整定义：`docker-compose.dev.yml` 用于开发，`docker-compose.prod.yml` 用于生产。`common` 是共享代码，不是服务；`promotion/` 是独立返佣系统，Product Intelligence BFF 是外部依赖，均不属于根 Compose 启动范围。
+
+```bash
+./docker-start.sh start dev core       # mysql、redis、backend-web、frontend
+./docker-start.sh start dev full       # 加上 websocket、scheduler（start dev 默认 full）
+./docker-start.sh start prod full
+./docker-start.sh doctor dev full      # 按实际容器验证模式
+./docker-start.sh status
+./docker-start.sh rebuild dev frontend # 依赖变化后显式重建
+```
+
+- 开发模式：frontend 运行 Vite（端口 9000）并支持 HMR；三个 Python 服务挂载自身源码和 `common`，使用 Uvicorn reload。普通源码修改不需要 rebuild。
+- 生产模式：frontend 为 Nginx 静态产物；Python 使用镜像内源码、无 reload、无业务源码 bind mount。
+- `package-lock.json`、`pyproject.toml` 或 Dockerfile 变动后，使用 `rebuild`；普通 `.ts/.tsx/.py` 修改无需重建。
+- MySQL 固定使用 `xianyu-auto-reply_mysql_data`；禁止执行 `docker compose down -v`，模式切换只重建应用容器，不删除 MySQL/Redis 数据卷。
+
 常用命令：
 
 | 命令 | 说明 |

@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import multiprocessing
+import os
+import queue
+import signal
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -402,6 +407,16 @@ class BrowserSlotManager:
             
             # 通知等待的线程
             self._condition.notify_all()
+
+    def try_acquire(self, user_id: str) -> bool:
+        """Acquire without waiting or emitting queue-noise logs."""
+        self._load_config()
+        with self._condition:
+            if self._active_count >= self._max_slots:
+                return False
+            self._active_count += 1
+            self._active_users[user_id] = time.time()
+            return True
     
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -450,6 +465,11 @@ def acquire_browser_slot(user_id: str, timeout: Optional[float] = None) -> bool:
 def release_browser_slot(user_id: str):
     """释放浏览器槽位"""
     _slot_manager.release(user_id)
+
+
+def try_acquire_browser_slot(user_id: str) -> bool:
+    """Non-blocking browser-slot acquisition for async process supervision."""
+    return _slot_manager.try_acquire(user_id)
 
 
 def get_browser_stats() -> Dict[str, Any]:
@@ -517,6 +537,140 @@ concurrency_manager = SliderConcurrencyManager()
 
 _browser_task_executor: Optional[ThreadPoolExecutor] = None
 _browser_task_executor_lock = threading.Lock()
+
+
+class BrowserTaskTimeoutError(TimeoutError):
+    """A browser process exceeded its assigned wall-clock budget."""
+
+
+def _isolated_browser_process_entry(result_queue, func, args, kwargs) -> None:
+    """Run one browser task in its own process group.
+
+    The caller may terminate this process group without relying on Python thread
+    cancellation.  This function must stay module-level so the ``spawn`` start
+    method can import it on every supported platform.
+    """
+    if os.name == "posix":
+        try:
+            os.setsid()
+        except OSError:
+            pass
+    try:
+        result_queue.put(("ok", func(*args, **kwargs)))
+    except BaseException as exc:
+        # Do not marshal traceback text: browser libraries can include URLs or
+        # headers in exceptions.  The parent only needs a stable failure kind.
+        result_queue.put(("error", type(exc).__name__))
+
+
+def _terminate_isolated_browser_process(process: multiprocessing.Process) -> None:
+    """Terminate the worker and any browser children it started."""
+    if not process.is_alive():
+        return
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.join(timeout=0.5)
+        except (OSError, ProcessLookupError):
+            pass
+        if process.is_alive():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+    else:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            process.terminate()
+    process.join(timeout=0.5)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=0.2)
+
+
+async def run_isolated_browser_task(
+    func: Callable[..., Any],
+    *args: Any,
+    timeout: float,
+    account_id: str,
+    **kwargs: Any,
+) -> Any:
+    """Run a cancellable browser task in a child process.
+
+    A ``ThreadPoolExecutor`` cannot cancel a running Playwright/DrissionPage
+    call.  Risk recovery therefore uses this helper: timeout or coroutine
+    cancellation kills the worker process group, including browser children,
+    before the account worker is allowed to proceed.
+    """
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    slot_acquired = False
+    account_lock_acquired = False
+    # Reserve the existing parent-process slot and account lock before spawn.
+    # All legacy thread tasks use these same guards, so isolated tasks cannot
+    # bypass max concurrency or a persistent browser profile lock.
+    try:
+        while not account_lock_acquired:
+            account_lock_acquired = account_browser_lock_manager.acquire(account_id, timeout=0)
+            if account_lock_acquired:
+                break
+            if time.monotonic() >= deadline:
+                raise BrowserTaskTimeoutError("browser account lock timed out")
+            await asyncio.sleep(0.05)
+        while not slot_acquired:
+            slot_acquired = try_acquire_browser_slot(account_id)
+            if slot_acquired:
+                break
+            if time.monotonic() >= deadline:
+                raise BrowserTaskTimeoutError("browser slot timed out")
+            await asyncio.sleep(0.05)
+
+        context = multiprocessing.get_context("spawn")
+        result_queue = context.Queue(maxsize=1)
+        process = context.Process(
+            target=_isolated_browser_process_entry,
+            args=(result_queue, func, args, kwargs),
+            daemon=True,
+        )
+        process.start()
+        while True:
+            try:
+                status, payload = result_queue.get_nowait()
+                if status == "ok":
+                    return payload
+                raise RuntimeError(f"browser_worker_{payload}")
+            except queue.Empty:
+                pass
+
+            if not process.is_alive():
+                try:
+                    status, payload = result_queue.get(timeout=0.2)
+                except queue.Empty:
+                    raise RuntimeError("browser_worker_exited_without_result")
+                if status == "ok":
+                    return payload
+                raise RuntimeError(f"browser_worker_{payload}")
+
+            if time.monotonic() >= deadline:
+                _terminate_isolated_browser_process(process)
+                raise BrowserTaskTimeoutError("browser task timed out")
+            await asyncio.sleep(0.05)
+    finally:
+        if "process" in locals():
+            if process.is_alive():
+                _terminate_isolated_browser_process(process)
+            result_queue.close()
+            result_queue.join_thread()
+            process.close()
+        if slot_acquired:
+            release_browser_slot(account_id)
+        if account_lock_acquired:
+            account_browser_lock_manager.release(account_id)
 
 
 def get_browser_task_executor() -> ThreadPoolExecutor:

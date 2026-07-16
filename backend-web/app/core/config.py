@@ -43,7 +43,12 @@ class BackendWebConfig(BaseConfig):
     refresh_token_expire_minutes: int = Field(default=60 * 24 * 7)
     
     # CORS配置
-    cors_origins_raw: str = Field(default="*", alias="CORS_ORIGINS")
+    # 仅默认允许本地开发前端。生产环境必须显式提供受信任来源，不能以
+    # wildcard 与 credential 同时运行。
+    cors_origins_raw: str = Field(
+        default="http://localhost:9000,http://127.0.0.1:9000",
+        alias="CORS_ORIGINS",
+    )
     
     # 服务间通信URL
     websocket_service_url: str = Field(
@@ -116,10 +121,8 @@ class BackendWebConfig(BaseConfig):
     def cors_origins(self) -> List[str]:
         """解析CORS配置"""
         raw_value = self.cors_origins_raw.strip()
-        if not raw_value:
-            return ["*"]
-        if raw_value == "*":
-            return ["*"]
+        if not raw_value or raw_value == "*":
+            return []
         try:
             parsed = json.loads(raw_value)
             if isinstance(parsed, list):

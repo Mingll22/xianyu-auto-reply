@@ -1,0 +1,141 @@
+import { get, patch, post } from '@/utils/request'
+
+const SYNC = '/api/v1/admin/agent/conversation-sync'
+const POLICY = '/api/v1/admin/agent/reply-policies'
+
+export interface SyncStatus {
+  account_id: string
+  scope: 'account' | 'conversation'
+  platform_conversation_id?: string | null
+  watermark_at?: string | null
+  last_success_at?: string | null
+  last_attempt_at?: string | null
+  consecutive_failures: number
+  last_error_code?: string | null
+  cursor_version: number
+}
+
+export interface SyncRun {
+  sync_run_id: string
+  account_id: string
+  scope: string
+  platform_conversation_id?: string | null
+  status: string
+  started_at: string
+  finished_at?: string | null
+  fetched_count: number
+  inserted_count: number
+  updated_count: number
+  deduplicated_count: number
+  ambiguous_count: number
+  error_code?: string | null
+}
+
+export interface CanonicalConversation {
+  id: number
+  account_id: string
+  platform_conversation_id: string
+  status: string
+  needs_message_sync: boolean
+  remote_updated_at?: string | null
+  last_message_at?: string | null
+}
+
+export interface CanonicalMessage {
+  id: number
+  conversation_id: number
+  platform_message_id?: string | null
+  sender_role: string
+  direction: string
+  message_type: string
+  content: string
+  content_origin: string
+  dispatch_origin: string
+  reply_type: string
+  origin_confidence: string
+  reconciliation_status: string
+  remote_created_at?: string | null
+  delivery_status?: string | null
+  is_recalled: boolean
+  is_edited: boolean
+  revision: number
+}
+
+export interface PolicyCandidate {
+  id: number
+  candidate_type: string
+  intent: string
+  scope: Record<string, unknown>
+  support_count: number
+  conflict_count: number
+  confidence: number
+  risk_level: string
+  status: string
+  proposed_rule?: string
+  response_guideline?: string
+  prohibited_behavior?: string[]
+  required_tools?: string[]
+  manual_review_conditions?: string[]
+  source_message_ids: number[]
+  evidence?: Array<{
+    message_id: number
+    buyer_question_context?: string | null
+    seller_reply: string
+    content_origin: string
+    origin_confidence: string
+  }>
+}
+
+export interface ReviewedPolicy {
+  id: number
+  policy_key: string
+  version: number
+  status: string
+  priority: number
+  scope: Record<string, unknown>
+  instructions: string
+  effective_from?: string | null
+  effective_until?: string | null
+  source_candidate_id?: number | null
+}
+
+const query = (values: Record<string, string | number | undefined | null>) => {
+  const params = new URLSearchParams()
+  Object.entries(values).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') params.set(key, String(value))
+  })
+  return params.toString()
+}
+
+export const getSyncStatus = (accountId?: string) =>
+  get<{ items: SyncStatus[] }>(`${SYNC}/status?${query({ account_id: accountId })}`)
+export const getSyncRuns = (accountId?: string) =>
+  get<{ items: SyncRun[] }>(`${SYNC}/runs?${query({ account_id: accountId })}`)
+export const syncConversationList = (accountId: string) =>
+  post<SyncRun>(`${SYNC}/conversations/sync`, { account_id: accountId })
+export const syncConversationMessages = (accountId: string, platformConversationId: string) =>
+  post<SyncRun>(`${SYNC}/messages/sync`, { account_id: accountId, platform_conversation_id: platformConversationId })
+export const listCanonicalConversations = (accountId?: string, limit = 50, offset = 0) =>
+  get<{ total: number; items: CanonicalConversation[] }>(`${SYNC}/conversations?${query({ account_id: accountId, limit, offset })}`)
+export const listCanonicalMessages = (conversationId: number) =>
+  get<{ conversation_id: number; items: CanonicalMessage[] }>(`${SYNC}/conversations/${conversationId}/messages`)
+export const listAmbiguousMessages = () => get<{ items: CanonicalMessage[] }>(`${SYNC}/messages-ambiguous`)
+export const refreshConversationSummary = (conversationId: number) =>
+  post<{ status: string; summary_until_message_id?: number | null }>(`${SYNC}/conversations/${conversationId}/summary-refresh`, {})
+export const correctMessageOrigin = (messageId: number, note: string) =>
+  patch<CanonicalMessage>(`${SYNC}/messages/${messageId}/origin`, {
+    content_origin: 'human', dispatch_origin: 'human_action', reply_type: 'human', note,
+  })
+
+export const listPolicyCandidates = (status?: string, limit = 50, offset = 0) =>
+  get<{ total: number; items: PolicyCandidate[] }>(`${POLICY}/candidates?${query({ status, limit, offset })}`)
+export const getPolicyCandidate = (candidateId: number) => get<PolicyCandidate>(`${POLICY}/candidates/${candidateId}`)
+export const generatePolicyCandidates = (conversationIds: number[]) =>
+  post<{ created_count: number; items: PolicyCandidate[] }>(`${POLICY}/candidates/generate`, { conversation_ids: conversationIds })
+export const approvePolicyCandidate = (candidateId: number, data: { instructions?: string; priority?: number; scope?: Record<string, unknown>; merge_policy_key?: string }) =>
+  post<ReviewedPolicy>(`${POLICY}/candidates/${candidateId}/approve`, data)
+export const rejectPolicyCandidate = (candidateId: number, note: string, oneTime = false) =>
+  post<{ status: string }>(`${POLICY}/candidates/${candidateId}/reject`, { note, disposition: oneTime ? 'one_time_exception' : 'rejected' })
+export const listReviewedPolicies = (status?: string) =>
+  get<{ items: ReviewedPolicy[] }>(`${POLICY}/policies?${query({ status })}`)
+export const disableReviewedPolicy = (policyId: number) => post<ReviewedPolicy>(`${POLICY}/policies/${policyId}/disable`, {})

@@ -62,6 +62,29 @@ from common.models.xy_delivery_block_rule import XYDeliveryBlockRule
 from common.models.xy_personal_blacklist import XYPersonalBlacklist
 from common.models.xy_platform_blacklist import XYPlatformBlacklist
 from common.models.chat_quick_phrase import ChatQuickPhrase
+from common.models.agent_global_settings import AgentGlobalSettings
+from common.models.agent_legacy_config_claim import AgentLegacyConfigClaim
+from common.models.agent_user_settings import AgentUserSettings
+from common.models.agent_provider_call_log import AgentProviderCallLog
+from common.models.agent_provider_credential import AgentProviderCredential
+from common.models.agent_product_source import AgentProductSource
+from common.models.agent_tool_group import AgentToolDefinition, AgentToolGroup, AgentToolPermission
+from common.models.service_health_check import ServiceHealthCheck
+from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent, AgentDraftSendAttempt, AgentFixtureNamespace
+from common.models.pricing import PricingPolicySettings, PricingProductOverride, PricingQuoteDecision
+from common.models.agent_debug_fixture import AgentDebugFixture
+from common.models.conversation_sync import (
+    AgentRunPolicySelection,
+    CanonicalConversation,
+    CanonicalConversationMessage,
+    ConversationMessageProvenance,
+    ConversationSummary,
+    ConversationSyncCursor,
+    ConversationSyncRun,
+    ReplyPolicyCandidate,
+    ReplyPolicyAuditEvent,
+    ReviewedReplyPolicy,
+)
 
 __all__ = [
     "User",
@@ -129,4 +152,17 @@ __all__ = [
     "XYPersonalBlacklist",
     "XYPlatformBlacklist",
     "ChatQuickPhrase",
+    "AgentGlobalSettings",
+    "AgentLegacyConfigClaim",
+    "AgentUserSettings",
+    "AgentProviderCallLog",
+    "AgentProviderCredential",
+    "AgentProductSource",
+    "AgentToolGroup", "AgentToolDefinition", "AgentToolPermission",
+    "ServiceHealthCheck",
+    "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent", "AgentDraftSendAttempt", "AgentFixtureNamespace",
+    "PricingPolicySettings", "PricingProductOverride", "PricingQuoteDecision", "AgentDebugFixture",
+    "CanonicalConversation", "CanonicalConversationMessage", "ConversationSyncCursor",
+    "ConversationSyncRun", "ConversationMessageProvenance", "ConversationSummary",
+    "ReplyPolicyCandidate", "ReviewedReplyPolicy", "AgentRunPolicySelection", "ReplyPolicyAuditEvent",
 ]

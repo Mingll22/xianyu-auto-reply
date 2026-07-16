@@ -77,6 +77,15 @@ def _compile_sql_with_params(statement, parameters):
             if isinstance(parameters, dict):
                 # 字典参数
                 for key, value in parameters.items():
+                    # SQL echo 仅用于本地排障，也不能把凭据写入日志。这里覆盖新旧
+                    # 配置写入路径中常见的敏感参数名，保留其余参数以维持可调试性。
+                    key_lower = str(key).lower()
+                    if any(marker in key_lower for marker in (
+                        "password", "api_key", "apikey", "secret", "token",
+                        "authorization", "cookie", "private_key",
+                        "prompt", "url",
+                    )):
+                        value = "<redacted>"
                     if isinstance(value, str):
                         value = f"'{value}'"
                     elif value is None:
@@ -87,17 +96,9 @@ def _compile_sql_with_params(statement, parameters):
                         value = f"X'{value.hex()}'"
                     sql_str = sql_str.replace(f":{key}", str(value))
             elif isinstance(parameters, (list, tuple)):
-                # 位置参数
-                for param in parameters:
-                    if isinstance(param, dict):
-                        for key, value in param.items():
-                            if isinstance(value, str):
-                                value = f"'{value}'"
-                            elif value is None:
-                                value = "NULL"
-                            elif isinstance(value, bool):
-                                value = "1" if value else "0"
-                            sql_str = sql_str.replace(f":{key}", str(value), 1)
+                # SQLAlchemy executemany/位置参数无法可靠恢复字段名。宁可降低
+                # 诊断细节，也绝不猜测后把 Prompt、Key 或 URL 写进日志。
+                sql_str = f"{sql_str}\n-- bound parameters redacted"
         
         return sql_str
     except Exception:

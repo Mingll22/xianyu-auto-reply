@@ -34,9 +34,9 @@ class BaseConfig(BaseSettings):
     environment: str = Field(default="development")
     log_level: str = Field(default="INFO")
 
-    # SQL 日志开关：开启后会在每条 SQL 执行前打印拼接好参数的完整 SQL。
-    # 默认开启，便于开发与 Docker 环境排查；高并发生产环境如需降低开销可设为 false。
-    sql_echo: bool = Field(default=True)
+    # SQL 日志开关：开启后仅输出脱敏后的诊断 SQL。默认关闭，避免把业务
+    # Prompt、内部 URL 或认证资料写入日志；本地排障必须显式设置为 true。
+    sql_echo: bool = Field(default=False)
 
     # 数据库配置
     mysql_host: str = Field(default="localhost")
@@ -80,6 +80,31 @@ class BaseConfig(BaseSettings):
 
     # 服务地址配置
     websocket_service_url: str = Field(default="http://127.0.0.1:8001")
+    conversation_sync_service_token: str = Field(
+        default="", alias="CONVERSATION_SYNC_SERVICE_TOKEN", repr=False
+    )
+    conversation_sync_page_size: int = Field(default=50, ge=1, le=100)
+    conversation_sync_max_pages: int = Field(default=20, ge=1, le=200)
+    conversation_sync_overlap_seconds: int = Field(default=300, ge=0, le=86400)
+    conversation_reconciliation_window_seconds: int = Field(default=120, ge=1, le=3600)
+    conversation_sync_lock_seconds: int = Field(default=180, ge=30, le=3600)
+
+    # 外部商品情报服务仅由服务端调用。留空时健康检查会返回 unknown，不会发起网络请求。
+    product_intelligence_base_url: str = Field(
+        default="",
+        alias="PRODUCT_INTELLIGENCE_BASE_URL",
+    )
+    product_intelligence_api_key: str = Field(
+        default="",
+        alias="PRODUCT_INTELLIGENCE_API_KEY",
+        repr=False,
+    )
+    # 默认继承部署环境中的代理配置，与仓库其他 HTTP 客户端保持一致；
+    # 如需绕过环境代理，可通过 PRODUCT_INTELLIGENCE_TRUST_ENV=false 显式关闭。
+    product_intelligence_trust_env: bool = Field(
+        default=True,
+        alias="PRODUCT_INTELLIGENCE_TRUST_ENV",
+    )
 
     # 数据库备份文件目录（Docker 环境通过共享卷挂载，本地回退到 backups）
     # 通过环境变量 BACKUP_DIR 配置，禁止写死 localhost / 绝对路径
@@ -87,9 +112,9 @@ class BaseConfig(BaseSettings):
 
     # IM Token 缓存（xy_token_cache 表）的随机过期时间区间（小时）。
     # 实际 TTL 在区间内随机取值，避免大量账号 Token 同时过期造成并发刷新。
-    # 未配置时默认 4~7 小时；配置非法（<=0 或 min>max）时回退默认。
-    token_cache_ttl_min_hours: float = Field(default=4.0, alias="TOKEN_CACHE_TTL_MIN_HOURS")
-    token_cache_ttl_max_hours: float = Field(default=7.0, alias="TOKEN_CACHE_TTL_MAX_HOURS")
+    # 未配置时默认 5~10 小时；配置非法（<=0 或 min>max）时回退默认。
+    token_cache_ttl_min_hours: float = Field(default=5.0, alias="TOKEN_CACHE_TTL_MIN_HOURS")
+    token_cache_ttl_max_hours: float = Field(default=10.0, alias="TOKEN_CACHE_TTL_MAX_HOURS")
 
     # 滑块验证 - 真实鼠标模式开关
     # 开启后：用 pyautogui 驱动“物理光标”回放真人轨迹完成滑块（成功率高，但会占用桌面鼠标，

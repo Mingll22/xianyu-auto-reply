@@ -1,0 +1,173 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { AlertTriangle, CheckCircle2, ChevronDown, CircleSlash2, Clock3, FilePenLine, FlaskConical, Loader2, RotateCcw, Send, Sparkles } from 'lucide-react'
+import type { AgentConversationInput } from '@/api/agentDrafts'
+import { useUIStore } from '@/store/uiStore'
+import { type DraftStatus, type DraftTransport, type DraftView, realDraftTransport } from './agentDraftTransport'
+import { DevFixtureDraftTransport, type FixtureRetryOutcome, type FixtureState } from './devFixtureDraftTransport'
+
+const MAX_DRAFT_LENGTH = 500
+const statusMeta: Record<DraftStatus, { label: string; className: string }> = {
+  generating: { label: '生成中', className: 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200' },
+  pending: { label: '待人工确认', className: 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200' },
+  edited: { label: '已人工编辑', className: 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200' },
+  approved: { label: '已批准', className: 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200' },
+  sending: { label: '发送中', className: 'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200' },
+  sent: { label: '已发送', className: 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200' },
+  dismissed: { label: '已忽略', className: 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200' },
+  expired: { label: '已过期', className: 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200' },
+  superseded: { label: '已失效', className: 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200' },
+  send_failed: { label: '发送失败', className: 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200' },
+  send_unknown: { label: '发送状态未知', className: 'border-orange-200 bg-orange-50 text-orange-800 dark:border-orange-800 dark:bg-orange-950/50 dark:text-orange-200' },
+}
+
+type ConfirmState = { draft: DraftView; content: string } | null
+
+export function AgentDraftPanel({ accountId, chatId, buyerId, onSelectConversation, onSent, transport = realDraftTransport, fixtureTransport }:{ accountId:string; chatId:string; buyerId?:string; onSelectConversation?:(chatId:string)=>void; onSent?:(text:string)=>void; transport?:DraftTransport; fixtureTransport?:DevFixtureDraftTransport }) {
+  const { addToast } = useUIStore()
+  const [draft, setDraft] = useState<DraftView | null>(null)
+  const [pending, setPending] = useState<DraftView[]>([])
+  const [runtimeEnabled, setRuntimeEnabled] = useState<boolean | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState<'save' | 'dismiss' | 'send' | null>(null)
+  const [confirm, setConfirm] = useState<ConfirmState>(null)
+  const [fixtureRevision, setFixtureRevision] = useState(0)
+  const latestRequest = useRef(0)
+  const latestConversation = useRef('')
+  const cancelButtonRef = useRef<HTMLButtonElement>(null)
+  const editingRef = useRef(editing)
+  useEffect(() => { editingRef.current = editing }, [editing])
+
+  const load = useCallback(async () => {
+    if (!accountId || !chatId) { setDraft(null); setPending([]); setLoading(false); return }
+    const requestId = ++latestRequest.current
+    const conversationKey = `${accountId}:${chatId}`
+    latestConversation.current = conversationKey
+    setLoading(true)
+    try {
+      const input: AgentConversationInput = { cookie_id: accountId, chat_id: chatId, buyer_id: buyerId }
+      const [nextDraft, nextPending, runtime] = await Promise.all([transport.current(input), transport.pending(), transport.runtime()])
+      if (latestRequest.current !== requestId || latestConversation.current !== conversationKey) return
+      setDraft(nextDraft)
+      setPending(nextPending.filter((item) => item.account_id === accountId))
+      setRuntimeEnabled(runtime.enabled)
+      if (!editingRef.current) setText(nextDraft?.effective_content || '')
+    } catch {
+      if (latestRequest.current !== requestId || latestConversation.current !== conversationKey) return
+      setDraft(null); setPending([])
+      addToast({ message: '草稿工作台暂时无法刷新，请稍后重试', type: 'error' })
+    } finally {
+      if (latestRequest.current === requestId && latestConversation.current === conversationKey) setLoading(false)
+    }
+  }, [accountId, addToast, buyerId, chatId, transport])
+
+  useEffect(() => { setEditing(false); setText(''); void load() }, [accountId, chatId, fixtureRevision, load])
+  useEffect(() => {
+    if (fixtureTransport || !accountId || !chatId) return
+    const timer = window.setInterval(() => { void load() }, 10_000)
+    return () => window.clearInterval(timer)
+  }, [accountId, chatId, fixtureTransport, load])
+  useEffect(() => { if (confirm) cancelButtonRef.current?.focus() }, [confirm])
+
+  const refreshFixture = () => setFixtureRevision((value) => value + 1)
+  const beginEdit = () => { setText(draft?.effective_content || ''); setEditing(true) }
+  const cancelEdit = () => { setText(draft?.effective_content || ''); setEditing(false) }
+  const save = async () => {
+    if (!draft || busy) return null
+    const content = text.trim()
+    if (!content) { addToast({ message: '草稿内容不能为空', type: 'error' }); return null }
+    setBusy('save')
+    try {
+      const next = await transport.update(draft.id, content, draft.version)
+      setDraft(next); setText(next.effective_content); setEditing(false)
+      addToast({ message: '修改已保存，发送前仍需人工确认', type: 'success' })
+      return next
+    } catch {
+      addToast({ message: '草稿保存失败，已保留当前输入', type: 'error' })
+      return null
+    } finally { setBusy(null) }
+  }
+  const dismiss = async () => {
+    if (!draft || busy) return
+    setBusy('dismiss')
+    try {
+      const next = await transport.dismiss(draft.id)
+      setDraft(next); setEditing(false); setPending((items) => items.filter((item) => item.id !== next.id))
+      addToast({ message: '草稿已忽略，不会发送', type: 'success' })
+    } catch { addToast({ message: '忽略草稿失败，请稍后重试', type: 'error' }) } finally { setBusy(null) }
+  }
+  const openConfirmation = async () => {
+    if (!draft || busy) return
+    let active = draft
+    if (editing || text.trim() !== draft.effective_content) {
+      const saved = await save()
+      if (!saved) return
+      active = saved
+    }
+    setConfirm({ draft: active, content: active.effective_content })
+  }
+  const approve = async () => {
+    if (!confirm || busy) return
+    setBusy('send')
+    const active = confirm.draft
+    setConfirm(null)
+    try {
+      setDraft({ ...active, status: 'sending' })
+      const sent = await transport.approve(active.id)
+      setDraft(sent); setText(sent.effective_content); setPending((items) => items.filter((item) => item.id !== sent.id))
+      onSent?.(sent.effective_content)
+      addToast({ message: fixtureTransport ? 'Fixture 已安全模拟发送结果' : '草稿已发送', type: 'success' })
+    } catch {
+      try {
+        const refreshed = await transport.current({ cookie_id: accountId, chat_id: chatId, buyer_id: buyerId })
+        if (refreshed) {
+          setDraft(refreshed); setText(refreshed.effective_content)
+          addToast({ message: refreshed.status === 'send_unknown' ? '发送状态未知，需要管理员确认' : '发送失败，草稿仍保留，可人工重试', type: 'error' })
+          return
+        }
+      } catch { /* Preserve the fail-closed local state below if refresh fails. */ }
+      setDraft((current) => current ? { ...current, status: 'send_failed' } : current)
+      addToast({ message: '发送失败，草稿仍保留，可人工重试', type: 'error' })
+    } finally { setBusy(null) }
+  }
+  const reconcile = async (sent: boolean) => {
+    if (!draft || busy) return
+    setBusy('send')
+    try { const next = await transport.reconcile(draft.id, sent, sent ? '管理员已确认外部消息已发送' : '管理员已确认外部消息未发送'); setDraft(next); addToast({ message: sent ? '已确认发送' : '已确认未发送，可人工重试', type: 'success' }) }
+    catch { addToast({ message: '人工确认失败，请刷新后重试', type: 'error' }) } finally { setBusy(null) }
+  }
+  // Older rows used `approved` as a pre-send state. Present them as pending
+  // so operators can complete, edit, or dismiss them instead of seeing a
+  // permanent sending indicator.
+  const state = draft?.status === 'approved' ? 'pending' : draft?.status
+  const canAct = state === 'pending' || state === 'edited' || state === 'send_failed'
+  const isFixture = !!fixtureTransport
+  const currentPending = pending.length
+
+  return <section aria-label="Agent 草稿工作台" className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
+    <header className="border-b border-slate-200 px-4 py-3 dark:border-slate-700">
+      <div className="flex items-start justify-between gap-3"><div><div className="flex items-center gap-2 text-sm font-semibold text-slate-950 dark:text-white"><Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400"/>Agent 草稿</div><p className="mt-1 text-xs text-slate-500 dark:text-slate-400">人工审核后才会发送</p></div>{state && <span className={`inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-xs font-medium ${statusMeta[state].className}`}>{statusMeta[state].label}</span>}</div>
+      {isFixture && <p className="mt-3 flex items-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-xs font-semibold text-amber-900 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"><FlaskConical className="h-3.5 w-3.5"/>开发 Fixture · 本地隔离数据</p>}
+      {currentPending > 0 && <button type="button" onClick={() => pending[0]?.chat_id && onSelectConversation?.(pending[0].chat_id)} className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"><Clock3 className="h-3.5 w-3.5"/>待确认 {currentPending} 条</button>}
+    </header>
+    <div className="space-y-3 p-4">
+      {!runtimeEnabled && !isFixture ? <p className="text-sm leading-6 text-slate-600 dark:text-slate-300">Agent 未启用；此处不会生成或发送草稿。</p> : loading ? <div className="flex items-center gap-2 rounded-lg bg-slate-50 p-3 text-sm text-slate-600 dark:bg-slate-800/70 dark:text-slate-300"><Loader2 className="h-4 w-4 animate-spin"/>正在刷新草稿工作台…</div> : state === 'send_unknown' ? <div className="rounded-lg border border-orange-200 bg-orange-50 p-3 text-sm leading-6 text-orange-900 dark:border-orange-800 dark:bg-orange-950/40 dark:text-orange-100"><span className="flex items-center gap-2 font-medium"><AlertTriangle className="h-4 w-4"/>发送状态未知，禁止普通重试</span><p className="mt-1 text-xs">必须由管理员确认外部系统是否收到消息。</p><div className="mt-3 grid grid-cols-2 gap-2"><button type="button" onClick={() => void reconcile(false)} disabled={!!busy} className="rounded-md border border-orange-300 px-2 py-1.5 text-xs font-medium">确认未发送</button><button type="button" onClick={() => void reconcile(true)} disabled={!!busy} className="rounded-md bg-orange-700 px-2 py-1.5 text-xs font-medium text-white">确认已发送</button></div></div> : state === 'generating' ? <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm leading-6 text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-100"><span className="flex items-center gap-2 font-medium"><Loader2 className="h-4 w-4 animate-spin"/>正在生成回复草稿</span></div> : state === 'dismissed' || state === 'superseded' || state === 'expired' ? <div className="rounded-lg bg-slate-50 p-3 text-sm leading-6 text-slate-600 dark:bg-slate-800/70 dark:text-slate-300"><span className="flex items-center gap-2 font-medium"><CircleSlash2 className="h-4 w-4"/>该草稿已结束处理，不能发送。</span></div> : state === 'sending' ? <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm leading-6 text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-100"><span className="flex items-center gap-2 font-medium"><Loader2 className="h-4 w-4 animate-spin"/>正在发送，草稿操作已锁定。</span></div> : state === 'sent' ? <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm leading-6 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-100"><span className="flex items-center gap-2 font-medium"><CheckCircle2 className="h-4 w-4"/>草稿已发送并从待确认队列移除。</span></div> : state === 'send_failed' ? <><div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm leading-6 text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-100"><span className="flex items-center gap-2 font-medium"><AlertTriangle className="h-4 w-4"/>发送没有完成</span><p className="mt-1 text-xs">草稿仍保留。请检查内容后手动重试；系统不会自动发送。</p></div><DraftText content={draft?.effective_content || ''}/><button type="button" onClick={() => void openConfirmation()} disabled={!!busy} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-rose-600 px-3 py-2 text-sm font-medium text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50">{busy === 'send' ? <Loader2 className="h-4 w-4 animate-spin"/> : <RotateCcw className="h-4 w-4"/>}人工重试发送</button></> : draft && canAct ? <>{editing ? <><Editor value={text} onChange={setText} disabled={busy === 'save'}/><div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => void save()} disabled={busy === 'save' || !text.trim()} className="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-medium text-white">保存编辑</button><button type="button" onClick={cancelEdit} disabled={busy === 'save'} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700">取消</button></div></> : <><DraftText content={draft.effective_content}/><p className="text-xs text-slate-500">草稿版本 v{draft.version}</p><div className="grid grid-cols-[auto_1fr] gap-2"><button type="button" onClick={() => void dismiss()} disabled={!!busy} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700">忽略</button><button type="button" onClick={beginEdit} disabled={!!busy} className="rounded-lg border border-emerald-300 px-3 py-2 text-sm font-medium text-emerald-800"><FilePenLine className="mr-1 inline h-4 w-4"/>编辑草稿</button></div><button type="button" onClick={() => void openConfirmation()} disabled={!!busy} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3 py-2.5 text-sm font-semibold text-white disabled:opacity-50"><Send className="h-4 w-4"/>确认发送</button></>}</> : <div className="rounded-lg bg-slate-50 p-3 text-sm leading-6 text-slate-600 dark:bg-slate-800/70 dark:text-slate-300"><p className="font-medium">当前会话没有待处理草稿。</p></div>}
+      {fixtureTransport && <FixtureControls transport={fixtureTransport} chatId={chatId} onChange={refreshFixture}/>}
+    </div>
+    {confirm && <SendConfirmation confirm={confirm} buyerId={buyerId} busy={busy === 'send'} cancelRef={cancelButtonRef} onCancel={() => setConfirm(null)} onConfirm={() => void approve()} fixture={isFixture}/>}
+  </section>
+}
+
+function DraftText({ content }:{content:string}) { return <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm leading-6 text-slate-800 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-100">{content}</div> }
+function Editor({ value, onChange, disabled }:{value:string; onChange:(value:string)=>void; disabled:boolean}) { return <div><textarea aria-label="编辑草稿内容" value={value} onChange={(event) => onChange(event.target.value)} maxLength={MAX_DRAFT_LENGTH} disabled={disabled} className="min-h-36 w-full resize-y rounded-lg border border-emerald-300 bg-white p-3 text-sm leading-6 text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-60 dark:border-emerald-800 dark:bg-slate-950 dark:text-slate-100"/><p className="mt-1 text-right text-xs text-slate-500">{value.length}/{MAX_DRAFT_LENGTH}</p></div> }
+
+function FixtureControls({ transport, chatId, onChange }:{transport:DevFixtureDraftTransport; chatId:string; onChange:()=>void}) {
+  const [retryOutcome, setRetryOutcome] = useState<FixtureRetryOutcome>(() => transport.retryOutcome())
+  const [simulatingRetry, setSimulatingRetry] = useState(false)
+  const setState = (value: FixtureState) => { transport.setState(chatId, value); onChange() }
+  const simulateRetry = async () => { setSimulatingRetry(true); try { await transport.simulateRetry(chatId) } catch {} finally { setSimulatingRetry(false); onChange() } }
+  return <details className="border-t border-dashed border-amber-300 pt-3 dark:border-amber-700"><summary className="flex cursor-pointer list-none items-center justify-between text-xs font-semibold text-amber-800 dark:text-amber-200">开发状态切换器<ChevronDown className="h-3.5 w-3.5"/></summary><div className="mt-3 space-y-2"><label className="block text-xs text-slate-600 dark:text-slate-300" htmlFor="fixture-draft-state">当前会话状态<select id="fixture-draft-state" name="fixture_draft_state" aria-label="Fixture 草稿状态" defaultValue="" onChange={(event) => { if (event.target.value) setState(event.target.value as FixtureState); event.currentTarget.value = '' }} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-800"><option value="">选择状态…</option><option value="none">none</option><option value="generating">generating</option><option value="pending">pending</option><option value="edited">edited</option><option value="dismissed">dismissed</option><option value="superseded">superseded</option><option value="send_failed">send_failed</option></select></label><label className="block text-xs text-slate-600 dark:text-slate-300" htmlFor="fixture-retry-outcome">retry 模拟结果<select id="fixture-retry-outcome" name="fixture_retry_outcome" aria-label="Fixture retry 结果" value={retryOutcome} onChange={(event) => { const value = event.target.value as FixtureRetryOutcome; setRetryOutcome(value); transport.setRetryOutcome(value) }} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-800"><option value="success">成功（转为已发送）</option><option value="failure">再次失败（保持失败）</option></select></label><button type="button" onClick={() => void simulateRetry()} disabled={simulatingRetry} className="w-full rounded-md border border-amber-300 px-2 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-950/40">{simulatingRetry ? '正在模拟 retry…' : '安全模拟 retry（不发送）'}</button><button type="button" onClick={() => { transport.reset(); setRetryOutcome('success'); onChange() }} className="text-xs font-medium text-amber-800 underline underline-offset-2 dark:text-amber-200">重置全部 Fixture 数据</button></div></details>
+}
+
+function SendConfirmation({ confirm, buyerId, busy, cancelRef, onCancel, onConfirm, fixture }:{confirm:NonNullable<ConfirmState>; buyerId?:string; busy:boolean; cancelRef:RefObject<HTMLButtonElement>; onCancel:()=>void; onConfirm:()=>void; fixture:boolean}) { return <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="agent-draft-send-title" className="w-full max-w-lg rounded-xl bg-white p-5 shadow-2xl dark:bg-slate-900"><h2 id="agent-draft-send-title" className="text-base font-semibold text-slate-950 dark:text-white">确认发送草稿</h2><p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">目标会话：{buyerId || '当前买家会话'}。{fixture ? '这是开发 Fixture 模拟，不会连接任何真实闲鱼会话。' : '发送后将进入真实闲鱼会话，请确认内容无误。'}</p><div className="mt-3 max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-3 text-sm leading-6 text-slate-800 dark:bg-slate-800 dark:text-slate-100">{confirm.content}</div><div className="mt-5 flex justify-end gap-2"><button type="button" ref={cancelRef} autoFocus onClick={onCancel} disabled={busy} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800">取消</button><button type="button" onClick={onConfirm} disabled={busy} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">{busy && <Loader2 className="mr-1 inline h-4 w-4 animate-spin"/>}确认发送</button></div></div></div> }

@@ -115,14 +115,14 @@ def _call_remote_solve(
             timeout=(8, max(90, int(browser_timeout) + 60)),
         )
     except requests.exceptions.RequestException as e:
-        logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {e}")
+        logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {type(e).__name__}")
         return "fallback", None
 
     try:
         data = resp.json()
     except Exception as e:
         # 远程有响应但响应体异常：视为远程未通过（非超时 → 不回退）
-        logger.warning(f"【{user_id}】远程过滑块响应解析失败，判失败（不回退）: {e}")
+        logger.warning(f"【{user_id}】远程过滑块响应解析失败，判失败（不回退）: {type(e).__name__}")
         return "fail", None
 
     if isinstance(data, dict) and data.get("success"):
@@ -145,6 +145,7 @@ def run_slider_verification_with_fallback(
     existing_cookies_str: str = "",
     url_provider: Optional[Callable[[], Optional[str]]] = None,
     remote_config: Optional[dict] = None,
+    weight_class: str = "local",
 ) -> Tuple[bool, Optional[Dict[str, str]], Optional[str]]:
     """主引擎 + DrissionPage 兜底的滑块验证编排。
 
@@ -159,6 +160,8 @@ def run_slider_verification_with_fallback(
         remote_config: 远程过滑块配置 dict {url, secret, pass_cookies, device_id} | None。
             pass_cookies 为 True 时，会把 existing_cookies_str 与 device_id 一并传给远程端，
             供其在链接过期时重取新链接继续处理。
+        weight_class: 排队来源类别（"local"=本地Token刷新 / "remote"=远程过滑块接口），
+            仅 real_mouse 引擎排队时按权重放行使用；默认 "local"。
 
     Returns:
         (是否成功, cookies 字典 | None, 通过引擎 | None)
@@ -198,7 +201,7 @@ def run_slider_verification_with_fallback(
                 try:
                     fresh = url_provider()
                 except Exception as up_e:
-                    logger.warning(f"【{user_id}】重取验证链接异常: {up_e}")
+                    logger.warning(f"【{user_id}】重取验证链接异常: {type(up_e).__name__}")
                     fresh = None
                 if fresh == CAPTCHA_NOT_REQUIRED:
                     logger.info(f"【{user_id}】重取链接时检测到 token 已可用，无需滑块，结束远程流程")
@@ -233,7 +236,7 @@ def run_slider_verification_with_fallback(
             run_real_mouse_verification = _rm_run
             real_mouse_available = bool(_rm_avail)
         except Exception as imp_e:
-            logger.warning(f"【{user_id}】真实鼠标引擎导入失败: {imp_e}")
+            logger.warning(f"【{user_id}】真实鼠标引擎导入失败: {type(imp_e).__name__}")
 
         if real_mouse_available and run_real_mouse_verification is not None:
             logger.info(f"【{user_id}】启用真实鼠标滑块引擎（失败不回退，重试仍用真实鼠标）")
@@ -243,9 +246,10 @@ def run_slider_verification_with_fallback(
                     existing_cookies_str=existing_cookies_str,
                     browser_timeout=max(browser_timeout, 40),
                     url_provider=url_provider,
+                    weight_class=weight_class,
                 )
             except Exception as rm_e:
-                logger.warning(f"【{user_id}】真实鼠标引擎执行异常: {rm_e}")
+                logger.warning(f"【{user_id}】真实鼠标引擎执行异常: {type(rm_e).__name__}")
                 rm_ok, rm_cookies = False, None
             if rm_ok and _has_x5sec(rm_cookies):
                 return True, rm_cookies, "real_mouse"
@@ -266,6 +270,7 @@ def run_slider_verification_with_fallback(
     ok, cookies = run_slider_verification(
         user_id, url, enable_learning, headless, browser_timeout,
         url_provider=url_provider,
+        existing_cookies_str=existing_cookies_str,
     )
     if ok and _has_x5sec(cookies):
         return True, cookies, "playwright"
@@ -297,7 +302,7 @@ def run_slider_verification_with_fallback(
                 fb_url = fresh
                 logger.info(f"【{user_id}】兜底引擎使用刷新后的验证链接")
         except Exception as up_e:
-            logger.warning(f"【{user_id}】兜底前刷新验证链接失败，沿用原链接: {up_e}")
+            logger.warning(f"【{user_id}】兜底前刷新验证链接失败，沿用原链接: {type(up_e).__name__}")
 
     logger.info(f"【{user_id}】主引擎滑块未通过，启用 DrissionPage 兜底引擎重试")
     ok2, cookies2 = run_drissionpage_verification(

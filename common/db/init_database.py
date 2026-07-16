@@ -207,11 +207,25 @@ class DatabaseInitializer:
             "定时获取待发货订单并同步收货人姓名/手机号/地址等信息",
         ),
         (
+            "fetch_refund_orders",
+            "退款订单获取任务",
+            120,
+            True,
+            "定时获取退款订单数据，更新订单状态并触发退款订单注销",
+        ),
+        (
             "fetch_items",
             "获取闲鱼商品任务",
             1200,
             True,
             "定时获取所有启用账号的闲鱼在售商品并入库（新增或更新）",
+        ),
+        (
+            "conversation_sync",
+            "在线会话只读增量同步",
+            60,
+            False,
+            "只读同步会话列表和活跃会话消息；需显式配置服务令牌后启用",
         ),
         (
             "login_renew",
@@ -1294,8 +1308,319 @@ class DatabaseInitializer:
                 INDEX idx_arml_status_created (process_status, created_at),
                 INDEX idx_arml_status_strategy_created (process_status, reply_strategy, created_at),
                 INDEX idx_arml_strategy_created (reply_strategy, created_at),
-                INDEX idx_arml_order_strategy_id (order_no, reply_strategy, id)
+                INDEX idx_arml_order_strategy_id (order_no, reply_strategy, id),
+                INDEX idx_arml_strategy_order_id (reply_strategy, order_no, id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='自动回复消息日志表';
+        """,
+
+        "xy_agent_global_settings": """
+            CREATE TABLE IF NOT EXISTS xy_agent_global_settings (
+                id INT NOT NULL COMMENT '固定单例ID',
+                enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否启用Agent',
+                provider_preset VARCHAR(64) NOT NULL DEFAULT 'deepseek_official' COMMENT '固定DeepSeek官方预设',
+                base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com' COMMENT 'DeepSeek API基础地址',
+                api_key TEXT NOT NULL COMMENT '仅管理员可读取的DeepSeek Key',
+                credential_version INT NOT NULL DEFAULT 0 COMMENT '凭据版本号',
+                active_credential_id BIGINT DEFAULT NULL COMMENT '当前生效凭据ID',
+                default_model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash' COMMENT '默认模型',
+                thinking_enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否开启思考模式',
+                reasoning_effort VARCHAR(32) DEFAULT NULL COMMENT '推理强度',
+                system_prompt TEXT NOT NULL COMMENT '系统提示词',
+                reply_mode VARCHAR(32) NOT NULL DEFAULT 'draft' COMMENT '历史兼容字段，运行时不自动发送',
+                trigger_mode VARCHAR(32) NOT NULL DEFAULT 'manual' COMMENT 'manual或incoming_draft',
+                max_tool_rounds INT NOT NULL DEFAULT 3 COMMENT '后续工具循环最大轮数',
+                request_timeout_seconds INT NOT NULL DEFAULT 30 COMMENT '请求超时秒数',
+                allowed_tools_json JSON NOT NULL COMMENT '允许的固定工具白名单',
+                updated_by BIGINT DEFAULT NULL COMMENT '最后更新管理员ID',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                INDEX idx_ags_updated_at (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='全局DeepSeek Agent配置';
+        """,
+        "xy_agent_provider_credentials": """
+            CREATE TABLE IF NOT EXISTS xy_agent_provider_credentials (
+                id BIGINT NOT NULL AUTO_INCREMENT, name VARCHAR(120) NOT NULL, api_key TEXT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 1, credential_version INT NOT NULL DEFAULT 1,
+                last_test_status VARCHAR(32) DEFAULT NULL, last_test_at DATETIME DEFAULT NULL,
+                last_success_at DATETIME DEFAULT NULL, last_error_summary VARCHAR(500) DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                created_by BIGINT DEFAULT NULL, updated_by BIGINT DEFAULT NULL,
+                PRIMARY KEY (id), UNIQUE KEY uk_apc_name (name), INDEX idx_apc_enabled (enabled), INDEX idx_apc_last_test_status (last_test_status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider凭据';
+        """,
+        "xy_agent_user_settings": """
+            CREATE TABLE IF NOT EXISTS xy_agent_user_settings (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 0, trigger_mode VARCHAR(32) NOT NULL DEFAULT 'manual',
+                provider VARCHAR(64) NOT NULL DEFAULT 'deepseek_official', base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com',
+                model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash', temperature DOUBLE NOT NULL DEFAULT 0.7, max_tokens INT NOT NULL DEFAULT 1024, business_prompt TEXT NOT NULL,
+                prompt_version INT NOT NULL DEFAULT 1, product_intelligence_enabled TINYINT(1) NOT NULL DEFAULT 0,
+                product_intelligence_base_url VARCHAR(512) NOT NULL DEFAULT '', product_timeout_seconds INT NOT NULL DEFAULT 8,
+                product_retry_policy VARCHAR(32) NOT NULL DEFAULT 'transient_once', max_grounded_products INT NOT NULL DEFAULT 3,
+                product_last_test_status VARCHAR(32) DEFAULT NULL, product_last_test_at DATETIME DEFAULT NULL,
+                product_last_test_latency_ms INT DEFAULT NULL, product_last_test_error_code VARCHAR(120) DEFAULT NULL,
+                allowed_tools_json JSON NOT NULL, max_tool_rounds INT NOT NULL DEFAULT 3, request_timeout_seconds INT NOT NULL DEFAULT 30, active_credential_id BIGINT NULL, settings_version INT NOT NULL DEFAULT 1,
+                updated_by BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_aus_platform_user (platform_user_id), KEY idx_aus_platform_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='平台用户Agent配置';
+        """,
+        "xy_agent_product_sources": """
+            CREATE TABLE IF NOT EXISTS xy_agent_product_sources (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                name VARCHAR(120) NOT NULL, source_type VARCHAR(32) NOT NULL DEFAULT 'http_product_v1',
+                base_url VARCHAR(512) NOT NULL, enabled TINYINT(1) NOT NULL DEFAULT 0,
+                version INT NOT NULL DEFAULT 1, categories_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/categories/tree',
+                search_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products', detail_endpoint VARCHAR(256) NOT NULL DEFAULT '/api/products/{product_id}',
+                parameter_mapping_json JSON NOT NULL, response_mapping_json JSON NOT NULL,
+                protected_price_mapping_json JSON NOT NULL,
+                authentication_type VARCHAR(32) NOT NULL DEFAULT 'none', credential_reference VARCHAR(160) DEFAULT NULL,
+                timeout_seconds INT NOT NULL DEFAULT 8, last_test_status VARCHAR(32) DEFAULT NULL,
+                last_test_error_code VARCHAR(120) DEFAULT NULL, last_tested_at DATETIME DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), KEY idx_aps_platform_enabled (platform_user_id, enabled), KEY idx_aps_platform_created (platform_user_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级Agent商品数据源';
+        """,
+        "xy_agent_tool_groups": """
+            CREATE TABLE IF NOT EXISTS xy_agent_tool_groups (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, name VARCHAR(120) NOT NULL,
+                group_type VARCHAR(32) NOT NULL, provider_source_id BIGINT DEFAULT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 0, active TINYINT(1) NOT NULL DEFAULT 0,
+                version INT NOT NULL DEFAULT 1, auth_reference VARCHAR(160) DEFAULT NULL,
+                runtime_mode VARCHAR(32) NOT NULL DEFAULT 'managed_http', safety_class VARCHAR(32) NOT NULL DEFAULT 'read_only',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_tool_group_source (platform_user_id, group_type, provider_source_id),
+                KEY idx_atg_owner_active (platform_user_id, active, enabled)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级受管理工具组';
+        """,
+        "xy_agent_tool_definitions": """
+            CREATE TABLE IF NOT EXISTS xy_agent_tool_definitions (
+                id BIGINT NOT NULL AUTO_INCREMENT, group_id BIGINT NOT NULL, stable_tool_name VARCHAR(80) NOT NULL,
+                display_name VARCHAR(120) NOT NULL, description TEXT NOT NULL, tool_kind VARCHAR(32) NOT NULL,
+                read_only TINYINT(1) NOT NULL DEFAULT 1, method VARCHAR(8) NOT NULL DEFAULT 'GET', path_template VARCHAR(256) NOT NULL,
+                parameter_mapping_json JSON NOT NULL, response_mapping_json JSON NOT NULL, safe_output_schema_json JSON NOT NULL,
+                timeout_seconds INT NOT NULL DEFAULT 8, enabled TINYINT(1) NOT NULL DEFAULT 1, version INT NOT NULL DEFAULT 1,
+                last_test_status VARCHAR(32) DEFAULT NULL, last_tested_at DATETIME DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_tool_definition_name (group_id, stable_tool_name),
+                KEY idx_atd_group_enabled (group_id, enabled)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='受管理工具定义';
+        """,
+        "xy_agent_tool_permissions": """
+            CREATE TABLE IF NOT EXISTS xy_agent_tool_permissions (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, group_id BIGINT NOT NULL,
+                allow_all TINYINT(1) NOT NULL DEFAULT 0, tool_overrides_json JSON NOT NULL, version INT NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_tool_permission_owner_group (platform_user_id, group_id),
+                KEY idx_atp_group_owner (group_id, platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级工具调用权限';
+        """,
+        "xy_agent_legacy_config_claims": """
+            CREATE TABLE IF NOT EXISTS xy_agent_legacy_config_claims (
+                id BIGINT NOT NULL AUTO_INCREMENT,
+                legacy_global_settings_id BIGINT NOT NULL,
+                credential_id BIGINT NOT NULL,
+                platform_user_id BIGINT NOT NULL,
+                settings_id BIGINT NOT NULL,
+                settings_version BIGINT NOT NULL,
+                claimed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uk_alcc_global_settings (legacy_global_settings_id),
+                UNIQUE KEY uk_alcc_credential (credential_id),
+                UNIQUE KEY uk_alcc_target_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='旧全局Agent配置显式认领审计';
+        """,
+        "pricing_policy_settings": """
+            CREATE TABLE IF NOT EXISTS pricing_policy_settings (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 0, currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+                pricing_basis_mode VARCHAR(32) NOT NULL DEFAULT 'legacy_gross_margin_v1',
+                selected_cost_fields_json JSON NOT NULL, cost_aggregation_rule VARCHAR(32) NOT NULL DEFAULT 'max_positive',
+                cost_mapping_name VARCHAR(120) NULL, minimum_profit_rate_bps INT NULL,
+                target_profit_rate_min_bps INT NULL, target_profit_rate_max_bps INT NULL,
+                shipping_cost_fen BIGINT NULL, shipping_included TINYINT(1) NOT NULL DEFAULT 0,
+                min_gross_margin_bps INT NOT NULL, min_absolute_profit_fen BIGINT NOT NULL,
+                initial_target_margin_bps INT NOT NULL, counter_target_margin_bps INT NOT NULL, final_target_margin_bps INT NOT NULL,
+                initial_markup_bps INT NULL, counter_markup_bps INT NULL, final_markup_bps INT NULL,
+                max_auto_negotiation_rounds INT NOT NULL DEFAULT 2, below_floor_action VARCHAR(32) NOT NULL DEFAULT 'manual_review',
+                invalid_price_action VARCHAR(32) NOT NULL DEFAULT 'manual_review', shipping_policy VARCHAR(32) NOT NULL DEFAULT 'unconfirmed',
+                shipping_bearer VARCHAR(32) NOT NULL DEFAULT 'unconfirmed', fixed_shipping_fen BIGINT NULL,
+                dispatch_policy VARCHAR(32) NOT NULL DEFAULT 'unconfirmed', after_sales_policy VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation',
+                return_policy VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation',
+                quote_ttl_seconds INT NOT NULL DEFAULT 900, price_freshness_seconds INT NOT NULL DEFAULT 86400,
+                max_quantity INT NOT NULL DEFAULT 1, version INT NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_pricing_policy_user (platform_user_id), KEY idx_pricing_policy_user (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级价格策略';
+        """,
+        "xy_agent_safety_policies": """
+            CREATE TABLE IF NOT EXISTS xy_agent_safety_policies (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
+                version INT NOT NULL DEFAULT 1, registry_version VARCHAR(64) NOT NULL,
+                policy_hash VARCHAR(64) NOT NULL, rules_json JSON NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_safety_policy_owner (platform_user_id),
+                KEY idx_agent_safety_policy_owner (platform_user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户级Agent安全策略';
+        """,
+        "xy_agent_reply_groups": """
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_groups (
+                id BIGINT NOT NULL AUTO_INCREMENT, reply_group_id VARCHAR(64) NOT NULL,
+                platform_user_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, assistant_message_id BIGINT NULL,
+                canonical_text TEXT NOT NULL, segments_json JSON NOT NULL, segment_count INT NOT NULL,
+                delimiter_version VARCHAR(64) NOT NULL, source_run_id BIGINT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_reply_group_public_id (reply_group_id),
+                UNIQUE KEY uk_agent_reply_group_owner_run (platform_user_id, source_run_id),
+                KEY idx_agent_reply_group_conversation (platform_user_id, conversation_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent手机回复组';
+        """,
+        "pricing_product_overrides": """
+            CREATE TABLE IF NOT EXISTS pricing_product_overrides (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, product_id VARCHAR(80) NOT NULL,
+                min_gross_margin_bps INT NULL, min_absolute_profit_fen BIGINT NULL,
+                initial_target_margin_bps INT NULL, counter_target_margin_bps INT NULL, final_target_margin_bps INT NULL,
+                version INT NOT NULL DEFAULT 1, enabled TINYINT(1) NOT NULL DEFAULT 1, expires_at DATETIME NULL,
+                actor BIGINT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_pricing_override_product (platform_user_id, product_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商品级价格策略覆盖';
+        """,
+        "pricing_quote_decisions": """
+            CREATE TABLE IF NOT EXISTS pricing_quote_decisions (
+                id BIGINT NOT NULL AUTO_INCREMENT, quote_id VARCHAR(128) NOT NULL, platform_user_id BIGINT NOT NULL,
+                conversation_id BIGINT NULL, debug_session_id VARCHAR(128) NULL, run_id BIGINT NULL, product_id VARCHAR(80) NOT NULL,
+                quantity INT NOT NULL, negotiation_stage VARCHAR(16) NOT NULL, buyer_offer_fen BIGINT NULL, approved_price_fen BIGINT NULL,
+                currency VARCHAR(8) NOT NULL DEFAULT 'CNY', decision VARCHAR(24) NOT NULL, public_reason_code VARCHAR(64) NOT NULL,
+                policy_version INT NOT NULL, policy_snapshot_hash VARCHAR(64) NOT NULL, product_source_id BIGINT NOT NULL,
+                product_source_version INT NOT NULL, product_price_freshness_at DATETIME NULL, quote_expires_at DATETIME NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'active', superseded_at DATETIME NULL, used_at DATETIME NULL,
+                private_cost_fen BIGINT NULL, private_hard_floor_fen BIGINT NULL, private_target_fen BIGINT NULL, private_snapshot_json JSON NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id), UNIQUE KEY uk_pricing_quote_id (quote_id),
+                KEY idx_pricing_quote_owner_created (platform_user_id, created_at), KEY idx_pricing_quote_scope (platform_user_id, conversation_id, product_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='价格报价决策';
+        """,
+
+        "xy_agent_conversations": """
+            CREATE TABLE IF NOT EXISTS xy_agent_conversations (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_key VARCHAR(300) NOT NULL, cookie_id VARCHAR(80) NOT NULL, chat_id VARCHAR(128) NOT NULL, buyer_id VARCHAR(80), item_id VARCHAR(80) NOT NULL DEFAULT '', status VARCHAR(32) NOT NULL DEFAULT 'active', fixture_namespace VARCHAR(128) NULL, platform_user_id BIGINT NULL, history_watermark DATETIME(6) NULL, last_message_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_key (conversation_key), KEY idx_ac_cookie_chat_item (cookie_id, chat_id, item_id), KEY idx_ac_fixture (fixture_namespace), KEY idx_agent_conversation_owner (platform_user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_conversation_messages": """
+            CREATE TABLE IF NOT EXISTS xy_agent_conversation_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, role VARCHAR(16) NOT NULL, content TEXT NOT NULL, message_type VARCHAR(32) NOT NULL DEFAULT 'text', agent_run_id BIGINT NULL, external_message_id VARCHAR(160) NULL, sent_at DATETIME(6) NULL, reply_group_id VARCHAR(64) NULL, dedup_hash VARCHAR(64) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_conversation_source_message (conversation_id, source_message_id), KEY idx_acm_conversation_created (conversation_id, created_at), KEY idx_acm_reply_group (reply_group_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_runs": """
+            CREATE TABLE IF NOT EXISTS xy_agent_runs (id BIGINT AUTO_INCREMENT PRIMARY KEY, conversation_id BIGINT NOT NULL, source_message_id VARCHAR(160) NOT NULL, idempotency_key VARCHAR(400) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', model VARCHAR(120) NOT NULL, credential_version BIGINT NOT NULL DEFAULT 0, provider_call_count BIGINT NOT NULL DEFAULT 0, tool_call_count BIGINT NOT NULL DEFAULT 0, prompt_tokens BIGINT NOT NULL DEFAULT 0, completion_tokens BIGINT NOT NULL DEFAULT 0, cached_prompt_tokens BIGINT NOT NULL DEFAULT 0, total_tokens BIGINT NOT NULL DEFAULT 0, final_reply TEXT NULL, error_code VARCHAR(120) NULL, error_message_summary VARCHAR(500) NULL, started_at DATETIME(6) NULL, finished_at DATETIME(6) NULL, client_submitted_at DATETIME(6) NULL, server_received_at DATETIME(6) NULL, processing_started_at DATETIME(6) NULL, completed_at DATETIME(6) NULL, client_to_server_latency_ms BIGINT NULL, queue_duration_ms BIGINT NULL, processing_duration_ms BIGINT NULL, total_duration_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_run_idempotency (idempotency_key), KEY idx_ar_conversation_created (conversation_id, created_at), KEY idx_ar_status_created (status, created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_tool_calls": """
+            CREATE TABLE IF NOT EXISTS xy_agent_tool_calls (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, sequence_no BIGINT NOT NULL, tool_name VARCHAR(80) NOT NULL, arguments_json JSON NOT NULL, result_summary_json JSON NOT NULL, success TINYINT(1) NOT NULL, error_code VARCHAR(120) NULL, latency_ms BIGINT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_tool_sequence (agent_run_id, sequence_no)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_execution_events": """
+            CREATE TABLE IF NOT EXISTS xy_agent_execution_events (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, run_id BIGINT NOT NULL,
+                debug_session_id VARCHAR(128) DEFAULT NULL, sequence BIGINT NOT NULL, event_type VARCHAR(64) NOT NULL,
+                phase VARCHAR(32) DEFAULT NULL, status VARCHAR(32) NOT NULL, safe_summary_json JSON NOT NULL,
+                config_snapshot_hash VARCHAR(64) DEFAULT NULL, context_hash VARCHAR(64) DEFAULT NULL,
+                started_at DATETIME DEFAULT NULL, completed_at DATETIME DEFAULT NULL, latency_ms BIGINT DEFAULT NULL,
+                error_code VARCHAR(120) DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_execution_event_sequence (run_id, sequence),
+                KEY idx_aee_run_sequence (run_id, sequence), KEY idx_aee_platform_created (platform_user_id, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent安全执行事件';
+        """,
+        "xy_agent_debug_fixtures": """
+            CREATE TABLE IF NOT EXISTS xy_agent_debug_fixtures (
+                id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL, namespace VARCHAR(96) NOT NULL,
+                product_source_id BIGINT NOT NULL, previous_active_product_source_id BIGINT DEFAULT NULL,
+                previous_allowed_tools_json JSON NOT NULL, mode VARCHAR(32) NOT NULL DEFAULT 'success',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id), UNIQUE KEY uk_agent_debug_fixture_owner_namespace (platform_user_id, namespace),
+                KEY idx_agent_debug_fixture_source (product_source_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='开发调试商品Fixture';
+        """,
+        "xy_agent_reply_drafts": """
+            CREATE TABLE IF NOT EXISTS xy_agent_reply_drafts (id BIGINT AUTO_INCREMENT PRIMARY KEY, agent_run_id BIGINT NOT NULL, conversation_id BIGINT NOT NULL, content TEXT NOT NULL, edited_content TEXT NULL, status VARCHAR(32) NOT NULL DEFAULT 'pending', version INT NOT NULL DEFAULT 1, fixture_namespace VARCHAR(128) NULL, send_idempotency_key VARCHAR(128) NULL, expires_at DATETIME NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, UNIQUE KEY uk_agent_draft_run (agent_run_id), UNIQUE KEY uk_agent_draft_send_idempotency (send_idempotency_key), KEY idx_ard_conversation_status (conversation_id,status), KEY idx_ard_run (agent_run_id), KEY idx_ard_fixture (fixture_namespace)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_draft_send_attempts": """
+            CREATE TABLE IF NOT EXISTS xy_agent_draft_send_attempts (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, platform_user_id BIGINT NOT NULL, draft_id BIGINT NOT NULL,
+                draft_version INT NOT NULL, conversation_id BIGINT NOT NULL, adapter_type VARCHAR(32) NOT NULL,
+                idempotency_key VARCHAR(128) NOT NULL, attempt_number INT NOT NULL DEFAULT 1, status VARCHAR(32) NOT NULL,
+                request_hash VARCHAR(64) NOT NULL, final_text_hash VARCHAR(64) NOT NULL, quote_id VARCHAR(128) NULL,
+                started_at DATETIME NULL, completed_at DATETIME NULL, latency_ms BIGINT NULL, safe_error_code VARCHAR(120) NULL,
+                result_certainty VARCHAR(32) NULL, external_message_id VARCHAR(160) NULL, fixture_namespace VARCHAR(128) NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_agent_send_attempt_idempotency (idempotency_key),
+                KEY idx_ads_owner_draft (platform_user_id,draft_id,created_at), KEY idx_ads_draft_status (draft_id,status), KEY idx_ads_fixture (fixture_namespace)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_fixture_namespaces": """
+            CREATE TABLE IF NOT EXISTS xy_agent_fixture_namespaces (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, platform_user_id BIGINT NOT NULL,
+                namespace VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'active',
+                mock_next_result VARCHAR(32) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_agent_fixture_owner_namespace (platform_user_id,namespace),
+                KEY idx_agent_fixture_owner_created (platform_user_id,created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+        "xy_agent_approval_actions": """
+            CREATE TABLE IF NOT EXISTS xy_agent_approval_actions (id BIGINT AUTO_INCREMENT PRIMARY KEY, draft_id BIGINT NOT NULL, actor_user_id BIGINT NOT NULL, action VARCHAR(32) NOT NULL, before_content TEXT NULL, after_content TEXT NULL, reason VARCHAR(500) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_aaa_draft_created (draft_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """,
+
+        "xy_agent_provider_call_logs": """
+            CREATE TABLE IF NOT EXISTS xy_agent_provider_call_logs (
+                id BIGINT NOT NULL AUTO_INCREMENT,
+                agent_run_id BIGINT DEFAULT NULL COMMENT '后续Agent Run关联',
+                attempt INT NOT NULL DEFAULT 1,
+                provider_config_id INT NOT NULL DEFAULT 1,
+                credential_version INT NOT NULL,
+                credential_id BIGINT DEFAULT NULL,
+                credential_name_snapshot VARCHAR(120) DEFAULT NULL,
+                provider_preset VARCHAR(64) NOT NULL,
+                model VARCHAR(120) NOT NULL,
+                request_type VARCHAR(32) NOT NULL DEFAULT 'agent_completion',
+                success TINYINT(1) NOT NULL,
+                http_status INT DEFAULT NULL,
+                finish_reason VARCHAR(64) DEFAULT NULL,
+                error_type VARCHAR(64) DEFAULT NULL,
+                error_code VARCHAR(120) DEFAULT NULL,
+                latency_ms INT DEFAULT NULL,
+                prompt_tokens INT DEFAULT NULL,
+                completion_tokens INT DEFAULT NULL,
+                total_tokens INT DEFAULT NULL,
+                cached_prompt_tokens INT DEFAULT NULL,
+                cache_miss_prompt_tokens INT DEFAULT NULL,
+                tool_call_count INT NOT NULL DEFAULT 0,
+                started_at DATETIME NOT NULL,
+                finished_at DATETIME NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                INDEX idx_apcl_started_request (started_at, request_type),
+                INDEX idx_apcl_success_started (success, started_at),
+                INDEX idx_apcl_credential_started (credential_version, started_at),
+                INDEX idx_apcl_credential_id_started (credential_id, started_at),
+                INDEX idx_apcl_run (agent_run_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Agent Provider调用审计日志';
+        """,
+
+        "xy_service_health_checks": """
+            CREATE TABLE IF NOT EXISTS xy_service_health_checks (
+                id INT NOT NULL AUTO_INCREMENT,
+                service_type VARCHAR(64) NOT NULL,
+                check_type VARCHAR(32) NOT NULL,
+                credential_version INT DEFAULT NULL,
+                success TINYINT(1) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                latency_ms INT DEFAULT NULL,
+                http_status INT DEFAULT NULL,
+                error_type VARCHAR(64) DEFAULT NULL,
+                error_message_summary TEXT DEFAULT NULL,
+                checked_at DATETIME NOT NULL,
+                PRIMARY KEY (id),
+                INDEX idx_shc_service_checked (service_type, checked_at),
+                INDEX idx_shc_service_credential_checked (service_type, credential_version, checked_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='外部服务健康检查记录';
         """,
 
         "xy_publish_addresses": """
@@ -1626,6 +1951,102 @@ class DatabaseInitializer:
     
     # 字段迁移定义：表名 -> [(字段名, 字段定义, 在哪个字段后面)]
     COLUMN_MIGRATIONS = {
+        "xy_agent_global_settings": [
+            ("active_credential_id", "BIGINT DEFAULT NULL COMMENT '当前生效凭据ID'", "credential_version"),
+            ("trigger_mode", "VARCHAR(32) NOT NULL DEFAULT 'manual' COMMENT 'manual或incoming_draft'", "reply_mode"),
+        ],
+        "xy_agent_runs": [
+            ("run_source", "VARCHAR(32) NOT NULL DEFAULT 'message' COMMENT 'message或debug_console'", "status"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "conversation_id"),
+            ("agent_settings_id", "BIGINT DEFAULT NULL", "platform_user_id"),
+            ("settings_version", "BIGINT DEFAULT NULL", "agent_settings_id"),
+            ("credential_id", "BIGINT DEFAULT NULL", "settings_version"),
+            ("effective_prompt_hash", "VARCHAR(64) DEFAULT NULL", "credential_id"),
+            ("resolved_config_hash", "VARCHAR(64) DEFAULT NULL", "effective_prompt_hash"),
+            ("context_hash", "VARCHAR(64) DEFAULT NULL", "resolved_config_hash"),
+            ("context_snapshot_json", "JSON DEFAULT NULL", "context_hash"),
+            ("pricing_policy_version", "BIGINT DEFAULT NULL", "context_snapshot_json"),
+            ("pricing_source_version", "BIGINT DEFAULT NULL", "pricing_policy_version"),
+            ("sales_strategy_version", "BIGINT DEFAULT NULL", "pricing_source_version"),
+            ("safety_policy_version", "BIGINT DEFAULT NULL", "sales_strategy_version"),
+            ("safety_policy_hash", "VARCHAR(64) DEFAULT NULL", "safety_policy_version"),
+            ("cached_prompt_tokens", "BIGINT NOT NULL DEFAULT 0", "completion_tokens"),
+            ("client_submitted_at", "DATETIME(6) DEFAULT NULL", "finished_at"),
+            ("server_received_at", "DATETIME(6) DEFAULT NULL", "client_submitted_at"),
+            ("processing_started_at", "DATETIME(6) DEFAULT NULL", "server_received_at"),
+            ("completed_at", "DATETIME(6) DEFAULT NULL", "processing_started_at"),
+            ("client_to_server_latency_ms", "BIGINT DEFAULT NULL", "completed_at"),
+            ("queue_duration_ms", "BIGINT DEFAULT NULL", "client_to_server_latency_ms"),
+            ("processing_duration_ms", "BIGINT DEFAULT NULL", "queue_duration_ms"),
+            ("total_duration_ms", "BIGINT DEFAULT NULL", "processing_duration_ms"),
+        ],
+        "xy_agent_reply_drafts": [
+            ("send_idempotency_key", "VARCHAR(128) DEFAULT NULL", "status"),
+            ("quote_id", "VARCHAR(128) DEFAULT NULL", "send_idempotency_key"),
+            ("pricing_policy_version", "INT DEFAULT NULL", "quote_id"),
+            ("pricing_snapshot_hash", "VARCHAR(64) DEFAULT NULL", "pricing_policy_version"),
+            ("price_validation_status", "VARCHAR(32) NOT NULL DEFAULT 'not_applicable'", "pricing_snapshot_hash"),
+            ("version", "INT NOT NULL DEFAULT 1", "status"),
+            ("fixture_namespace", "VARCHAR(128) DEFAULT NULL", "version"),
+        ],
+        "xy_agent_conversations": [
+            ("fixture_namespace", "VARCHAR(128) DEFAULT NULL", "status"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "fixture_namespace"),
+            ("history_watermark", "DATETIME(6) DEFAULT NULL", "platform_user_id"),
+        ],
+        "xy_agent_conversation_messages": [
+            ("external_message_id", "VARCHAR(160) DEFAULT NULL", "agent_run_id"),
+            ("sent_at", "DATETIME(6) DEFAULT NULL", "external_message_id"),
+            ("reply_group_id", "VARCHAR(64) DEFAULT NULL", "sent_at"),
+            ("dedup_hash", "VARCHAR(64) DEFAULT NULL", "reply_group_id"),
+        ],
+        "xy_agent_provider_call_logs": [
+            ("credential_id", "BIGINT DEFAULT NULL COMMENT 'Provider凭据ID'", "credential_version"),
+            ("credential_name_snapshot", "VARCHAR(120) DEFAULT NULL COMMENT 'Provider凭据名称快照'", "credential_id"),
+            ("platform_user_id", "BIGINT DEFAULT NULL", "agent_run_id"),
+            ("phase", "VARCHAR(32) DEFAULT NULL", "platform_user_id"),
+            ("attempt", "INT NOT NULL DEFAULT 1", "phase"),
+        ],
+        "xy_agent_provider_credentials": [
+            ("platform_user_id", "BIGINT DEFAULT NULL", "id"),
+        ],
+        "xy_agent_user_settings": [
+            ("temperature", "DOUBLE NOT NULL DEFAULT 0.7", "model"),
+            ("max_tokens", "INT NOT NULL DEFAULT 1024", "temperature"),
+            ("max_tool_rounds", "INT NOT NULL DEFAULT 3", "allowed_tools_json"),
+            ("request_timeout_seconds", "INT NOT NULL DEFAULT 30", "max_tool_rounds"),
+            ("product_last_test_status", "VARCHAR(32) DEFAULT NULL", "max_grounded_products"),
+            ("product_last_test_at", "DATETIME DEFAULT NULL", "product_last_test_status"),
+            ("product_last_test_latency_ms", "INT DEFAULT NULL", "product_last_test_at"),
+            ("product_last_test_error_code", "VARCHAR(120) DEFAULT NULL", "product_last_test_latency_ms"),
+            ("active_product_source_id", "BIGINT DEFAULT NULL", "active_credential_id"),
+        ],
+        "xy_agent_product_sources": [
+            ("protected_price_mapping_json", "JSON NOT NULL DEFAULT ('{}')", "response_mapping_json"),
+        ],
+        "pricing_policy_settings": [
+            ("pricing_basis_mode", "VARCHAR(32) NOT NULL DEFAULT 'legacy_gross_margin_v1'", "currency"),
+            ("selected_cost_fields_json", "JSON NULL", "pricing_basis_mode"),
+            ("cost_aggregation_rule", "VARCHAR(32) NOT NULL DEFAULT 'max_positive'", "selected_cost_fields_json"),
+            ("cost_mapping_name", "VARCHAR(120) DEFAULT NULL", "currency"),
+            ("minimum_profit_rate_bps", "INT DEFAULT NULL", "cost_mapping_name"),
+            ("target_profit_rate_min_bps", "INT DEFAULT NULL", "minimum_profit_rate_bps"),
+            ("target_profit_rate_max_bps", "INT DEFAULT NULL", "target_profit_rate_min_bps"),
+            ("shipping_cost_fen", "BIGINT DEFAULT NULL", "target_profit_rate_max_bps"),
+            ("shipping_included", "TINYINT(1) NOT NULL DEFAULT 0", "shipping_cost_fen"),
+            ("initial_markup_bps", "INT DEFAULT NULL", "final_target_margin_bps"),
+            ("counter_markup_bps", "INT DEFAULT NULL", "initial_markup_bps"),
+            ("final_markup_bps", "INT DEFAULT NULL", "counter_markup_bps"),
+            ("max_auto_negotiation_rounds", "INT NOT NULL DEFAULT 2", "final_markup_bps"),
+            ("below_floor_action", "VARCHAR(32) NOT NULL DEFAULT 'manual_review'", "max_auto_negotiation_rounds"),
+            ("invalid_price_action", "VARCHAR(32) NOT NULL DEFAULT 'manual_review'", "below_floor_action"),
+            ("shipping_policy", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "invalid_price_action"),
+            ("shipping_bearer", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "shipping_policy"),
+            ("fixed_shipping_fen", "BIGINT DEFAULT NULL", "shipping_bearer"),
+            ("dispatch_policy", "VARCHAR(32) NOT NULL DEFAULT 'unconfirmed'", "fixed_shipping_fen"),
+            ("after_sales_policy", "VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation'", "dispatch_policy"),
+            ("return_policy", "VARCHAR(32) NOT NULL DEFAULT 'manual_confirmation'", "after_sales_policy"),
+        ],
         "xy_listing_monitor_tasks": [
             ("monitor_type", "VARCHAR(20) NOT NULL DEFAULT 'listing' COMMENT '监控类型：listing-上新监控，price_drop-降价监控'", "owner_id"),
             ("category_id", "BIGINT DEFAULT NULL COMMENT '所属分类ID（NULL=未分类）'", "owner_id"),
@@ -1703,6 +2124,9 @@ class DatabaseInitializer:
             ("delivery_only_card_after_close", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '关闭订单后继续发货（只发卡券）'", "auto_close_order"),
             ("delivery_disabled_excluded_items", "JSON DEFAULT NULL COMMENT '禁止发货排除商品列表（item_id 数组，命中后按正常流程发货）'", "delivery_only_card_after_close"),
             ("ai_reply_block_ordered_users", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '已下单用户禁止AI回复'", "delivery_disabled_excluded_items"),
+            ("refund_cancel_enabled", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '退款订单注销开关'", "ai_reply_block_ordered_users"),
+            ("refund_cancel_url", "VARCHAR(255) DEFAULT NULL COMMENT '退款订单注销请求URL'", "refund_cancel_enabled"),
+            ("refund_cancel_timeout", "INT DEFAULT 60 COMMENT '退款订单注销超时时间(秒)'", "refund_cancel_url"),
         ],
         "xy_orders": [
             ("is_bargain", "TINYINT(1) DEFAULT 0 COMMENT '是否小刀'", "account_name"),
@@ -1717,6 +2141,8 @@ class DatabaseInitializer:
             ("delivery_fail_reason", "VARCHAR(2000) COMMENT '发货失败原因'", "delivery_content"),
             ("source", "VARCHAR(32) COMMENT '数据来源：fetch_xianyu-获取闲鱼订单按钮'", "metadata"),
             ("is_red_flower", "TINYINT(1) DEFAULT 0 COMMENT '是否已求小红花'", "is_rated"),
+            ("is_unregistered", "TINYINT(1) DEFAULT 0 COMMENT '是否已请求注销接口'", "is_red_flower"),
+            ("unregister_error_reason", "VARCHAR(500) DEFAULT NULL COMMENT '注销接口错误原因'", "is_unregistered"),
         ],
         "xy_cards": [
             ("delivery_count", "INT DEFAULT 0 COMMENT '发货次数'", "delay_seconds"),
@@ -1809,6 +2235,9 @@ class DatabaseInitializer:
                 
                 # 3. 初始化系统设置
                 await self.init_system_settings()
+
+                # 3.1 初始化全局 Agent 单例配置（无 Key、默认关闭）
+                await self.init_agent_global_settings()
                 
                 # 4. 初始化定时任务配置
                 await self.init_scheduled_tasks()
@@ -1856,6 +2285,31 @@ class DatabaseInitializer:
                     logger.info(f"✓ 表 {table_name} 已就绪")
                 except Exception as e:
                     logger.warning(f"✗ 表 {table_name} 创建失败: {e}")
+
+            # 正式演进由 backend-web/alembic 管理；现有部署启动仍调用本初始化器，
+            # 因此仅对本阶段新增表保留幂等兼容创建，不触碰其他模型表。
+            from common.db.base_class import Base
+            import common.models  # noqa: F401
+
+            conversation_table_names = (
+                "xy_canonical_conversations",
+                "xy_canonical_conversation_messages",
+                "xy_conversation_sync_cursors",
+                "xy_conversation_sync_runs",
+                "xy_conversation_message_provenance",
+                "xy_conversation_summaries",
+                "xy_reply_policy_candidates",
+                "xy_reviewed_reply_policies",
+                "xy_agent_run_policy_selections",
+                "xy_reply_policy_audit_events",
+            )
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    bind=sync_conn,
+                    tables=[Base.metadata.tables[name] for name in conversation_table_names],
+                    checkfirst=True,
+                )
+            )
         
         logger.info(f"数据表创建完成，共 {len(self.TABLES_DDL)} 张表")
         
@@ -1864,6 +2318,76 @@ class DatabaseInitializer:
         
         # 执行索引迁移
         await self.migrate_indexes()
+
+        # 将已有 Product Source 幂等映射为受管理工具组。
+        await self.migrate_agent_tool_groups()
+
+    async def migrate_agent_tool_groups(self):
+        """Mirror existing owner-scoped sources without exposing credentials."""
+        from sqlalchemy import select
+        from common.models import AgentProductSource, AgentUserSettings
+        from common.services.agent_tool_groups import ensure_product_source_tool_group
+        from common.services.product_source_router import ProductSourceError
+
+        async with async_session_maker() as session:
+            sources = list((await session.execute(select(AgentProductSource))).scalars())
+            settings = {
+                row.platform_user_id: row
+                for row in (await session.execute(select(AgentUserSettings))).scalars()
+            }
+            migrated = 0
+            skipped = 0
+            for source in sources:
+                try:
+                    await ensure_product_source_tool_group(
+                        session,
+                        source=source,
+                        setting=settings.get(source.platform_user_id),
+                    )
+                except ProductSourceError as exc:
+                    skipped += 1
+                    logger.warning(
+                        "跳过无法安全迁移的 Agent Product Source id=%s: %s",
+                        source.id,
+                        exc,
+                    )
+                    continue
+                migrated += 1
+            await session.commit()
+        logger.info(
+            "✓ Agent Product Source 工具组迁移完成，成功 %s，跳过 %s",
+            migrated,
+            skipped,
+        )
+
+    async def init_agent_global_settings(self):
+        """幂等写入 id=1 的全局 Agent 默认配置，不触碰已有凭据。"""
+        try:
+            async with async_session_maker() as session:
+                await session.execute(text("""
+                    INSERT IGNORE INTO xy_agent_global_settings
+                    (id, enabled, provider_preset, base_url, api_key, credential_version,
+                     default_model, thinking_enabled, system_prompt, reply_mode,
+                     max_tool_rounds, request_timeout_seconds, allowed_tools_json)
+                    VALUES
+                    (1, 0, 'deepseek_official', 'https://api.deepseek.com', '', 0,
+                     'deepseek-v4-flash', 0, '', 'draft', 3, 30,
+                     JSON_ARRAY('search_products', 'get_product_detail',
+                                'list_product_categories', 'search_products_by_category'))
+                """))
+                # 旧单 Key 仅在凭据表为空时迁移一次；绝不记录或打印 Key。
+                legacy = (await session.execute(text("SELECT api_key, credential_version FROM xy_agent_global_settings WHERE id=1"))).first()
+                has_credential = (await session.execute(text("SELECT COUNT(*) FROM xy_agent_provider_credentials"))).scalar() or 0
+                if legacy and (legacy[0] or "").strip() and has_credential == 0:
+                    await session.execute(text("""
+                        INSERT INTO xy_agent_provider_credentials (name, api_key, enabled, credential_version)
+                        VALUES ('默认 Key', :api_key, 1, :credential_version)
+                    """), {"api_key": legacy[0], "credential_version": max(int(legacy[1] or 0), 1)})
+                    credential_id = (await session.execute(text("SELECT id FROM xy_agent_provider_credentials WHERE name='默认 Key'"))).scalar_one()
+                    await session.execute(text("UPDATE xy_agent_global_settings SET active_credential_id=:id, api_key='' WHERE id=1"), {"id": credential_id})
+                await session.commit()
+        except Exception as e:
+            logger.warning(f"✗ 初始化全局 Agent 配置失败: {e}")
     
     async def rename_legacy_tables(self):
         """重命名旧表（统一加 xy_ 前缀）"""
@@ -1935,6 +2459,18 @@ class DatabaseInitializer:
                     except Exception as e:
                         logger.warning(f"✗ 表 {table_name} 字段 {col_name} 迁移失败: {e}")
 
+            # 旧 gross-margin 百分比不能静默解释为 cost markup。保留旧字段供
+            # 兼容读取，但在管理员通过新版 API 显式保存前一律 fail-closed。
+            try:
+                await conn.execute(text("""
+                    UPDATE pricing_policy_settings
+                    SET enabled = 0
+                    WHERE pricing_basis_mode = 'legacy_gross_margin_v1'
+                      AND enabled = 1
+                """))
+            except Exception as e:
+                logger.warning(f"✗ 旧 Pricing Policy 安全停用失败: {e}")
+
             # xy_users: account_limit 字段允许为空且默认值为空
             try:
                 check_account_limit = text("""
@@ -1955,6 +2491,24 @@ class DatabaseInitializer:
                     logger.info("✓ xy_users: account_limit 字段已调整为允许为空且默认值为空")
             except Exception as e:
                 logger.warning(f"✗ xy_users account_limit 字段迁移失败: {e}")
+
+            # 价格字段缺失或过期时仍需保存一个公开 manual_review Quote，
+            # 因此 freshness 必须允许为空；该迁移不改写历史值。
+            try:
+                freshness_column = await conn.execute(text("""
+                    SELECT IS_NULLABLE FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = 'pricing_quote_decisions'
+                    AND COLUMN_NAME = 'product_price_freshness_at'
+                """))
+                freshness_row = freshness_column.fetchone()
+                if freshness_row and freshness_row.IS_NULLABLE != 'YES':
+                    await conn.execute(text(
+                        "ALTER TABLE pricing_quote_decisions MODIFY COLUMN product_price_freshness_at DATETIME NULL"
+                    ))
+                    logger.info("✓ pricing_quote_decisions: freshness 字段已调整为允许为空")
+            except Exception as e:
+                logger.warning(f"✗ pricing_quote_decisions freshness 字段迁移失败: {e}")
 
             # xy_advertisements: 将 status 枚举扩展为包含 'unpaid'
             try:
@@ -2037,6 +2591,51 @@ class DatabaseInitializer:
         logger.info("检查索引迁移...")
         
         async with async_engine.begin() as conn:
+            # Agent 草稿的最终幂等保障。Redis 仅用于缩小并发窗口，发送与建稿均以
+            # 数据库唯一约束为准；历史重复数据不自动删除，改为跳过并留给人工审计。
+            for index_name, columns in (
+                ("uk_agent_draft_run", "agent_run_id"),
+                ("uk_agent_draft_send_idempotency", "send_idempotency_key"),
+            ):
+                try:
+                    exists = (await conn.execute(text("""
+                        SELECT COUNT(*) FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                          AND TABLE_NAME = 'xy_agent_reply_drafts'
+                          AND INDEX_NAME = :index_name
+                    """), {"index_name": index_name})).scalar() > 0
+                    if not exists:
+                        duplicates = (await conn.execute(text(
+                            f"SELECT COUNT(*) FROM (SELECT {columns} FROM xy_agent_reply_drafts "
+                            f"WHERE {columns} IS NOT NULL GROUP BY {columns} HAVING COUNT(*) > 1) AS dup"
+                        ))).scalar() or 0
+                        if duplicates:
+                            logger.warning("✗ xy_agent_reply_drafts 存在 %s 组重复 %s，未自动删除历史数据，跳过 %s", duplicates, columns, index_name)
+                        else:
+                            await conn.execute(text(f"ALTER TABLE xy_agent_reply_drafts ADD UNIQUE KEY {index_name} ({columns})"))
+                            logger.info("✓ xy_agent_reply_drafts: 创建 %s", index_name)
+                except Exception as e:
+                    logger.warning("✗ xy_agent_reply_drafts %s 迁移失败: %s", index_name, e)
+
+            for table_name, index_name, column_name in (
+                ("xy_agent_conversations", "idx_ac_fixture", "fixture_namespace"),
+                ("xy_agent_reply_drafts", "idx_ard_fixture", "fixture_namespace"),
+            ):
+                try:
+                    exists = (await conn.execute(text("""
+                        SELECT COUNT(*) FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                          AND TABLE_NAME = :table_name
+                          AND INDEX_NAME = :index_name
+                    """), {"table_name": table_name, "index_name": index_name})).scalar() > 0
+                    if not exists:
+                        await conn.execute(text(
+                            f"ALTER TABLE {table_name} ADD KEY {index_name} ({column_name})"
+                        ))
+                        logger.info("✓ %s: 创建 %s", table_name, index_name)
+                except Exception as e:
+                    logger.warning("✗ %s %s 迁移失败: %s", table_name, index_name, e)
+
             try:
                 # xy_card_item_relations: 将旧的 uk_card_item(card_id, item_id) 替换为 uk_card_item_dock(card_id, item_id, dock_record_id)
                 # 检查旧索引是否存在
@@ -2858,6 +3457,25 @@ class DatabaseInitializer:
                 except Exception as e:
                     logger.warning(f"✗ xy_auto_reply_message_logs idx_arml_order_strategy_id 创建失败: {e}")
 
+                # 补建 (reply_strategy, order_no, id) 复合索引 —— 加速订单列表「发送状态」筛选
+                # （子查询 WHERE reply_strategy='auto_delivery' GROUP BY order_no, MAX(id)，无 order_no 限定；
+                #  reply_strategy 最左直接定位、order_no 有序分组、id 覆盖，避免百万级日志表全索引扫描）
+                try:
+                    check = text("""
+                        SELECT COUNT(*) FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = DATABASE()
+                        AND TABLE_NAME = 'xy_auto_reply_message_logs'
+                        AND INDEX_NAME = 'idx_arml_strategy_order_id'
+                    """)
+                    result = await conn.execute(check)
+                    if result.scalar() == 0:
+                        await conn.execute(text(
+                            "ALTER TABLE xy_auto_reply_message_logs ADD INDEX idx_arml_strategy_order_id (reply_strategy, order_no, id)"
+                        ))
+                        logger.info("✓ xy_auto_reply_message_logs: 创建 idx_arml_strategy_order_id 复合索引")
+                except Exception as e:
+                    logger.warning(f"✗ xy_auto_reply_message_logs idx_arml_strategy_order_id 创建失败: {e}")
+
             # 为 xy_dock_records 补建 (source_user_id, level) 复合索引 —— 加速二级分销商列表查询
             try:
                 check = text("""
@@ -3152,7 +3770,7 @@ class DatabaseInitializer:
 
 
     async def create_default_admin(self):
-        """创建默认管理员用户 (admin/admin123)"""
+        """创建默认管理员用户；默认凭据绝不写入日志。"""
         logger.info("检查默认管理员用户...")
         
         try:
@@ -3182,7 +3800,7 @@ class DatabaseInitializer:
                 
                 logger.info("✓ 默认管理员用户创建成功")
                 logger.info("  用户名: admin")
-                logger.info("  密码: admin123")
+                logger.warning("  请在首次登录后立即修改初始密码。")
                 
         except IntegrityError:
             logger.info("✓ 管理员用户已存在，跳过创建")

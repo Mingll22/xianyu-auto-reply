@@ -261,8 +261,14 @@ async def list_cookie_details_paginated(
     # 在线状态：口径与仪表盘“在线账号”一致（websocket 真实连接的账号集合）。
     # 同时用于：①在线/离线筛选条件；②列表每行的 online 字段展示。失败时按空集合处理。
     online_ids: frozenset[str] = frozenset()
+    websocket_registry_status = "unavailable"
+    websocket_account_states: dict[str, str] = {}
     try:
-        online_ids = await DashboardStatsService(session).get_online_account_ids()
+        (
+            online_ids,
+            websocket_registry_status,
+            websocket_account_states,
+        ) = await DashboardStatsService(session).get_websocket_account_state_snapshot()
     except Exception:
         online_ids = frozenset()
 
@@ -279,7 +285,9 @@ async def list_cookie_details_paginated(
         has_password=has_password,
         disable_reason=disable_reason,
         account_id=account_id,
-        online=online,
+        # Registry 不可用时，online=false 不能被解释为真实离线；忽略该筛选，
+        # 由每行 online_state 明确投影为“状态未知”。
+        online=online if websocket_registry_status == "available" else None,
         online_account_ids=list(online_ids),
     )
     
@@ -336,6 +344,13 @@ async def list_cookie_details_paginated(
             "value": account.cookie or "",
             "enabled": _status_to_enabled(account.status),
             "online": account.account_id in online_ids,
+            "online_state": (
+                "unknown" if websocket_registry_status != "available"
+                else websocket_account_states.get(
+                    account.account_id,
+                    "online" if account.account_id in online_ids else "offline",
+                )
+            ),
             "auto_confirm": bool(account.auto_confirm),
             "scheduled_redelivery": bool(account.scheduled_redelivery),
             "scheduled_rate": bool(account.scheduled_rate),

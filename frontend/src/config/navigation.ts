@@ -1,11 +1,13 @@
 import type React from 'react'
 import {
+  Activity,
   AlertTriangle,
   Ban,
   BarChart3,
   Bell,
   BellOff,
   BookOpen,
+  Bot,
   Database,
   FileText,
   Filter,
@@ -13,8 +15,10 @@ import {
   Image,
   Info,
   Key,
+  KeyRound,
   Layers,
   LayoutDashboard,
+  ListTree,
   LineChart,
   Link2,
   LogIn,
@@ -22,6 +26,7 @@ import {
   Megaphone,
   MessageCircle,
   MessageSquare,
+  MessageSquareText,
   MessageSquarePlus,
   Package,
   PackageCheck,
@@ -47,7 +52,9 @@ export interface NavItem {
   icon: React.ElementType
   label: string
   path: string
+  section?: string
   adminOnly?: boolean
+  accent?: 'success'
 }
 
 export interface NavGroup {
@@ -55,6 +62,7 @@ export interface NavGroup {
   icon: React.ElementType
   label: string
   adminOnly?: boolean
+  accent?: 'success'
   children: NavItem[]
 }
 
@@ -143,6 +151,21 @@ export const adminNavItems: NavEntry[] = [
   { key: 'settings', icon: Settings, label: '系统设置', path: '/settings', adminOnly: true },
   { key: 'admin-users', icon: UserCog, label: '用户管理', path: '/admin/users', adminOnly: true },
   {
+    key: 'agent-management', icon: Bot, label: 'Agent 管理', adminOnly: true, accent: 'success',
+    children: [
+      { key: 'agent-overview', icon: Activity, label: 'Agent 概览', path: '/admin/agent/overview', section: '总览', adminOnly: true, accent: 'success' },
+      { key: 'agent-model', icon: KeyRound, label: '模型与凭据', path: '/admin/agent/model', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-reply-policy', icon: FileText, label: '回复策略', path: '/admin/agent/reply-policy', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-safety', icon: Shield, label: '安全策略', path: '/admin/agent/safety', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-pricing', icon: Wallet, label: '销售策略', path: '/admin/agent/pricing', section: '配置', adminOnly: true, accent: 'success' },
+      { key: 'agent-product-sources', icon: Database, label: '商品数据源', path: '/admin/agent/product-sources', section: '商品能力', adminOnly: true, accent: 'success' },
+      { key: 'agent-products', icon: PackageSearch, label: '商品查询', path: '/admin/agent/products', section: '商品能力', adminOnly: true, accent: 'success' },
+      { key: 'agent-debug', icon: Bot, label: 'Agent 调试', path: '/admin/agent/debug', section: '运行验证', adminOnly: true, accent: 'success' },
+      { key: 'agent-conversations', icon: MessageSquareText, label: '会话与策略', path: '/admin/agent/conversations', section: '运行验证', adminOnly: true, accent: 'success' },
+      { key: 'agent-runs', icon: ListTree, label: '运行记录', path: '/admin/agent/runs', section: '运行验证', adminOnly: true, accent: 'success' },
+    ],
+  },
+  {
     key: 'admin-logs',
     icon: ScrollText,
     label: '日志管理',
@@ -184,8 +207,8 @@ export const bottomNavItems: NavItem[] = [
   { key: 'about', icon: Info, label: '关于', path: '/about' },
 ]
 
-const hideableFirstLevelMenuOptions: FirstLevelMenuOption[] = [...mainNavItems, ...bottomNavItems]
-  .filter((entry) => !('adminOnly' in entry && entry.adminOnly))
+const hideableFirstLevelMenuOptions: FirstLevelMenuOption[] = [...mainNavItems, ...bottomNavItems, ...adminNavItems.filter((entry) => entry.key === 'agent-management')]
+  .filter((entry) => !('adminOnly' in entry && entry.adminOnly) || entry.key === 'agent-management')
   .map((entry) => ({ key: entry.key, label: entry.label }))
 
 function matchesPath(currentPath: string, targetPath: string): boolean {
@@ -219,7 +242,7 @@ export function getVisibleNavEntries(entries: NavEntry[], hiddenMenuKeys: string
     if (entry.adminOnly && !isAdmin) {
       return false
     }
-    if (!isAdmin && hiddenMenuKeys.includes(entry.key)) {
+    if (hiddenMenuKeys.includes(entry.key) && (!isAdmin || entry.key === 'agent-management')) {
       return false
     }
     return true

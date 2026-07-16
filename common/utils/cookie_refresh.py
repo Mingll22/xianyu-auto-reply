@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import uuid
 from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
@@ -27,6 +28,22 @@ from common.utils.xianyu_utils import trans_cookies
 
 
 COOKIE_REFRESH_SNAPSHOT_KEY = "cookies_refresh_snapshot"
+CREDENTIAL_GENERATION_KEY = "credential_generation"
+
+
+def mark_account_reauthenticated(metadata_json: dict[str, Any] | None) -> dict[str, Any]:
+    """Record a monotonic login generation without requiring a schema migration."""
+    metadata = dict(metadata_json or {})
+    metadata.pop(COOKIE_REFRESH_SNAPSHOT_KEY, None)
+    metadata[CREDENTIAL_GENERATION_KEY] = uuid.uuid4().hex
+    return metadata
+
+
+def get_account_credential_generation(metadata_json: dict[str, Any] | None) -> str | None:
+    if not isinstance(metadata_json, dict):
+        return None
+    value = str(metadata_json.get(CREDENTIAL_GENERATION_KEY) or "").strip()
+    return value or None
 
 
 def _normalize_json_like_value(value: Any) -> Any:

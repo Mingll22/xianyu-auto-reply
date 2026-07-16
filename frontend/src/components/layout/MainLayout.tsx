@@ -76,7 +76,7 @@ export function MainLayout() {
           <TopNavbar systemName={systemName} />
           
           {/* Tabs bar */}
-          <TabsBar />
+          <TabsBar systemName={systemName} />
         </div>
         
         {/* Page content */}
