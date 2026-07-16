@@ -116,13 +116,27 @@ _PURE_PUNCTUATION = re.compile(r"^[\s，。！？；、,.!?;:：…—~～·（�
 
 def _sentence_segments(value: str) -> tuple[str, ...]:
     """Split an overlong model paragraph only at complete sentence boundaries."""
-    parts = tuple(
+    sentence_parts = tuple(
         part.strip()
         for part in re.findall(r"[^。！？!?]+[。！？!?]?", value)
         if part.strip()
     )
+    parts: list[str] = []
+    for sentence in sentence_parts:
+        if len(sentence) <= 60:
+            parts.append(sentence)
+            continue
+        comma_parts = tuple(
+            part.strip()
+            for part in re.findall(r"[^，,]+[，,]?", sentence)
+            if part.strip()
+        )
+        if 1 < len(comma_parts) <= 3 and all(len(part) <= 60 for part in comma_parts):
+            parts.extend(comma_parts)
+            continue
+        return (value,)
     if 1 < len(parts) <= 3 and all(len(part) <= 60 for part in parts):
-        return parts
+        return tuple(parts)
     return (value,)
 
 

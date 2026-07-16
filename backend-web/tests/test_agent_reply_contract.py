@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, grounded_comparison_fallback, normalize_chat_plain_text, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, grounded_comparison_fallback, grounded_product_list_fallback, normalize_chat_plain_text, price_confirmation_fallback, validate_final_chat_reply
+from common.agent.policies import normalize_reply_group
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
 from common.services import product_intelligence_service as product_module
@@ -123,6 +124,53 @@ def test_grounded_comparison_fallback_uses_only_safe_dto_fields():
         confirmed_user_messages=["这两款有什么区别？"],
         tool_summaries=[summary],
     ) == fallback
+
+
+def test_grounded_product_list_fallback_uses_only_current_safe_titles():
+    summary = _summary(
+        {"product_id": "p1", "title": "Wilson V3 CLASH 100UL 265g"},
+        {"product_id": "p2", "title": "Wilson V3 CLASH 100L 280g REVERSE"},
+        {"product_id": "p3", "title": "Wilson V3 CLASH 100UL 265g 2026法网"},
+    )
+
+    fallback = grounded_product_list_fallback("有 V3 的拍子吗？", [summary])
+
+    assert fallback is not None
+    assert fallback.startswith("本次查到的相关商品有：")
+    assert "Wilson V3 CLASH 100UL 265g" in fallback
+    assert "具体库存和详细规格需要人工确认" in fallback
+    assert "价格" not in fallback
+    assert "**" not in fallback and "- " not in fallback
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["有 V3 的拍子吗？"],
+        tool_summaries=[summary],
+    ) == fallback
+
+
+def test_reply_group_splits_a_long_complete_sentence_only_at_comma_boundaries():
+    group = normalize_reply_group(
+        "目前库里有三款 V3 CLASH 网球拍，分别是 100UL 265g、100L 280g REVERSE 和 100UL 265g 法网版。"
+        "价格需要按具体哪一件来确认，你方便说一下对哪款感兴趣吗？",
+        source_run_id=1,
+    )
+
+    assert group.segment_count == 3
+    assert all(len(segment) <= 60 for segment in group.segments)
+    assert group.canonical_text.count("；") == 2
+
+
+def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
+    fallback = price_confirmation_fallback()
+
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["V3 版本大概什么参考价，有货吗？"],
+        tool_summaries=[],
+        price_intent=True,
+    ) == fallback
+    group = normalize_reply_group(fallback, source_run_id=1)
+    assert group.segments == ("价格需要进一步确认", "库存情况也需要人工确认", "请告诉我具体想看的款式。")
 
 
 def test_grounded_model_or_sku_is_allowed_in_customer_reply():

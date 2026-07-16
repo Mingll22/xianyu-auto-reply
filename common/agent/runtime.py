@@ -11,7 +11,7 @@ from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
-from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, price_confirmation_fallback, validate_final_chat_reply
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.context_builder import ContextBuilder
@@ -917,7 +917,7 @@ class AgentRuntime:
                             error_code="output_validation_failed",
                         )
                         if correction_count >= 1:
-                            fallback = grounded_comparison_fallback(content, current_tool_summaries)
+                            fallback = grounded_comparison_fallback(content, current_tool_summaries) or grounded_product_list_fallback(content, current_tool_summaries)
                             if fallback is None:
                                 run.status="validation_failed";run.error_code="output_validation_failed";break
                             validation_attempt += 1
@@ -975,9 +975,31 @@ class AgentRuntime:
                         reply_group = normalize_reply_group(text, source_run_id=run.id)
                         text = reply_group.canonical_text
                     except ReplyGroupError as exc:
-                        run.status="validation_failed";run.error_code="output_validation_failed"
-                        await self._event_writer.emit("output_validation_failed", phase=validation_phase, status="failed", summary={"validation":"failed","validation_code":"CHAT_REPLY_GROUP_INVALID","failure_fragment":str(exc),"validation_rules":self._validation_checks(code="CHAT_REPLY_GROUP_INVALID", evidence=str(exc), grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present),"safety_policy_version":run.safety_policy_version}, error_code="output_validation_failed")
-                        break
+                        requires_price_confirmation = price_intent or any(
+                            marker in content
+                            for marker in ("价", "价格", "报价", "便宜", "多少钱", "库存", "有货")
+                        )
+                        if not requires_price_confirmation:
+                            run.status="validation_failed";run.error_code="output_validation_failed"
+                            await self._event_writer.emit("output_validation_failed", phase=validation_phase, status="failed", summary={"validation":"failed","validation_code":"CHAT_REPLY_GROUP_INVALID","failure_fragment":str(exc),"validation_rules":self._validation_checks(code="CHAT_REPLY_GROUP_INVALID", evidence=str(exc), grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present),"safety_policy_version":run.safety_policy_version}, error_code="output_validation_failed")
+                            break
+                        fallback = price_confirmation_fallback()
+                        try:
+                            text = validate_final_chat_reply(
+                                fallback,
+                                confirmed_user_messages=confirmed_user_messages,
+                                grounded_context_texts=([str(linked_item.get("title") or "")] if linked_item else []),
+                                tool_summaries=current_tool_summaries,
+                                grounded_tool_summaries=grounded_tool_summaries,
+                                price_intent=True,
+                                pricing_quote=None,
+                            )
+                            reply_group = normalize_reply_group(text, source_run_id=run.id)
+                            text = reply_group.canonical_text
+                        except (ChatReplyValidationError, ReplyGroupError):
+                            run.status="validation_failed";run.error_code="output_validation_failed"
+                            await self._event_writer.emit("output_validation_failed", phase=validation_phase, status="failed", summary={"validation":"failed","validation_code":"CHAT_REPLY_GROUP_INVALID","failure_fragment":str(exc),"validation_rules":self._validation_checks(code="CHAT_REPLY_GROUP_INVALID", evidence=str(exc), grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present),"safety_policy_version":run.safety_policy_version}, error_code="output_validation_failed")
+                            break
                     quote_summary = next((item for item in reversed(current_tool_summaries) if item.get("quote_id")), None)
                     quote_row = None
                     if quote_summary:

@@ -223,6 +223,53 @@ def grounded_comparison_fallback(
     )
 
 
+def grounded_product_list_fallback(
+    question: str,
+    tool_summaries: Iterable[dict[str, Any]],
+) -> str | None:
+    """Return a plain-text, current-evidence product list after failed repair.
+
+    Titles are the only product facts included.  The fallback deliberately does
+    not infer a variant, stock, price, or any specification from those titles.
+    """
+    del question
+    titles: list[str] = []
+    seen: set[str] = set()
+    for product in _tool_matches(tool_summaries):
+        product_id = str(product.get("product_id") or "")
+        title = str(product.get("title") or "").strip()
+        identity = product_id or title.casefold()
+        if not title or not identity or identity in seen:
+            continue
+        seen.add(identity)
+        titles.append(title)
+
+    if not titles:
+        return None
+
+    prefix = "本次查到的相关商品有："
+    suffix = "。具体库存和详细规格需要人工确认。你更关注哪一款？"
+    selected_titles: list[str] = []
+    for title in titles:
+        candidate_titles = [*selected_titles, title]
+        candidate = f"{prefix}{'；'.join(candidate_titles)}{suffix}"
+        if len(candidate) > DEFAULT_CHAT_REPLY_LENGTH:
+            break
+        selected_titles = candidate_titles
+
+    if not selected_titles:
+        return "本次查到相关商品，但详细规格需要人工确认。"
+    return normalize_chat_plain_text(
+        f"{prefix}{'；'.join(selected_titles)}{suffix}",
+        max_length=DEFAULT_CHAT_REPLY_LENGTH,
+    )
+
+
+def price_confirmation_fallback() -> str:
+    """Return the fixed, non-quote response for an unconfirmable price request."""
+    return "价格需要进一步确认；库存情况也需要人工确认；请告诉我具体想看的款式。"
+
+
 def validate_final_chat_reply(
     value: Any,
     *,
