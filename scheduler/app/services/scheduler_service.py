@@ -38,6 +38,7 @@ from app.services.scheduler.seller_fill_task import seller_fill_task_service
 from app.services.scheduler.dm_send_task import dm_send_task_service
 from app.services.scheduler.auto_order_task import auto_order_task_service
 from app.services.scheduler.agent_health_task import agent_health_task_service
+from app.services.scheduler.conversation_sync_task import conversation_sync_task_service
 from app.core.config import get_settings
 from app.services.scheduled_task_service import (
     ScheduledTaskService,
@@ -61,6 +62,7 @@ from app.services.scheduled_task_service import (
     TASK_CODE_SELLER_FILL,
     TASK_CODE_DM_SEND,
     TASK_CODE_AUTO_ORDER,
+    TASK_CODE_CONVERSATION_SYNC,
 )
 from common.db.session import async_session_maker
 
@@ -94,6 +96,7 @@ class SchedulerService:
         self._auto_order_task_handle: Optional[asyncio.Task] = None
         self._agent_deepseek_health_task_handle: Optional[asyncio.Task] = None
         self._product_intelligence_health_task_handle: Optional[asyncio.Task] = None
+        self._conversation_sync_task_handle: Optional[asyncio.Task] = None
         self._redelivery_task = RedeliveryTask()
         self._rate_task = RateTask()
         self._polish_task = polish_task_service
@@ -115,6 +118,7 @@ class SchedulerService:
         self._dm_send_task = dm_send_task_service
         self._auto_order_task = auto_order_task_service
         self._agent_health_task = agent_health_task_service
+        self._conversation_sync_task = conversation_sync_task_service
     
     @classmethod
     def get_instance(cls) -> "SchedulerService":
@@ -147,6 +151,7 @@ class SchedulerService:
             await self.reload_task_config(task_code)
         for task_code in [TASK_CODE_DELIVERY_TIMEOUT, TASK_CODE_LISTING_MONITOR, TASK_CODE_SELLER_FILL, TASK_CODE_DM_SEND, TASK_CODE_AUTO_ORDER]:
             await self.reload_task_config(task_code)
+        await self.reload_task_config(TASK_CODE_CONVERSATION_SYNC)
     
     def start(self) -> None:
         """启动定时任务"""
@@ -184,6 +189,7 @@ class SchedulerService:
         self._auto_order_task_handle = asyncio.create_task(self._run_auto_order_loop())
         self._agent_deepseek_health_task_handle = asyncio.create_task(self._run_agent_deepseek_health_loop())
         self._product_intelligence_health_task_handle = asyncio.create_task(self._run_product_intelligence_health_loop())
+        self._conversation_sync_task_handle = asyncio.create_task(self._run_conversation_sync_loop())
         logger.info("[定时任务调度] 已启动")
     
     def stop(self) -> None:
@@ -259,6 +265,9 @@ class SchedulerService:
         if self._product_intelligence_health_task_handle:
             self._product_intelligence_health_task_handle.cancel()
             self._product_intelligence_health_task_handle = None
+        if self._conversation_sync_task_handle:
+            self._conversation_sync_task_handle.cancel()
+            self._conversation_sync_task_handle = None
         logger.info("[定时任务调度] 已停止")
     
     def get_task_status(self) -> dict:
@@ -283,6 +292,7 @@ class SchedulerService:
         seller_fill_config = ScheduledTaskService.get_cached_config(TASK_CODE_SELLER_FILL)
         dm_send_config = ScheduledTaskService.get_cached_config(TASK_CODE_DM_SEND)
         auto_order_config = ScheduledTaskService.get_cached_config(TASK_CODE_AUTO_ORDER)
+        conversation_sync_config = ScheduledTaskService.get_cached_config(TASK_CODE_CONVERSATION_SYNC)
         
         return {
             "running": self._running,
@@ -348,6 +358,13 @@ class SchedulerService:
                     "task_running": (
                         self._fetch_items_task_handle is not None
                         and not self._fetch_items_task_handle.done()
+                    ),
+                },
+                TASK_CODE_CONVERSATION_SYNC: {
+                    "config": conversation_sync_config or {"interval_seconds": 60, "enabled": False},
+                    "task_running": (
+                        self._conversation_sync_task_handle is not None
+                        and not self._conversation_sync_task_handle.done()
                     ),
                 },
                 TASK_CODE_LOGIN_RENEW: {
@@ -497,6 +514,9 @@ class SchedulerService:
         elif task_code == TASK_CODE_AUTO_ORDER:
             logger.info("[定时任务调度] 手动触发采集商品自动下单任务")
             await self._auto_order_task.execute()
+        elif task_code == TASK_CODE_CONVERSATION_SYNC:
+            logger.info("[定时任务调度] 手动触发在线会话只读增量同步")
+            await self._conversation_sync_task.execute()
         else:
             logger.warning(f"[定时任务调度] 未知的任务代码: {task_code}")
     
@@ -1158,6 +1178,27 @@ class SchedulerService:
                 break
 
         logger.info("[定时任务调度] 采集商品自动下单任务循环结束")
+
+    async def _run_conversation_sync_loop(self) -> None:
+        """Periodic read-only conversation/message synchronization."""
+        logger.info("[定时任务调度] 在线会话增量同步循环开始")
+        await self.reload_task_config(TASK_CODE_CONVERSATION_SYNC)
+        while self._running:
+            config = ScheduledTaskService.get_cached_config(TASK_CODE_CONVERSATION_SYNC)
+            if not config:
+                config = {"interval_seconds": 60, "enabled": False}
+            if config.get("enabled", False):
+                try:
+                    await self._conversation_sync_task.execute()
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.exception("[定时任务调度] 在线会话增量同步任务异常")
+            try:
+                await asyncio.sleep(max(15, int(config.get("interval_seconds", 60))))
+            except asyncio.CancelledError:
+                break
+        logger.info("[定时任务调度] 在线会话增量同步循环结束")
 
     async def _run_agent_deepseek_health_loop(self) -> None:
         """每 10 分钟执行一次 DeepSeek 主动健康检查。"""

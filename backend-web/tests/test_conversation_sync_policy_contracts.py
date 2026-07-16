@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from fastapi import FastAPI
+
+from app.api.routes._exports import api_router
+from common.services.conversation_sync import (
+    RemoteMessage,
+    default_remote_origin,
+    normalize_message_content,
+    normalized_content_hash,
+    remote_identity_key,
+)
+from common.services.reply_policy_mining import (
+    ExtractedCandidate,
+    candidate_dedup_key,
+    human_edit_delta,
+    infer_policy_intent,
+    is_safe_policy_sample,
+    substantial_human_edit,
+)
+
+
+def message(**overrides) -> RemoteMessage:
+    values = {
+        "platform_conversation_id": "c-1",
+        "platform_message_id": "m-1",
+        "client_message_id": None,
+        "sender_platform_id": "seller-1",
+        "sender_role": "seller",
+        "direction": "outbound",
+        "message_type": "text",
+        "content": "  你好\n可以发货  ",
+        "created_at": datetime(2026, 7, 16, 10, 0, 0),
+    }
+    values.update(overrides)
+    return RemoteMessage(**values)
+
+
+def test_remote_identity_and_content_normalization_are_stable():
+    remote = message()
+    assert remote_identity_key(remote) == ("id:m-1", "high")
+    assert normalize_message_content(remote.content) == "你好 可以发货"
+    assert normalized_content_hash(" 你好\n可以发货") == normalized_content_hash("你好 可以发货")
+    fallback, confidence = remote_identity_key(message(platform_message_id=None))
+    assert fallback.startswith("fallback:") and confidence == "low"
+
+
+def test_unknown_seller_is_never_forced_to_human():
+    origin = default_remote_origin(message(), "high")
+    assert origin == {
+        "content_origin": "imported_unknown",
+        "dispatch_origin": "external_unknown",
+        "reply_type": "probable_human",
+        "origin_confidence": "low",
+    }
+    missing_id = default_remote_origin(message(platform_message_id=None), "low")
+    assert missing_id["reply_type"] == "unknown"
+
+
+def test_human_edit_and_policy_safety_boundaries():
+    assert not substantial_human_edit("您好，可以发货。", "您好，可以发货！")
+    assert substantial_human_edit("您好，可以发货。", "需要先核实现货，确认后我再回复您。")
+    assert human_edit_delta("您好，可以发货。", "需要先核实现货，确认后回复")
+    assert not is_safe_policy_sample("供应商成本价和 token 都在这里")
+    assert is_safe_policy_sample("遇到库存问题先调用商品工具，再确认回复")
+    assert infer_policy_intent("这件商品多少钱，可以优惠吗") == "price"
+
+
+def test_candidate_dedup_is_structural_and_deterministic():
+    candidate = ExtractedCandidate(
+        candidate_type="reply_guideline",
+        intent="shipping",
+        trigger_conditions={"intent": "shipping"},
+        scope={"account_id": "a-1"},
+        proposed_rule="先核实发货时效，再向买家承诺。",
+        response_guideline="使用工具确认后回复。",
+        prohibited_behavior=("不得虚构",),
+        required_tools=("product.search_products",),
+        manual_review_conditions=("工具事实冲突",),
+        source_message_ids=(1,),
+    )
+    assert candidate_dedup_key(candidate) == candidate_dedup_key(candidate)
+    changed = ExtractedCandidate(**{**candidate.__dict__, "proposed_rule": "不得承诺未确认的发货时间。"})
+    assert candidate_dedup_key(candidate) != candidate_dedup_key(changed)
+
+
+def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
+    app = FastAPI()
+    app.include_router(api_router, prefix="/api/v1")
+    paths = app.openapi()["paths"]
+    assert "/api/v1/admin/agent/conversation-sync/conversations/sync" in paths
+    assert "/api/v1/admin/agent/conversation-sync/messages/sync" in paths
+    assert "/api/v1/admin/agent/reply-policies/candidates/{candidate_id}/approve" in paths
+    relevant = "\n".join(path for path in paths if "conversation-sync" in path or "reply-policies" in path)
+    assert "/send" not in relevant

@@ -73,6 +73,18 @@ from common.models.service_health_check import ServiceHealthCheck
 from common.models.agent_runtime import AgentConversation, AgentConversationMessage, AgentRun, AgentToolCall, AgentReplyDraft, AgentApprovalAction, AgentExecutionEvent, AgentDraftSendAttempt, AgentFixtureNamespace
 from common.models.pricing import PricingPolicySettings, PricingProductOverride, PricingQuoteDecision
 from common.models.agent_debug_fixture import AgentDebugFixture
+from common.models.conversation_sync import (
+    AgentRunPolicySelection,
+    CanonicalConversation,
+    CanonicalConversationMessage,
+    ConversationMessageProvenance,
+    ConversationSummary,
+    ConversationSyncCursor,
+    ConversationSyncRun,
+    ReplyPolicyCandidate,
+    ReplyPolicyAuditEvent,
+    ReviewedReplyPolicy,
+)
 
 __all__ = [
     "User",
@@ -150,4 +162,7 @@ __all__ = [
     "ServiceHealthCheck",
     "AgentConversation", "AgentConversationMessage", "AgentRun", "AgentToolCall", "AgentReplyDraft", "AgentApprovalAction", "AgentExecutionEvent", "AgentDraftSendAttempt", "AgentFixtureNamespace",
     "PricingPolicySettings", "PricingProductOverride", "PricingQuoteDecision", "AgentDebugFixture",
+    "CanonicalConversation", "CanonicalConversationMessage", "ConversationSyncCursor",
+    "ConversationSyncRun", "ConversationMessageProvenance", "ConversationSummary",
+    "ReplyPolicyCandidate", "ReviewedReplyPolicy", "AgentRunPolicySelection", "ReplyPolicyAuditEvent",
 ]

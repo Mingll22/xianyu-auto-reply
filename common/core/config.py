@@ -80,6 +80,14 @@ class BaseConfig(BaseSettings):
 
     # 服务地址配置
     websocket_service_url: str = Field(default="http://127.0.0.1:8001")
+    conversation_sync_service_token: str = Field(
+        default="", alias="CONVERSATION_SYNC_SERVICE_TOKEN", repr=False
+    )
+    conversation_sync_page_size: int = Field(default=50, ge=1, le=100)
+    conversation_sync_max_pages: int = Field(default=20, ge=1, le=200)
+    conversation_sync_overlap_seconds: int = Field(default=300, ge=0, le=86400)
+    conversation_reconciliation_window_seconds: int = Field(default=120, ge=1, le=3600)
+    conversation_sync_lock_seconds: int = Field(default=180, ge=30, le=3600)
 
     # 外部商品情报服务仅由服务端调用。留空时健康检查会返回 unknown，不会发起网络请求。
     product_intelligence_base_url: str = Field(

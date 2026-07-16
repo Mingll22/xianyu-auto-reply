@@ -14,7 +14,7 @@ from common.services.product_intelligence_service import ProductIntelligenceErro
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, price_confirmation_fallback, validate_final_chat_reply
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
-from common.agent.context_builder import ContextBuilder
+from common.agent.context_builder import CanonicalHistoryWindow, ContextBuilder, load_canonical_history
 from common.agent.policies import (
     ReplyGroupError,
     default_safety_policy_rules,
@@ -28,6 +28,11 @@ from common.services.agent_execution_events import ExecutionEventWriter
 from common.services.product_source_router import ProductSourceRouter, ProductSourceError
 from common.services.agent_provider_client import AgentProviderClient
 from common.services.agent_tool_groups import resolve_managed_tool_names
+from common.services.reply_policy_mining import (
+    infer_policy_intent,
+    persist_policy_selections,
+    select_runtime_policies,
+)
 
 
 @dataclass
@@ -120,7 +125,7 @@ class AgentRuntime:
             conv=AgentConversation(conversation_key=key,cookie_id=cookie_id,chat_id=chat_id,buyer_id=buyer_id,item_id=item_id or ""); self.session.add(conv); await self.session.flush()
         return conv
 
-    async def record_incoming_message(self, *, cookie_id: str, chat_id: str, buyer_id: str | None, item_id: str | None, source_message_id: str, content: str) -> AgentConversation:
+    async def record_incoming_message(self, *, platform_user_id: int | None = None, cookie_id: str, chat_id: str, buyer_id: str | None, item_id: str | None, source_message_id: str, content: str) -> AgentConversation:
         """保存真实买家消息，manual 模式只保存而不启动 Provider。"""
         conv = await self._conversation(cookie_id, chat_id, buyer_id, item_id)
         exists = (await self.session.execute(select(AgentConversationMessage.id).where(
@@ -134,6 +139,17 @@ class AgentRuntime:
             ))
             conv.last_message_at = utc_now()
             await self.session.flush()
+        if platform_user_id is not None and source_message_id and not source_message_id.startswith("fallback:"):
+            from common.services.conversation_sync import record_remote_incoming_observation
+            await record_remote_incoming_observation(
+                self.session,
+                platform_user_id=platform_user_id,
+                account_id=cookie_id,
+                platform_conversation_id=chat_id,
+                platform_message_id=source_message_id,
+                sender_platform_id=buyer_id,
+                content=content[:2000],
+            )
         return conv
     @staticmethod
     def _safe_product_matches(rows: list[Any]) -> list[dict[str, Any]]:
@@ -529,6 +545,17 @@ class AgentRuntime:
                 x for x in reversed(prior)
                 if message_row_id is None or getattr(x, "id", None) != message_row_id
             ]
+            canonical_history = CanonicalHistoryWindow(None, None, None, (), (), {}, 0, False, ())
+            if not debug and hasattr(self.session, "get"):
+                canonical_history = await load_canonical_history(
+                    self.session,
+                    platform_user_id=config.platform_user_id,
+                    account_id=cookie_id,
+                    platform_conversation_id=chat_id,
+                    current_question=content,
+                    max_messages=ContextBuilder.MAX_MESSAGE_WINDOW,
+                    token_budget=min(2400, max(600, config.max_tokens)),
+                )
             messages=[
                 {"role":"system","content":config.effective_prompt},
                 {"role":"system","content":"【销售策略公开快照】" + json.dumps(public_sales, ensure_ascii=False, separators=(",", ":"))},
@@ -546,19 +573,65 @@ class AgentRuntime:
                         "搜索无结果时直接说明信息需要确认。"
                     ),
                 })
-            messages.extend({"role":x.role if x.role in {"user","assistant","tool"} else "user","content":x.content} for x in history_rows)
+            if canonical_history.summary_text:
+                messages.append({"role": "system", "content": "【历史滚动摘要】" + canonical_history.summary_text})
+            messages.extend(
+                {"role": row.role, "content": row.prompt_content()}
+                for row in [*canonical_history.retrieved_messages, *canonical_history.recent_messages]
+            )
+            if canonical_history.high_trust_commitment_message_ids:
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "历史中存在高可信人工承诺。最新明确人工承诺优先于旧自动回复；"
+                        "如当前商品工具事实与该承诺冲突，必须停止自动定论并要求人工复核。"
+                    ),
+                })
             messages.append({"role": "user", "content": content[:2000]})
-            history_message_count=len(prior); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured)
+            history_message_count=len(canonical_history.recent_messages) + len(canonical_history.retrieved_messages); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured)
             if hasattr(self.session, "get"):
                 managed_allowed = await resolve_managed_tool_names(self.session, config.platform_user_id)
                 if managed_allowed is not None:
                     non_product_tools = {name for name in config.allowed_tools if not str(name).startswith("product.")}
                     allowed = self.tool_registry.authorized_names(managed_allowed | non_product_tools, product_configured=product_configured)
             self._current_product_configured=product_configured; self._current_product_timeout_seconds=(router.source.timeout_seconds if router.source else config.product_timeout_seconds); self._current_platform_user_id=config.platform_user_id; self._current_conversation_id=conv.id; self._current_debug_session_id=chat_id if debug else None; deadline=time.monotonic()+config.request_timeout_seconds
-            confirmed_user_messages=[x.content for x in prior if x.role == "user"]
+            confirmed_user_messages=[x.text for x in canonical_history.recent_messages if x.role == "user"]
             price_intent = PriceIntentDetector.detect(content)
             required_product_tool = required_product_tool_for_message(content)
             intent_details = {"product_intent": bool(required_product_tool or linked_item), "requested_capability": required_product_tool, "ambiguous_model": bool(re.search(r"(?i)(?:^|\s)(?:v\d+|pro|\d{2,3})(?:\s|$)", content.strip())), "price_intent": bool(price_intent), "quote_required": bool(price_intent), "next_action": required_product_tool or "generate_answer"}
+            policy_intent = infer_policy_intent(content)
+            selected_policies = await select_runtime_policies(
+                self.session,
+                platform_user_id=config.platform_user_id,
+                account_id=cookie_id,
+                intent=policy_intent,
+                product_id=item_id,
+                trigger_mode=config.trigger_mode,
+            ) if hasattr(self.session, "get") else []
+            if selected_policies:
+                messages.insert(-1, {
+                    "role": "system",
+                    "content": "【已审核回复策略】" + json.dumps(
+                        [
+                            {
+                                "policy_id": policy.id,
+                                "version": policy.version,
+                                "instructions": policy.instructions[:1000],
+                                "safety_constraints": list(policy.safety_constraints_json or [])[:12],
+                            }
+                            for policy in selected_policies
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ) + "。实时商品工具事实与硬安全规则优先；冲突时进入人工复核。",
+                })
+                await persist_policy_selections(
+                    self.session,
+                    platform_user_id=config.platform_user_id,
+                    agent_run_id=run.id,
+                    policies=selected_policies,
+                    intent=policy_intent,
+                )
             await self._event_writer.emit("price_intent_detected", phase="pricing", status="success", summary={"validation": "detected" if price_intent else "not_detected", "price_intent": bool(price_intent), "quote_requested": bool(price_intent), "intent_details": intent_details, "span_id": context_span_id, "parent_span_id": request_span_id, "operation_kind": "context_build", "operation_index": 1})
             historical_tool_summaries, known_product_ids = await self._conversation_grounding(conv.id)
             latest_quote_product_id = (await self.session.execute(
@@ -574,7 +647,7 @@ class AgentRuntime:
             current_tool_summaries: list[dict[str, Any]] = []
             grounded_tool_summaries: list[dict[str, Any]] = list(historical_tool_summaries)
             self._current_known_product_ids = known_product_ids
-            context = ContextBuilder.build(config=config, conversation_id=conv.id, account_id=cookie_id if not debug else None, item_id=item_id, debug_session_id=chat_id if debug else None, message_count=history_message_count, grounded_product_ids=known_product_ids, source=source_snapshot)
+            context = ContextBuilder.build(config=config, conversation_id=conv.id, account_id=cookie_id if not debug else None, item_id=item_id, debug_session_id=chat_id if debug else None, message_count=history_message_count, grounded_product_ids=known_product_ids, source=source_snapshot, history=canonical_history, selected_policy_ids=tuple(policy.id for policy in selected_policies), selected_policy_versions=tuple(policy.version for policy in selected_policies))
             run.context_hash = context.hash
             run.context_snapshot_json = {
                 **context.snapshot(),
@@ -582,24 +655,32 @@ class AgentRuntime:
                 "sales_strategy_version": run.sales_strategy_version,
                 "safety_policy_version": run.safety_policy_version,
                 "safety_policy_hash": run.safety_policy_hash,
-                "external_history_count": 0,
-                "session_history_count": len(history_rows),
+                "external_history_count": history_message_count,
+                "session_history_count": 0,
                 "deduplicated_count": 0,
-                "reply_group_count": len({x.reply_group_id for x in history_rows if getattr(x, "reply_group_id", None)}),
-                "history_watermark": (
-                    getattr(conv, "history_watermark").isoformat()
-                    if getattr(conv, "history_watermark", None)
-                    else None
-                ),
-                "truncated": history_message_count > 12,
+                "reply_group_count": 0,
+                "history_watermark": canonical_history.summary_until_message_id,
+                "truncated": canonical_history.truncated,
+                "selected_policy_ids": [policy.id for policy in selected_policies],
+                "selected_policy_versions": [policy.version for policy in selected_policies],
                 "linked_item": linked_item,
                 "linked_item_snapshot_hash": linked_item.get("snapshot_hash") if linked_item else None,
             }
             self._event_writer.context_hash = context.hash
             await self._event_writer.emit("configuration_resolved", status="success", summary={"settings_version": config.settings_version, "prompt_version": prompt_version, "credential_version": config.credential_version, "credential_health": "healthy", "allowed_tool_count": len(allowed), "tool_names": sorted(allowed), "source_id": source_snapshot.source_id if source_snapshot else None, "source_version": source_snapshot.version if source_snapshot else None, "source_hash": source_snapshot.config_hash if source_snapshot else None, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": "buyer-service-v2", "provider_name": config.provider, "model": config.model, "temperature": config.temperature, "max_tokens": config.max_tokens, "max_tool_rounds": config.max_tool_rounds, "timeout_seconds": config.request_timeout_seconds, "pricing_status": "enabled" if "pricing.propose_quote" in allowed else "disabled", "span_id": environment_span_id, "parent_span_id": request_span_id, "operation_kind": "environment_load", "operation_index": 1})
-            history_messages = [{"role": x.role, "content": safe_historical_debug_message_content(x.role, x.content), "created_at": getattr(x, "created_at", None).isoformat() if getattr(x, "created_at", None) else None} for x in reversed(prior)]
+            history_messages = [
+                {
+                    "message_id": x.message_id,
+                    "role": x.role,
+                    "origin": x.origin,
+                    "content_hash": hashlib.sha256(x.text.encode("utf-8")).hexdigest(),
+                    "content_length": len(x.text),
+                    "created_at": x.remote_created_at.isoformat(),
+                }
+                for x in [*canonical_history.retrieved_messages, *canonical_history.recent_messages]
+            ]
             role_counts = {role: sum(1 for row in history_messages if row.get("role") == role) for role in ("user", "assistant", "tool")}
-            await self._event_writer.emit("context_built", status="success", summary={"user_message": content[:2000], "message_window_count": context.message_window_count, "history_messages": history_messages, "role_counts": role_counts, "token_budget": context.token_budget, "context_hash": context.hash, "grounded_product_ids": sorted(known_product_ids), "truncated": history_message_count > 12, "truncation_reason": "history_window_limit" if history_message_count > 12 else None, "linked_item": linked_item, "price_intent": bool(price_intent), "quote_requested": bool(price_intent), "intent_details": intent_details, "span_id": context_span_id, "parent_span_id": request_span_id, "operation_kind": "context_build", "operation_index": 1})
+            await self._event_writer.emit("context_built", status="success", summary={"user_message": content[:2000], "message_window_count": context.message_window_count, "history_messages": history_messages, "role_counts": role_counts, "token_budget": context.token_budget, "context_hash": context.hash, "grounded_product_ids": sorted(known_product_ids), "truncated": canonical_history.truncated, "truncation_reason": "history_window_or_token_budget" if canonical_history.truncated else None, "summary_until_message_id": canonical_history.summary_until_message_id, "recent_message_ids": [x.message_id for x in canonical_history.recent_messages], "retrieved_history_message_ids": [x.message_id for x in canonical_history.retrieved_messages], "message_origin_counts": canonical_history.origin_counts, "high_trust_commitment_message_ids": list(canonical_history.high_trust_commitment_message_ids), "linked_item": linked_item, "price_intent": bool(price_intent), "quote_requested": bool(price_intent), "intent_details": intent_details, "span_id": context_span_id, "parent_span_id": request_span_id, "operation_kind": "context_build", "operation_index": 1})
             if debug:
                 # Make the accepted Run and its initial audit events visible to
                 # a reloaded Debug tab before the external Provider call ends.

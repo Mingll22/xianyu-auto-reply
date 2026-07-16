@@ -1,0 +1,552 @@
+"""Human-reply policy candidate extraction, review, versioning, and runtime recall."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from typing import Any, Protocol
+
+from sqlalchemy import desc, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from common.models import (
+    AgentDraftSendAttempt,
+    AgentReplyDraft,
+    AgentRunPolicySelection,
+    CanonicalConversation,
+    CanonicalConversationMessage,
+    ReplyPolicyCandidate,
+    ReplyPolicyAuditEvent,
+    ReviewedReplyPolicy,
+)
+from common.services.agent_provider_client import AgentProviderClient
+from common.services.agent_user_config_resolver import ResolvedAgentConfig
+
+
+class ReplyPolicyError(RuntimeError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class PolicySample:
+    message_id: int
+    sample_type: str
+    text: str
+    conversation_id: int
+
+
+@dataclass(frozen=True)
+class ExtractedCandidate:
+    candidate_type: str
+    intent: str
+    trigger_conditions: dict[str, Any]
+    scope: dict[str, Any]
+    proposed_rule: str
+    response_guideline: str
+    prohibited_behavior: tuple[str, ...]
+    required_tools: tuple[str, ...]
+    manual_review_conditions: tuple[str, ...]
+    source_message_ids: tuple[int, ...]
+
+
+class PolicyCandidateExtractor(Protocol):
+    model_name: str
+    model_version: str
+
+    async def extract(self, samples: tuple[PolicySample, ...]) -> tuple[ExtractedCandidate, ...]: ...
+
+
+_SENSITIVE_PATTERN = re.compile(
+    r"(?i)(cookie|authorization|bearer|api[_ -]?key|token|供应商|供货商|成本价|进货价|私钥|密码|手机号|微信号)"
+)
+_PHONE_PATTERN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+
+def redact_policy_text(value: str) -> str:
+    text = _PHONE_PATTERN.sub("<redacted-phone>", str(value or ""))
+    return text[:500]
+
+
+def is_safe_policy_sample(value: str) -> bool:
+    return bool(value.strip()) and _SENSITIVE_PATTERN.search(value) is None
+
+
+def substantial_human_edit(original: str, final: str) -> bool:
+    left = re.sub(r"\s+", "", original or "")
+    right = re.sub(r"\s+", "", final or "")
+    if not left or not right or left == right:
+        return False
+    punctuation = re.compile(r"[\W_]+", re.UNICODE)
+    if punctuation.sub("", left) == punctuation.sub("", right):
+        return False
+    return SequenceMatcher(a=left, b=right).ratio() < 0.82
+
+
+def human_edit_delta(original: str, final: str) -> str:
+    before = set(re.findall(r"[\w\u4e00-\u9fff]{2,}", original or ""))
+    after = [token for token in re.findall(r"[\w\u4e00-\u9fff]{2,}", final or "") if token not in before]
+    return " ".join(dict.fromkeys(after))[:300]
+
+
+def candidate_dedup_key(candidate: ExtractedCandidate) -> str:
+    material = json.dumps(
+        {
+            "type": candidate.candidate_type,
+            "intent": candidate.intent.strip().casefold(),
+            "scope": candidate.scope,
+            "rule": re.sub(r"\s+", " ", candidate.proposed_rule.strip()).casefold(),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+class LLMPolicyCandidateExtractor:
+    model_version = "reply-policy-extractor-v1"
+
+    def __init__(self, config: ResolvedAgentConfig, model_name: str | None = None):
+        if config.credential is None:
+            raise ReplyPolicyError("POLICY_EXTRACTION_CREDENTIAL_MISSING")
+        self.config = config
+        self.model_name = model_name or config.model
+        self.client = AgentProviderClient()
+
+    async def extract(self, samples: tuple[PolicySample, ...]) -> tuple[ExtractedCandidate, ...]:
+        evidence = [
+            {"message_id": row.message_id, "sample_type": row.sample_type, "text": redact_policy_text(row.text)}
+            for row in samples[:40]
+        ]
+        result = await self.client.chat_completion(
+            base_url=self.config.base_url,
+            api_key=self.config.credential.api_key,
+            timeout_seconds=min(self.config.request_timeout_seconds, 60),
+            model=self.model_name,
+            temperature=0.1,
+            max_tokens=min(self.config.max_tokens, 2400),
+            tools=None,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "从高可信人工客服证据中提炼可复用规则。只输出 JSON 数组。"
+                        "每项字段必须为 candidate_type,intent,trigger_conditions,scope,proposed_rule,"
+                        "response_guideline,prohibited_behavior,required_tools,manual_review_conditions,source_message_ids。"
+                        "不得复制联系方式、一次性价格/库存/补偿或凭据；价格、库存、优惠必须标为人工复核。"
+                    ),
+                },
+                {"role": "user", "content": json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))},
+            ],
+        )
+        if result.error_code:
+            raise ReplyPolicyError("POLICY_EXTRACTION_PROVIDER_FAILED")
+        content = result.message.get("content")
+        if not isinstance(content, str):
+            raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID")
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I)
+        try:
+            rows = json.loads(content)
+        except ValueError as exc:
+            raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID") from exc
+        if not isinstance(rows, list):
+            raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID")
+        allowed_ids = {sample.message_id for sample in samples}
+        output: list[ExtractedCandidate] = []
+        for row in rows[:20]:
+            if not isinstance(row, dict):
+                continue
+            source_ids = tuple(
+                int(value) for value in row.get("source_message_ids", [])
+                if isinstance(value, int) and value in allowed_ids
+            )
+            if not source_ids:
+                continue
+            proposed_rule = str(row.get("proposed_rule") or "").strip()[:2000]
+            guideline = str(row.get("response_guideline") or "").strip()[:2000]
+            if not proposed_rule or not guideline or not is_safe_policy_sample(proposed_rule + guideline):
+                continue
+            output.append(
+                ExtractedCandidate(
+                    candidate_type=str(row.get("candidate_type") or "reply_guideline")[:32],
+                    intent=str(row.get("intent") or "general")[:80],
+                    trigger_conditions=row.get("trigger_conditions") if isinstance(row.get("trigger_conditions"), dict) else {},
+                    scope=row.get("scope") if isinstance(row.get("scope"), dict) else {},
+                    proposed_rule=proposed_rule,
+                    response_guideline=guideline,
+                    prohibited_behavior=tuple(str(v)[:300] for v in row.get("prohibited_behavior", [])[:20]),
+                    required_tools=tuple(str(v)[:80] for v in row.get("required_tools", [])[:10]),
+                    manual_review_conditions=tuple(str(v)[:300] for v in row.get("manual_review_conditions", [])[:20]),
+                    source_message_ids=source_ids,
+                )
+            )
+        return tuple(output)
+
+
+class ReplyPolicyMiningService:
+    def __init__(self, session: AsyncSession, *, platform_user_id: int):
+        self.session = session
+        self.platform_user_id = platform_user_id
+
+    async def select_samples(
+        self,
+        *,
+        conversation_ids: tuple[int, ...] = (),
+        limit: int = 200,
+    ) -> tuple[PolicySample, ...]:
+        conditions = [
+            CanonicalConversationMessage.platform_user_id == self.platform_user_id,
+            CanonicalConversationMessage.sender_role == "seller",
+            CanonicalConversationMessage.origin_confidence == "high",
+            CanonicalConversationMessage.is_recalled.is_(False),
+            CanonicalConversation.source_kind == "remote",
+            CanonicalConversation.fixture_namespace.is_(None),
+        ]
+        if conversation_ids:
+            conditions.append(CanonicalConversationMessage.conversation_id.in_(conversation_ids))
+        rows = list(
+            (
+                await self.session.execute(
+                    select(CanonicalConversationMessage)
+                    .join(CanonicalConversation, CanonicalConversation.id == CanonicalConversationMessage.conversation_id)
+                    .where(
+                        *conditions,
+                        CanonicalConversationMessage.content_origin.in_(("human", "agent_ai_edited")),
+                    )
+                    .order_by(desc(CanonicalConversationMessage.remote_created_at))
+                    .limit(limit)
+                )
+            ).scalars().all()
+        )
+        output: list[PolicySample] = []
+        for row in rows:
+            if not is_safe_policy_sample(row.content):
+                continue
+            buyer_question = (
+                await self.session.execute(
+                    select(CanonicalConversationMessage.content)
+                    .where(
+                        CanonicalConversationMessage.platform_user_id == self.platform_user_id,
+                        CanonicalConversationMessage.conversation_id == row.conversation_id,
+                        CanonicalConversationMessage.sender_role == "buyer",
+                        CanonicalConversationMessage.is_recalled.is_(False),
+                        CanonicalConversationMessage.remote_created_at <= row.remote_created_at,
+                    )
+                    .order_by(desc(CanonicalConversationMessage.remote_created_at), desc(CanonicalConversationMessage.id))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            question = redact_policy_text(buyer_question or "") if is_safe_policy_sample(buyer_question or "") else ""
+            if row.content_origin == "human":
+                output.append(PolicySample(row.id, "human_reply", f"买家问题：{question or '未提供'}\n卖家人工回复：{row.content}", row.conversation_id))
+                continue
+            if not row.agent_draft_id:
+                continue
+            draft = await self.session.get(AgentReplyDraft, row.agent_draft_id)
+            final = (draft.edited_content or draft.content) if draft else ""
+            if draft and substantial_human_edit(draft.content, final):
+                delta = human_edit_delta(draft.content, final)
+                if delta and is_safe_policy_sample(delta):
+                    output.append(PolicySample(row.id, "human_edit_delta", f"买家问题：{question or '未提供'}\n人工实质修改：{delta}", row.conversation_id))
+        return tuple(output)
+
+    async def generate_candidates(
+        self,
+        *,
+        extractor: PolicyCandidateExtractor,
+        conversation_ids: tuple[int, ...] = (),
+    ) -> list[ReplyPolicyCandidate]:
+        self._audit("candidate_generation_started", details={"conversation_count": len(conversation_ids)})
+        samples = await self.select_samples(conversation_ids=conversation_ids)
+        self._audit("source_messages_selected", details={"source_count": len(samples)})
+        if not samples:
+            return []
+        extracted = await extractor.extract(samples)
+        created: list[ReplyPolicyCandidate] = []
+        for candidate in extracted:
+            key = candidate_dedup_key(candidate)
+            existing = (
+                await self.session.execute(
+                    select(ReplyPolicyCandidate).where(
+                        ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
+                        ReplyPolicyCandidate.dedup_key == key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing:
+                existing.support_count = max(existing.support_count, len(candidate.source_message_ids))
+                self._audit("candidate_deduplicated", candidate=existing, details={"support_count": existing.support_count})
+                continue
+            conflicts = (
+                await self.session.execute(
+                    select(func.count()).select_from(ReplyPolicyCandidate).where(
+                        ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
+                        ReplyPolicyCandidate.intent == candidate.intent,
+                        ReplyPolicyCandidate.dedup_key != key,
+                        ReplyPolicyCandidate.status.notin_(("rejected", "one_time_exception")),
+                    )
+                )
+            ).scalar_one()
+            high_risk = bool(
+                re.search(r"价格|库存|优惠|补偿|联系方式", candidate.proposed_rule + candidate.response_guideline)
+            )
+            row = ReplyPolicyCandidate(
+                platform_user_id=self.platform_user_id,
+                candidate_type=candidate.candidate_type,
+                intent=candidate.intent,
+                trigger_conditions_json=candidate.trigger_conditions,
+                scope_json=candidate.scope,
+                proposed_rule=candidate.proposed_rule,
+                response_guideline=candidate.response_guideline,
+                prohibited_behavior_json=list(candidate.prohibited_behavior),
+                required_tools_json=list(candidate.required_tools),
+                manual_review_conditions_json=list(candidate.manual_review_conditions),
+                source_message_ids_json=list(candidate.source_message_ids),
+                support_count=len(candidate.source_message_ids),
+                conflict_count=int(conflicts),
+                confidence=0.9 if len(candidate.source_message_ids) >= 3 else 0.7,
+                risk_level="high" if high_risk else "normal",
+                status="pending",
+                dedup_key=key,
+                extraction_model=extractor.model_name,
+                extraction_model_version=extractor.model_version,
+            )
+            self.session.add(row)
+            self._audit("candidate_generated", candidate=row, details={"support_count": len(candidate.source_message_ids), "risk_level": row.risk_level})
+            if conflicts:
+                self._audit("candidate_conflict_detected", candidate=row, details={"conflict_count": int(conflicts)})
+            created.append(row)
+        await self.session.flush()
+        return created
+
+    async def approve(
+        self,
+        *,
+        candidate_id: int,
+        actor_user_id: int,
+        instructions: str | None = None,
+        scope: dict[str, Any] | None = None,
+        priority: int = 100,
+        merge_policy_key: str | None = None,
+    ) -> ReviewedReplyPolicy:
+        candidate = await self._candidate(candidate_id)
+        if candidate.status not in {"pending", "edited"}:
+            raise ReplyPolicyError("POLICY_CANDIDATE_NOT_REVIEWABLE")
+        policy_key = merge_policy_key or f"candidate-{candidate.id}"
+        latest = (
+            await self.session.execute(
+                select(func.max(ReviewedReplyPolicy.version)).where(
+                    ReviewedReplyPolicy.platform_user_id == self.platform_user_id,
+                    ReviewedReplyPolicy.policy_key == policy_key,
+                )
+            )
+        ).scalar_one_or_none() or 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        policy = ReviewedReplyPolicy(
+            platform_user_id=self.platform_user_id,
+            policy_key=policy_key,
+            version=int(latest) + 1,
+            status="published",
+            priority=max(0, min(int(priority), 1000)),
+            scope_json=scope if scope is not None else candidate.scope_json,
+            conditions_json=candidate.trigger_conditions_json,
+            instructions=(instructions or candidate.response_guideline).strip()[:4000],
+            safety_constraints_json=[
+                *candidate.prohibited_behavior_json,
+                *candidate.manual_review_conditions_json,
+                "不得绕过价格、库存、成本、隐私和发送安全规则",
+            ],
+            effective_from=now,
+            source_candidate_id=candidate.id,
+            reviewed_by=actor_user_id,
+            reviewed_at=now,
+        )
+        self.session.add(policy)
+        candidate.status = "merged" if merge_policy_key else "approved"
+        candidate.reviewed_by = actor_user_id
+        candidate.reviewed_at = now
+        candidate.merged_into_policy_key = merge_policy_key
+        await self.session.flush()
+        self._audit("candidate_approved", candidate=candidate, policy=policy, actor_user_id=actor_user_id)
+        self._audit("policy_published", candidate=candidate, policy=policy, actor_user_id=actor_user_id, details={"version": policy.version})
+        return policy
+
+    async def reject(self, *, candidate_id: int, actor_user_id: int, note: str, one_time: bool = False) -> None:
+        candidate = await self._candidate(candidate_id)
+        if candidate.status not in {"pending", "edited"}:
+            raise ReplyPolicyError("POLICY_CANDIDATE_NOT_REVIEWABLE")
+        candidate.status = "one_time_exception" if one_time else "rejected"
+        candidate.reviewed_by = actor_user_id
+        candidate.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        candidate.review_note = note[:500]
+        self._audit("candidate_rejected", candidate=candidate, actor_user_id=actor_user_id, details={"disposition": candidate.status})
+
+    async def disable_policy(self, *, policy_id: int, actor_user_id: int) -> ReviewedReplyPolicy:
+        current = (
+            await self.session.execute(
+                select(ReviewedReplyPolicy).where(
+                    ReviewedReplyPolicy.id == policy_id,
+                    ReviewedReplyPolicy.platform_user_id == self.platform_user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if current is None:
+            raise ReplyPolicyError("POLICY_NOT_FOUND")
+        latest = (
+            await self.session.execute(
+                select(func.max(ReviewedReplyPolicy.version)).where(
+                    ReviewedReplyPolicy.platform_user_id == self.platform_user_id,
+                    ReviewedReplyPolicy.policy_key == current.policy_key,
+                )
+            )
+        ).scalar_one()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        disabled = ReviewedReplyPolicy(
+            platform_user_id=self.platform_user_id,
+            policy_key=current.policy_key,
+            version=int(latest) + 1,
+            status="disabled",
+            priority=current.priority,
+            scope_json=current.scope_json,
+            conditions_json=current.conditions_json,
+            instructions=current.instructions,
+            safety_constraints_json=current.safety_constraints_json,
+            effective_from=now,
+            source_candidate_id=current.source_candidate_id,
+            reviewed_by=actor_user_id,
+            reviewed_at=now,
+        )
+        self.session.add(disabled)
+        current.effective_until = now
+        await self.session.flush()
+        self._audit("policy_disabled", policy=disabled, actor_user_id=actor_user_id, details={"version": disabled.version})
+        return disabled
+
+    def _audit(
+        self,
+        event_type: str,
+        *,
+        candidate: ReplyPolicyCandidate | None = None,
+        policy: ReviewedReplyPolicy | None = None,
+        actor_user_id: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.session.add(
+            ReplyPolicyAuditEvent(
+                event_id=uuid.uuid4().hex,
+                platform_user_id=self.platform_user_id,
+                event_type=event_type,
+                candidate_id=candidate.id if candidate else None,
+                policy_id=policy.id if policy else None,
+                actor_user_id=actor_user_id,
+                safe_details_json=details or {},
+            )
+        )
+
+    async def _candidate(self, candidate_id: int) -> ReplyPolicyCandidate:
+        row = (
+            await self.session.execute(
+                select(ReplyPolicyCandidate).where(
+                    ReplyPolicyCandidate.id == candidate_id,
+                    ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise ReplyPolicyError("POLICY_CANDIDATE_NOT_FOUND")
+        return row
+
+
+def infer_policy_intent(message: str) -> str:
+    text = str(message or "")
+    for intent, pattern in (
+        ("price", r"价格|多少钱|优惠|便宜"),
+        ("inventory", r"库存|现货|还有吗"),
+        ("shipping", r"发货|快递|多久到|包邮"),
+        ("after_sales", r"售后|退货|退款|质量"),
+    ):
+        if re.search(pattern, text):
+            return intent
+    return "general"
+
+
+async def select_runtime_policies(
+    session: AsyncSession,
+    *,
+    platform_user_id: int,
+    account_id: str,
+    intent: str,
+    product_id: str | None,
+    category_id: str | None = None,
+    trigger_mode: str,
+    limit: int = 8,
+) -> list[ReviewedReplyPolicy]:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    rows = list(
+        (
+            await session.execute(
+                select(ReviewedReplyPolicy)
+                .where(
+                    ReviewedReplyPolicy.platform_user_id == platform_user_id,
+                    ReviewedReplyPolicy.status == "published",
+                )
+                .order_by(ReviewedReplyPolicy.priority, desc(ReviewedReplyPolicy.version))
+                .limit(100)
+            )
+        ).scalars().all()
+    )
+    selected: list[ReviewedReplyPolicy] = []
+    seen_keys: set[str] = set()
+    for row in rows:
+        effective_from = row.effective_from.replace(tzinfo=None) if row.effective_from else None
+        effective_until = row.effective_until.replace(tzinfo=None) if row.effective_until else None
+        if effective_from and effective_from > now:
+            continue
+        if effective_until and effective_until <= now:
+            continue
+        if row.policy_key in seen_keys:
+            continue
+        scope = row.scope_json or {}
+        conditions = row.conditions_json or {}
+        if scope.get("account_id") not in (None, "", account_id):
+            continue
+        if scope.get("product_id") not in (None, "", product_id):
+            continue
+        if scope.get("category_id") not in (None, "", category_id):
+            continue
+        if scope.get("intent") not in (None, "", intent):
+            continue
+        if conditions.get("trigger_mode") not in (None, "", trigger_mode):
+            continue
+        selected.append(row)
+        seen_keys.add(row.policy_key)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+async def persist_policy_selections(
+    session: AsyncSession,
+    *,
+    platform_user_id: int,
+    agent_run_id: int,
+    policies: list[ReviewedReplyPolicy],
+    intent: str,
+) -> None:
+    for policy in policies:
+        session.add(
+            AgentRunPolicySelection(
+                platform_user_id=platform_user_id,
+                agent_run_id=agent_run_id,
+                policy_id=policy.id,
+                policy_key=policy.policy_key,
+                policy_version=policy.version,
+                selection_reason_json={"intent": intent, "scope": policy.scope_json},
+            )
+        )

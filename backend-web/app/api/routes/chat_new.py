@@ -448,7 +448,17 @@ async def send_message(
         # 在线聊天使用独立 IM 客户端，不一定能被自动回复 websocket 看见；
         # 成功人工发送后在同一事务中显式使待审批草稿失效。
         from common.agent.drafts import supersede_for_human_takeover
+        from common.services.conversation_sync import record_human_dispatch_evidence
         await supersede_for_human_takeover(db, cookie_id=account_id, chat_id=req.cid, actor_user_id=current_user.id)
+        await record_human_dispatch_evidence(
+            db,
+            platform_user_id=current_user.id,
+            account_id=account_id,
+            platform_conversation_id=req.cid,
+            platform_message_id=send_result.get("messageId") or None,
+            client_message_id=send_result.get("uuid") or None,
+            content=req.text,
+        )
         await db.commit()
         logger.info(
             f"【{account_id}】发送消息到 {req.toUserId}: {req.text[:50]}"
@@ -793,6 +803,11 @@ def _parse_message(model: dict, myid: str) -> dict | None:
 
         return {
             "messageId": str(message.get("messageId", "") or ""),
+            "clientMessageId": str(
+                message.get("uuid", "")
+                or (extension.get("clientMessageId", "") if isinstance(extension, dict) else "")
+                or ""
+            ),
             "senderId": sender_id,
             "senderName": sender_name,
             "isSelf": is_self,

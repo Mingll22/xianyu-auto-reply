@@ -221,6 +221,13 @@ class DatabaseInitializer:
             "定时获取所有启用账号的闲鱼在售商品并入库（新增或更新）",
         ),
         (
+            "conversation_sync",
+            "在线会话只读增量同步",
+            60,
+            False,
+            "只读同步会话列表和活跃会话消息；需显式配置服务令牌后启用",
+        ),
+        (
             "login_renew",
             "登录续期任务",
             600,
@@ -2278,6 +2285,31 @@ class DatabaseInitializer:
                     logger.info(f"✓ 表 {table_name} 已就绪")
                 except Exception as e:
                     logger.warning(f"✗ 表 {table_name} 创建失败: {e}")
+
+            # 正式演进由 backend-web/alembic 管理；现有部署启动仍调用本初始化器，
+            # 因此仅对本阶段新增表保留幂等兼容创建，不触碰其他模型表。
+            from common.db.base_class import Base
+            import common.models  # noqa: F401
+
+            conversation_table_names = (
+                "xy_canonical_conversations",
+                "xy_canonical_conversation_messages",
+                "xy_conversation_sync_cursors",
+                "xy_conversation_sync_runs",
+                "xy_conversation_message_provenance",
+                "xy_conversation_summaries",
+                "xy_reply_policy_candidates",
+                "xy_reviewed_reply_policies",
+                "xy_agent_run_policy_selections",
+                "xy_reply_policy_audit_events",
+            )
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    bind=sync_conn,
+                    tables=[Base.metadata.tables[name] for name in conversation_table_names],
+                    checkfirst=True,
+                )
+            )
         
         logger.info(f"数据表创建完成，共 {len(self.TABLES_DDL)} 张表")
         

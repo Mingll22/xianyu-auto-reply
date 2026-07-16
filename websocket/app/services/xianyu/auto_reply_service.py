@@ -1138,6 +1138,7 @@ class AutoReplyService:
                 # the legacy AI path, product tool, provider, or sender.
                 if config.enabled:
                     await runtime.record_incoming_message(
+                        platform_user_id=account.owner_id,
                         cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
                         item_id=item_id, source_message_id=source_message_id, content=send_message,
                     )

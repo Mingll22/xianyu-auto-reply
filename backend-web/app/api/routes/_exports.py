@@ -36,6 +36,7 @@ from . import (
     payment,
     popup_announcements,
     confirm_receipt_messages,
+    conversation_sync,
     api_cookie_renew_logs,
     cookie_refresh,
     cookies,
@@ -65,6 +66,7 @@ from . import (
     external_cookie,
     proxy,
     refund_cancel,
+    reply_policies,
     qr_login,
     qrcode,
     risk_control_logs,
@@ -191,6 +193,8 @@ api_router.include_router(agent.status_router)
 api_router.include_router(agent_drafts.router)
 api_router.include_router(agent_debug_fixtures.router, prefix="/admin")
 api_router.include_router(agent_fixtures.router, prefix="/admin")
+api_router.include_router(conversation_sync.router, prefix="/admin")
+api_router.include_router(reply_policies.router, prefix="/admin")
 api_router.include_router(product_intelligence.router)
 
 # 在线聊天
