@@ -25,7 +25,11 @@ from common.models import (
     ConversationMessageProvenance,
     ConversationSyncCursor,
     ConversationSyncRun,
+    XYAutoReplyMessageLog,
 )
+
+
+AUTO_REPLY_MATCH_WINDOW_SECONDS = 10
 
 
 class ConversationSyncError(RuntimeError):
@@ -69,6 +73,10 @@ class RemoteConversation:
     counterparty_id: str | None
     remote_updated_at: datetime | None
     last_message_at: datetime | None
+    counterparty_name: str | None = None
+    item_id: str | None = None
+    item_title: str | None = None
+    last_message_preview: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,7 @@ class RemoteMessage:
     message_type: str
     content: str
     created_at: datetime
+    sender_name: str | None = None
     updated_at: datetime | None = None
     delivery_status: str = "observed"
     is_recalled: bool = False
@@ -105,12 +114,34 @@ class ConversationSyncProvider(Protocol):
     ) -> RemotePage: ...
 
 
+def prefer_display_name(current: str | None, incoming: str | None) -> str | None:
+    """Keep the most useful non-secret display name without downgrading it."""
+    existing = (current or "").strip()
+    candidate = (incoming or "").strip()
+    if not candidate:
+        return existing or None
+    if existing and "***" not in existing and "***" in candidate:
+        return existing
+    return candidate[:160]
+
+
+def can_manually_correct_message_origin(message: Any) -> bool:
+    """Allow review only for unresolved, low-confidence seller observations."""
+    return bool(
+        getattr(message, "sender_role", None) == "seller"
+        and not bool(getattr(message, "is_recalled", False))
+        and getattr(message, "origin_confidence", None) != "high"
+        and getattr(message, "reconciliation_status", None) in {"ambiguous", "unmatched"}
+    )
+
+
 @dataclass(frozen=True)
 class ConversationSyncSettings:
     page_size: int = 50
     max_pages: int = 20
     overlap_seconds: int = 300
     reconciliation_window_seconds: int = 120
+    automatic_reply_match_window_seconds: int = AUTO_REPLY_MATCH_WINDOW_SECONDS
     lock_seconds: int = 180
 
     @classmethod
@@ -350,6 +381,10 @@ class ConversationSyncService:
                         account_id=self.account_id,
                         platform_conversation_id=remote.platform_conversation_id,
                         counterparty_id=remote.counterparty_id,
+                        counterparty_name=remote.counterparty_name,
+                        item_id=remote.item_id,
+                        item_title=remote.item_title,
+                        last_message_preview=remote.last_message_preview,
                         remote_updated_at=remote.remote_updated_at,
                         last_message_at=remote.last_message_at,
                         needs_message_sync=True,
@@ -358,12 +393,23 @@ class ConversationSyncService:
                     counters.inserted += 1
                     counters.event("conversation_inserted")
                 else:
+                    merged_name = prefer_display_name(
+                        row.counterparty_name, remote.counterparty_name
+                    )
                     changed = (
                         row.remote_updated_at != remote.remote_updated_at
                         or row.counterparty_id != remote.counterparty_id
+                        or row.counterparty_name != merged_name
+                        or row.item_id != remote.item_id
+                        or row.item_title != remote.item_title
+                        or row.last_message_preview != remote.last_message_preview
                         or row.last_message_at != remote.last_message_at
                     )
                     row.counterparty_id = remote.counterparty_id
+                    row.counterparty_name = merged_name
+                    row.item_id = remote.item_id
+                    row.item_title = remote.item_title
+                    row.last_message_preview = remote.last_message_preview
                     row.remote_updated_at = remote.remote_updated_at
                     row.last_message_at = remote.last_message_at
                     row.needs_message_sync = row.needs_message_sync or changed
@@ -430,6 +476,10 @@ class ConversationSyncService:
                 if cutoff and remote.created_at < cutoff:
                     stop = True
                     continue
+                if remote.sender_role == "buyer":
+                    conversation.counterparty_name = prefer_display_name(
+                        conversation.counterparty_name, remote.sender_name
+                    )
                 await self._upsert_message(conversation, remote, counters)
                 if newest_seen is None or remote.created_at > newest_seen:
                     newest_seen = remote.created_at
@@ -564,7 +614,10 @@ class ConversationSyncService:
                         client_message_id=remote.client_message_id,
                         content_normalized_hash=message.content_normalized_hash,
                         candidate_count=len(composite_candidates),
-                        safe_evidence_json={"window_seconds": self.settings.reconciliation_window_seconds},
+                        safe_evidence_json={
+                            "automatic_reply_window_seconds": self.settings.automatic_reply_match_window_seconds,
+                            "draft_send_window_seconds": self.settings.reconciliation_window_seconds,
+                        },
                     )
                 )
                 return
@@ -638,8 +691,33 @@ class ConversationSyncService:
     async def _automatic_dispatch_candidates(
         self, remote: RemoteMessage
     ) -> list[ConversationMessageProvenance]:
-        start = remote.created_at - timedelta(seconds=self.settings.reconciliation_window_seconds)
-        end = remote.created_at + timedelta(seconds=self.settings.reconciliation_window_seconds)
+        window = self.settings.automatic_reply_match_window_seconds
+        start = remote.created_at - timedelta(seconds=window)
+        end = remote.created_at + timedelta(seconds=window)
+        # Deployments that predate canonical provenance may still have a
+        # successful automatic-reply log. Backfill only exact-content records
+        # inside the same strict ten-second window; the operation is idempotent.
+        logs = list(
+            (
+                await self.session.execute(
+                    select(XYAutoReplyMessageLog).where(
+                        XYAutoReplyMessageLog.owner_id == self.platform_user_id,
+                        XYAutoReplyMessageLog.account_id == self.account_id,
+                        XYAutoReplyMessageLog.chat_id == remote.platform_conversation_id,
+                        XYAutoReplyMessageLog.send_status == "success",
+                        XYAutoReplyMessageLog.created_at >= start,
+                        XYAutoReplyMessageLog.created_at <= end,
+                    )
+                )
+            ).scalars().all()
+        )
+        expected_hash = normalized_content_hash(remote.content)
+        for log in logs:
+            for content in automatic_reply_text_segments(log):
+                if normalized_content_hash(content) == expected_hash:
+                    await record_automatic_dispatch_evidence(self.session, log)
+                    break
+        await self.session.flush()
         rows = (
             await self.session.execute(
                 select(ConversationMessageProvenance).where(
@@ -777,6 +855,76 @@ async def record_human_dispatch_evidence(
     session.add(row)
     await session.flush()
     return row
+
+
+def automatic_reply_text_segments(record: XYAutoReplyMessageLog) -> tuple[str, ...]:
+    segments = tuple(
+        str(item.get("content") or "").strip()
+        for item in (record.reply_segments or ())
+        if isinstance(item, dict)
+        and item.get("mode") == "text"
+        and str(item.get("content") or "").strip()
+    )
+    if segments:
+        return segments
+    fallback = str(record.reply_text or "").strip()
+    return (fallback,) if fallback else ()
+
+
+async def record_automatic_dispatch_evidence(
+    session: AsyncSession,
+    record: XYAutoReplyMessageLog,
+) -> tuple[ConversationMessageProvenance, ...]:
+    """Persist exact, safe provenance for one successful automatic reply log."""
+    if (
+        record.send_status != "success"
+        or not record.owner_id
+        or not record.account_id
+        or not record.chat_id
+    ):
+        return ()
+    source_type = (
+        "agent_ai_dispatch"
+        if record.reply_strategy == "ai"
+        else "rule_template_dispatch"
+    )
+    output: list[ConversationMessageProvenance] = []
+    for index, content in enumerate(automatic_reply_text_segments(record)):
+        event_id = f"auto-reply-log:{record.id}:{index}"
+        existing = (
+            await session.execute(
+                select(ConversationMessageProvenance).where(
+                    ConversationMessageProvenance.event_id == event_id
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            output.append(existing)
+            continue
+        row = ConversationMessageProvenance(
+            event_id=event_id,
+            platform_user_id=record.owner_id,
+            account_id=record.account_id,
+            platform_conversation_id=record.chat_id,
+            event_type="local_automatic_dispatch_recorded",
+            source_type=source_type,
+            match_method="content_time_window",
+            match_confidence="medium",
+            content_normalized_hash=normalized_content_hash(content),
+            safe_evidence_json={
+                "auto_reply_log_id": record.id,
+                "reply_strategy": record.reply_strategy,
+                "segment_index": index,
+                "match_window_seconds": AUTO_REPLY_MATCH_WINDOW_SECONDS,
+            },
+            # The matching contract is based on the automatic-reply record
+            # time, not the later provenance-backfill time.
+            created_at=record.created_at,
+        )
+        session.add(row)
+        output.append(row)
+    await session.flush()
+    return tuple(output)
 
 
 async def record_remote_incoming_observation(

@@ -21,11 +21,11 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    <div className="border-b border-slate-200/70 py-2.5 last:border-0 dark:border-slate-800">
-      <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+    <div className="grid grid-cols-[minmax(120px,.34fr)_minmax(0,1fr)] items-baseline gap-4 border-b border-slate-200/70 py-3 last:border-0 dark:border-slate-800">
+      <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">
         {label}
       </dt>
-      <dd className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-slate-900 dark:text-slate-100">
+      <dd className="whitespace-pre-wrap break-words text-[15px] font-semibold leading-6 text-slate-950 dark:text-slate-50">
         {children}
       </dd>
     </div>
@@ -41,7 +41,7 @@ function Rows({
     ([, value]) => value !== null && value !== undefined && value !== "",
   );
   return rows.length ? (
-    <dl className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 dark:border-slate-800 dark:bg-slate-900/50">
+    <dl className="border-y border-slate-200/80 dark:border-slate-800">
       {rows.map(([label, value]) => (
         <Field key={label} label={label}>
           {value}
@@ -193,6 +193,25 @@ function EnvironmentDetail({ detail }: { detail: DebugStepDetail }) {
             ["价格策略", detail.pricing_status],
           ]}
         />
+      </Section>
+      <Section title="实际注入的商品回复策略">
+        <Rows
+          values={[
+            ["Business Prompt", detail.business_prompt],
+            ["公开销售策略", detail.sales_policy_public ? <SafeJsonViewer label="公开销售策略" value={detail.sales_policy_public} /> : null],
+            ["已审核策略数", detail.selected_reply_policies?.length],
+          ]}
+        />
+        {detail.selected_reply_policies?.length ? (
+          <div className="mt-3 divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+            {detail.selected_reply_policies.map((policy) => (
+              <div key={`${policy.policy_id}:${policy.version}`} className="grid grid-cols-[minmax(120px,.34fr)_minmax(0,1fr)] gap-4 py-3">
+                <span className="text-xs font-medium text-slate-500">策略 #{policy.policy_id} · v{policy.version}</span>
+                <div className="min-w-0"><p className="whitespace-pre-wrap text-[15px] font-semibold leading-6 text-slate-950 dark:text-slate-50">{policy.instructions}</p>{policy.safety_constraints.length ? <p className="mt-1 text-xs leading-5 text-slate-500">{policy.safety_constraints.join(" · ")}</p> : null}</div>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </Section>
     </>
   );

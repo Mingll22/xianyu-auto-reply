@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 
 from app.api.routes._exports import api_router
 from common.services.conversation_sync import (
     RemoteMessage,
+    can_manually_correct_message_origin,
     default_remote_origin,
     normalize_message_content,
     normalized_content_hash,
@@ -15,11 +17,13 @@ from common.services.conversation_sync import (
 from common.services.reply_policy_mining import (
     ExtractedCandidate,
     candidate_dedup_key,
+    decode_candidate_rows,
     human_edit_delta,
     infer_policy_intent,
     is_safe_policy_sample,
     substantial_human_edit,
 )
+from common.services.reply_policy_mining import ReplyPolicyError
 
 
 def message(**overrides) -> RemoteMessage:
@@ -59,6 +63,28 @@ def test_unknown_seller_is_never_forced_to_human():
     assert missing_id["reply_type"] == "unknown"
 
 
+def test_manual_origin_review_is_limited_to_unresolved_low_confidence_seller_messages():
+    unresolved = SimpleNamespace(
+        sender_role="seller",
+        is_recalled=False,
+        origin_confidence="low",
+        reconciliation_status="unmatched",
+    )
+    assert can_manually_correct_message_origin(unresolved)
+    assert not can_manually_correct_message_origin(
+        SimpleNamespace(**{**vars(unresolved), "sender_role": "buyer"})
+    )
+    assert not can_manually_correct_message_origin(
+        SimpleNamespace(**{**vars(unresolved), "is_recalled": True})
+    )
+    assert not can_manually_correct_message_origin(
+        SimpleNamespace(**{**vars(unresolved), "origin_confidence": "high"})
+    )
+    assert not can_manually_correct_message_origin(
+        SimpleNamespace(**{**vars(unresolved), "reconciliation_status": "manually_corrected"})
+    )
+
+
 def test_human_edit_and_policy_safety_boundaries():
     assert not substantial_human_edit("您好，可以发货。", "您好，可以发货！")
     assert substantial_human_edit("您好，可以发货。", "需要先核实现货，确认后我再回复您。")
@@ -66,6 +92,7 @@ def test_human_edit_and_policy_safety_boundaries():
     assert not is_safe_policy_sample("供应商成本价和 token 都在这里")
     assert is_safe_policy_sample("遇到库存问题先调用商品工具，再确认回复")
     assert infer_policy_intent("这件商品多少钱，可以优惠吗") == "price"
+    assert infer_policy_intent("买家发起降价询问，需要按议价策略回复") == "price"
 
 
 def test_candidate_dedup_is_structural_and_deterministic():
@@ -86,6 +113,23 @@ def test_candidate_dedup_is_structural_and_deterministic():
     assert candidate_dedup_key(candidate) != candidate_dedup_key(changed)
 
 
+def test_candidate_decoder_accepts_safe_provider_format_variants():
+    row = {"candidate_type": "reply_guideline", "source_message_ids": [1]}
+    assert decode_candidate_rows(f"```json\n{[row]!r}\n```".replace("'", '"')) == [row]
+    assert decode_candidate_rows(f"提炼结果如下：\n{[row]!r}".replace("'", '"')) == [row]
+    assert decode_candidate_rows('{"candidates": [' + str(row).replace("'", '"') + "]}") == [row]
+    assert decode_candidate_rows(str(row).replace("'", '"')) == [row]
+
+
+def test_candidate_decoder_rejects_non_candidate_objects():
+    try:
+        decode_candidate_rows('{"status":"ok"}')
+    except ReplyPolicyError as exc:
+        assert exc.code == "POLICY_EXTRACTION_RESPONSE_INVALID"
+    else:
+        raise AssertionError("non-candidate object must fail closed")
+
+
 def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     app = FastAPI()
     app.include_router(api_router, prefix="/api/v1")
@@ -93,5 +137,6 @@ def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     assert "/api/v1/admin/agent/conversation-sync/conversations/sync" in paths
     assert "/api/v1/admin/agent/conversation-sync/messages/sync" in paths
     assert "/api/v1/admin/agent/reply-policies/candidates/{candidate_id}/approve" in paths
+    assert "/api/v1/admin/agent/reply-policies/policies/{policy_id}/revise" in paths
     relevant = "\n".join(path for path in paths if "conversation-sync" in path or "reply-policies" in path)
     assert "/send" not in relevant

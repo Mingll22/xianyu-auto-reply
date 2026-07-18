@@ -1142,6 +1142,10 @@ class AutoReplyService:
                         cookie_id=self.cookie_id, chat_id=chat_id, buyer_id=send_user_id,
                         item_id=item_id, source_message_id=source_message_id, content=send_message,
                     )
+                    # Publish the observation before waiting on the per-chat
+                    # Agent lock, so an in-flight Run can insert it into its
+                    # next Provider call instead of losing the turn.
+                    await session.commit()
                 if config.enabled and config.trigger_mode == "incoming_draft":
                     result = await runtime.generate(
                         platform_user_id=account.owner_id, resolved_config=config,

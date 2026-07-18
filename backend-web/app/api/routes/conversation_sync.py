@@ -23,7 +23,11 @@ from common.models import (
     User,
     XYAccount,
 )
-from common.services.conversation_sync import ConversationSyncError, ConversationSyncService
+from common.services.conversation_sync import (
+    ConversationSyncError,
+    ConversationSyncService,
+    can_manually_correct_message_origin,
+)
 from common.core.config import get_settings
 
 
@@ -292,6 +296,10 @@ async def conversations(
                 "id": row.id,
                 "account_id": row.account_id,
                 "platform_conversation_id": row.platform_conversation_id,
+                "counterparty_name": row.counterparty_name,
+                "item_id": row.item_id,
+                "item_title": row.item_title,
+                "last_message_preview": row.last_message_preview,
                 "status": row.status,
                 "needs_message_sync": row.needs_message_sync,
                 "remote_updated_at": row.remote_updated_at,
@@ -438,6 +446,18 @@ async def correct_origin(
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail={"code": "CANONICAL_MESSAGE_NOT_FOUND"})
+    if not can_manually_correct_message_origin(row):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "CANONICAL_MESSAGE_ORIGIN_NOT_REVIEWABLE"},
+        )
+    previous_origin = {
+        "content_origin": row.content_origin,
+        "dispatch_origin": row.dispatch_origin,
+        "reply_type": row.reply_type,
+        "origin_confidence": row.origin_confidence,
+        "reconciliation_status": row.reconciliation_status,
+    }
     row.content_origin = payload.content_origin
     row.dispatch_origin = payload.dispatch_origin
     row.reply_type = payload.reply_type
@@ -455,7 +475,17 @@ async def correct_origin(
         match_confidence="high",
         platform_message_id=row.platform_message_id,
         content_normalized_hash=row.content_normalized_hash,
-        safe_evidence_json={"note": payload.note},
+        safe_evidence_json={
+            "note": payload.note,
+            "previous_origin": previous_origin,
+            "corrected_origin": {
+                "content_origin": payload.content_origin,
+                "dispatch_origin": payload.dispatch_origin,
+                "reply_type": payload.reply_type,
+                "origin_confidence": "high",
+                "reconciliation_status": "manually_corrected",
+            },
+        },
         corrected_by=current.id,
     )
     session.add(event)

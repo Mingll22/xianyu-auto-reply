@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Products{% endblock %}
+{% block topbar_title %}商品库{% endblock %}
+{% block content %}
+<script id="products-page-config" type="application/json">{{ initial_query | tojson }}</script>
+<section class="screen-layout products-layout" data-products-root data-default-category-re="{{ default_category_re or '' }}">
+  <article class="list-panel products-panel products-panel--flat products-board">
+    <form class="mini-toolbar products-toolbar" data-products-filters>
+      <button class="ghost-button" type="button" data-open-category-panel>分类树</button>
+      <div class="toolbar-stat" data-products-summary>全部商品 · 商品 - · 当前 -</div>
+      <input type="search" name="q" placeholder="搜索商品名称 / 编号" data-product-search>
+      <button class="ghost-button" type="submit" data-filter-submit>查询</button>
+      <select name="limit" data-limit-select>
+        <option value="50">50 / 页</option>
+        <option value="100">100 / 页</option>
+        <option value="200">200 / 页</option>
+      </select>
+      <label class="filter-pill">
+        <input type="checkbox" name="only_in_stock" data-only-in-stock>
+        <span>仅有库存</span>
+      </label>
+      <label class="filter-pill">
+        <input type="checkbox" name="only_updated" data-only-updated>
+        <span>只看更新</span>
+      </label>
+      <div class="toolbar-menu" data-export-dropdown>
+        <button class="ghost-button toolbar-menu-trigger" type="button" data-export-trigger aria-haspopup="menu" aria-expanded="false">导出 ▾</button>
+        <div class="toolbar-menu-popover" data-export-menu hidden></div>
+      </div>
+    </form>
+
+    <div class="table-scroll product-table-scroll" id="products-table-region">
+      <div class="product-table-wrap">
+        <table class="data-table product-table">
+          <colgroup>
+            <col class="col-code">
+            <col class="col-name">
+            <col class="col-category">
+            <col class="col-unit">
+            <col class="col-qty">
+            <col class="col-price">
+            <col class="col-min-price">
+            <col class="col-cost">
+            <col class="col-margin">
+            <col class="col-time">
+            <col class="col-action">
+          </colgroup>
+          <thead>
+            <tr class="product-row product-row-head">
+              <th class="cell cell-code">商品编号</th>
+              <th class="cell cell-name">商品名称</th>
+              <th class="cell cell-category">分类</th>
+              <th class="cell cell-unit">单位</th>
+              <th class="cell cell-qty">数量</th>
+              <th class="cell cell-price">{{ price_display.label or field_labels.get("preprice", "批发价格") }}</th>
+              <th class="cell cell-min-price">{{ field_labels.get("preprice2", "最低卖价") }}</th>
+              <th class="cell cell-cost">成本</th>
+              <th class="cell cell-margin">毛利率</th>
+              <th class="cell cell-time">更新时间</th>
+              <th class="cell cell-action">详情</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="product-row">
+              <td colspan="11"><div class="loading-block compact">正在加载商品…</div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="pagination-bar" id="products-pagination"></div>
+  </article>
+
+  <div class="category-panel-backdrop" data-category-backdrop hidden></div>
+  <aside class="category-panel" data-category-panel hidden aria-hidden="true">
+    <div class="category-panel-head">
+      <div>
+        <h3>分类树</h3>
+        <p data-category-scope>范围：{{ default_category_re or "全部分类" }}</p>
+      </div>
+      <button class="drawer-close" type="button" data-close-category-panel aria-label="关闭分类树">×</button>
+    </div>
+    <div class="category-panel-tools">
+      <input type="search" placeholder="搜索分类名" data-category-search>
+      <div class="panel-mini" data-category-summary>未选择</div>
+    </div>
+    <div class="tree-scroll" id="category-tree-region">
+      <div class="loading-block">正在加载分类…</div>
+    </div>
+  </aside>
+</section>
+{% endblock %}

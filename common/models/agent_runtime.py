@@ -19,6 +19,7 @@ class AgentConversation(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     fixture_namespace: Mapped[str | None] = mapped_column(String(128), index=True)
     platform_user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    source_canonical_conversation_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     history_watermark: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

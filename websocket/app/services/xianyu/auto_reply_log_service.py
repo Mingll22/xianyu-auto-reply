@@ -18,11 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.retry import with_db_retry
 from common.db.session import async_session_maker
 from common.models.auto_reply_message_log import XYAutoReplyMessageLog
-from common.models.conversation_sync import ConversationMessageProvenance
 from common.models.user import User
 from common.models.xy_account import XYAccount
 from common.models.xy_catalog_item import XYCatalogItem
-from common.services.conversation_sync import normalized_content_hash
+from common.services.conversation_sync import record_automatic_dispatch_evidence
 
 
 class AutoReplyLogService:
@@ -125,43 +124,8 @@ class AutoReplyLogService:
     async def _record_dispatch_provenance(self, session: AsyncSession, log_id: int) -> None:
         """Record safe, idempotent evidence for an already successful automatic dispatch."""
         record = await session.get(XYAutoReplyMessageLog, log_id)
-        if not record or not record.owner_id or not record.chat_id:
-            return
-        source_type = "agent_ai_dispatch" if record.reply_strategy == "ai" else "rule_template_dispatch"
-        segments = [
-            str(item.get("content") or "").strip()
-            for item in (record.reply_segments or [])
-            if isinstance(item, dict) and item.get("mode") == "text" and str(item.get("content") or "").strip()
-        ]
-        if not segments and record.reply_text:
-            segments = [record.reply_text.strip()]
-        for index, content in enumerate(segments):
-            event_id = f"auto-reply-log:{record.id}:{index}"
-            exists = await session.scalar(
-                select(ConversationMessageProvenance.id).where(
-                    ConversationMessageProvenance.event_id == event_id
-                )
-            )
-            if exists:
-                continue
-            session.add(
-                ConversationMessageProvenance(
-                    event_id=event_id,
-                    platform_user_id=record.owner_id,
-                    account_id=record.account_id,
-                    platform_conversation_id=record.chat_id,
-                    event_type="local_automatic_dispatch_recorded",
-                    source_type=source_type,
-                    match_method="content_time_window",
-                    match_confidence="medium",
-                    content_normalized_hash=normalized_content_hash(content),
-                    safe_evidence_json={
-                        "auto_reply_log_id": record.id,
-                        "reply_strategy": record.reply_strategy,
-                        "segment_index": index,
-                    },
-                )
-            )
+        if record:
+            await record_automatic_dispatch_evidence(session, record)
 
     async def safe_update_send_status(
         self, log_id: int, send_status: str, send_fail_reason: str | None = None

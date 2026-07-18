@@ -85,13 +85,14 @@ def test_product_grounding_projects_only_safe_fields():
     query, matches = _safe_product_grounding({
         "query": "Clash V3", "products": [{
             "product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson",
-            "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "image_available": True,
+            "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown",
+            "stock_quantity": 5, "unit": "件", "image_available": True,
             "reference_price": 2390, "reported_quantity": 5,
             "raw_json": {"secret": 1}, "cost": 1, "barcode": "private",
         }],
     })
     assert query == "Clash V3"
-    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "image_available": True, "updated_at": None, "specification": None}]
+    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "stock_quantity": 5, "unit": "件", "image_available": True, "updated_at": None, "specification": None}]
 
 
 def test_history_product_grounding_drops_price_derived_title_without_dropping_model_digits():

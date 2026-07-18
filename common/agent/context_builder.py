@@ -26,6 +26,7 @@ class ContextHistoryMessage:
     source: str
     external_message_id: str | None = None
     reply_group_id: str | None = None
+    origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class CanonicalPromptMessage:
     origin: str
     text: str
     remote_created_at: datetime
+    external_message_id: str | None = None
 
     def prompt_content(self) -> str:
         return json.dumps(
@@ -158,6 +160,7 @@ async def load_canonical_history(
                 origin=row.content_origin,
                 text=row.content,
                 remote_created_at=row.remote_created_at,
+                external_message_id=row.platform_message_id,
             )
         )
         used += cost
@@ -184,6 +187,7 @@ async def load_canonical_history(
                     origin=row.content_origin,
                     text=row.content,
                     remote_created_at=row.remote_created_at,
+                    external_message_id=row.platform_message_id,
                 )
             )
             used += cost
@@ -315,6 +319,12 @@ def _history_dedup_key(message: ContextHistoryMessage) -> str:
     return "hash:" + hashlib.sha256(material.encode()).hexdigest()
 
 
+def _history_seconds_apart(left: datetime, right: datetime) -> float:
+    left_utc = left.astimezone(timezone.utc) if left.tzinfo else left.replace(tzinfo=timezone.utc)
+    right_utc = right.astimezone(timezone.utc) if right.tzinfo else right.replace(tzinfo=timezone.utc)
+    return abs((left_utc - right_utc).total_seconds())
+
+
 def _merge_reply_groups(messages: list[ContextHistoryMessage]) -> tuple[list[ContextHistoryMessage], int]:
     output: list[ContextHistoryMessage] = []
     positions: dict[str, int] = {}
@@ -339,6 +349,7 @@ def _merge_reply_groups(messages: list[ContextHistoryMessage]) -> tuple[list[Con
             owner_id=current.owner_id, role=current.role, content="；".join(parts),
             sent_at=max(current.sent_at, message.sent_at), source=current.source,
             external_message_id=current.external_message_id, reply_group_id=group_id,
+            origin=current.origin,
         )
     return output, len(groups)
 
@@ -360,7 +371,18 @@ def merge_context_history(
     accepted_external: list[ContextHistoryMessage] = []
     deduplicated = 0
     for message in external:
-        if _history_dedup_key(message) in session_by_key or (message.reply_group_id and message.reply_group_id in session_group_ids):
+        same_content_nearby = any(
+            candidate.role == message.role
+            and _normalized_message_content(candidate.content).casefold()
+            == _normalized_message_content(message.content).casefold()
+            and _history_seconds_apart(candidate.sent_at, message.sent_at) <= 10
+            for candidate in session_history
+        )
+        if (
+            _history_dedup_key(message) in session_by_key
+            or (message.reply_group_id and message.reply_group_id in session_group_ids)
+            or same_content_nearby
+        ):
             deduplicated += 1
             continue
         accepted_external.append(message)

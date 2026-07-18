@@ -1,7 +1,7 @@
 """商品情报 DTO 分层。
 
-上游响应只在 adapter 内以 ``dict`` 短暂存在；本模块不定义任何价格、成本、
-库存数字或 URL 字段，避免一个 DTO 被同时用于上游解析、模型上下文和 Debug。
+上游响应只在 adapter 内以 ``dict`` 短暂存在。库存数量与单位是可配置的
+对客商品事实；批发价仍只作为定价引擎输入，不能冒充最终销售价。
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class ProductSearchInput(StrictModel):
 
 
 class InternalProductFacts(StrictModel):
-    """Server-internal non-commercial facts parsed from a raw upstream row."""
+    """Server-internal mapped product facts parsed from a raw upstream row."""
 
     product_id: str = Field(min_length=1, max_length=64, validation_alias=AliasChoices("product_id", "id"))
     title: str = Field(min_length=1, max_length=500)
@@ -71,6 +71,8 @@ class InternalProductFacts(StrictModel):
     description: str | None = Field(default=None, max_length=1000)
     image_available: bool = False
     availability_state: str = Field(default="unknown", pattern="^(in_stock|out_of_stock|recorded|unknown)$")
+    stock_quantity: float | None = Field(default=None, ge=0)
+    unit: str | None = Field(default=None, max_length=40)
     updated_at: str | None = Field(default=None, max_length=100)
 
     @property
@@ -90,7 +92,9 @@ class ModelSafeProduct(StrictModel):
     category_path: str | None = Field(default=None, description="从 matched_category_path_compact 派生的完整分类路径")
     primary_category: str | None = Field(default=None, description="完整分类路径的一级分类")
     secondary_category: str | None = Field(default=None, description="完整分类路径的二级分类")
-    availability_state: str = Field(default="unknown", description="安全可用性状态，不包含库存数量")
+    availability_state: str = Field(default="unknown", description="根据已映射库存事实派生的可用性状态")
+    stock_quantity: float | None = Field(default=None, ge=0, description="当前数据源映射的库存数量")
+    unit: str | None = Field(default=None, max_length=40, description="库存单位")
     image_available: bool = Field(default=False, description="是否存在可用图片，不返回图片 URL")
     updated_at: str | None = Field(default=None, description="商品事实最近更新时间")
 
@@ -116,7 +120,7 @@ class ModelSafeCategoryPage(StrictModel):
 
 
 class ModelSafeProductSearchPage(StrictModel):
-    items: list[ModelSafeProduct] = Field(max_length=10, description="安全商品候选，不含价格、成本和库存数字")
+    items: list[ModelSafeProduct] = Field(max_length=10, description="商品候选，可包含已启用映射的库存数量；不包含批发成本")
     next_cursor: str | None = Field(default=None, description="下一页安全游标")
     total_relation: str = Field(description="返回数量与完整结果集的关系")
 

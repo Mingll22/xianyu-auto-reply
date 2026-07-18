@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.agent.policies import (
     SAFETY_REGISTRY_VERSION,
     default_safety_policy_rules,
+    public_sales_policy_snapshot,
+    render_public_sales_policy_prompt,
     safety_policy_hash,
     upgrade_safety_policy_rules,
 )
@@ -28,7 +30,7 @@ from common.agent.prompts import (
     build_effective_system_prompt,
     effective_prompt_hash,
 )
-from common.models import AgentProviderCredential, AgentUserSettings, User, UserStatus
+from common.models import AgentProviderCredential, AgentUserSettings, PricingPolicySettings, User, UserStatus
 from common.models.agent_policy import AgentSafetyPolicy
 
 
@@ -93,6 +95,10 @@ class ResolvedAgentConfig:
     safety_policy_version: int
     safety_policy_hash: str
     safety_rules: tuple[dict[str, Any], ...] = field(repr=False)
+    sales_policy_version: int
+    sales_policy_hash: str
+    public_sales_policy: dict[str, Any] = field(repr=False)
+    dynamic_sales_prompt: str = field(repr=False)
     product_intelligence_enabled: bool
     product_intelligence_base_url: str
     product_timeout_seconds: int
@@ -184,8 +190,22 @@ class AgentUserConfigResolver:
         )
         safety_version = int(safety_row.version) if safety_row else 0
         safety_digest = safety_policy_hash(safety_rules)
-        prompt = build_effective_system_prompt(settings.business_prompt, safety_rules)
-        prompt_hash = effective_prompt_hash(settings.business_prompt, safety_rules)
+        sales_row = (await self.session.execute(
+            select(PricingPolicySettings).where(PricingPolicySettings.platform_user_id == platform_user_id)
+        )).scalar_one_or_none()
+        public_sales = public_sales_policy_snapshot(sales_row) if sales_row else public_sales_policy_snapshot({
+            "version": 0,
+            "shipping_policy": "unconfirmed",
+            "shipping_bearer": "unconfirmed",
+            "dispatch_policy": "unconfirmed",
+            "after_sales_policy": "manual_confirmation",
+            "return_policy": "manual_confirmation",
+        })
+        sales_version = int(public_sales.get("version") or 0)
+        sales_digest = hashlib.sha256(json.dumps(public_sales, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        dynamic_sales_prompt = render_public_sales_policy_prompt(public_sales)
+        prompt = build_effective_system_prompt(settings.business_prompt, safety_rules, public_sales)
+        prompt_hash = effective_prompt_hash(settings.business_prompt, safety_rules, public_sales)
         normalized = {
             "user": platform_user_id,
             "settings": settings.id,
@@ -201,6 +221,8 @@ class AgentUserConfigResolver:
             "safety_policy_version": safety_version,
             "safety_registry_version": SAFETY_REGISTRY_VERSION,
             "safety_policy_hash": safety_digest,
+            "sales_policy_version": sales_version,
+            "sales_policy_hash": sales_digest,
             "product_enabled": bool(settings.product_intelligence_enabled),
             "product_url": settings.product_intelligence_base_url,
             "product_timeout": int(settings.product_timeout_seconds),
@@ -231,6 +253,10 @@ class AgentUserConfigResolver:
             safety_policy_version=safety_version,
             safety_policy_hash=safety_digest,
             safety_rules=tuple(dict(rule) for rule in safety_rules),
+            sales_policy_version=sales_version,
+            sales_policy_hash=sales_digest,
+            public_sales_policy=public_sales,
+            dynamic_sales_prompt=dynamic_sales_prompt,
             product_intelligence_enabled=bool(settings.product_intelligence_enabled),
             product_intelligence_base_url=settings.product_intelligence_base_url,
             product_timeout_seconds=min(max(int(settings.product_timeout_seconds), 1), 120),

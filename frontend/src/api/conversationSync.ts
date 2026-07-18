@@ -35,6 +35,10 @@ export interface CanonicalConversation {
   id: number
   account_id: string
   platform_conversation_id: string
+  counterparty_name?: string | null
+  item_id?: string | null
+  item_title?: string | null
+  last_message_preview?: string | null
   status: string
   needs_message_sync: boolean
   remote_updated_at?: string | null
@@ -139,3 +143,5 @@ export const rejectPolicyCandidate = (candidateId: number, note: string, oneTime
 export const listReviewedPolicies = (status?: string) =>
   get<{ items: ReviewedPolicy[] }>(`${POLICY}/policies?${query({ status })}`)
 export const disableReviewedPolicy = (policyId: number) => post<ReviewedPolicy>(`${POLICY}/policies/${policyId}/disable`, {})
+export const reviseReviewedPolicy = (policyId: number, instructions: string) =>
+  post<ReviewedPolicy>(`${POLICY}/policies/${policyId}/revise`, { instructions })

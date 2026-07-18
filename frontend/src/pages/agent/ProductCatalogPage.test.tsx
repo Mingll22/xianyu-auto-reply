@@ -15,7 +15,7 @@ describe('ProductCatalogPage safe native catalog surface', () => {
       '商品查询', '商品分类', '搜索分类', '搜索商品标题、品牌或型号',
       '仅有库存', '排序', '高级筛选', '上一页', '下一页',
     ]) expect(markup).toContain(label)
-    expect(markup).toContain('分类、搜索与 Agent 商品工具复用')
+    expect(markup).not.toContain('分类、搜索与 Agent 商品工具复用当前用户的活动数据源和安全映射')
     expect(markup).not.toContain('<iframe')
     expect(markup).not.toContain('<pre')
     expect(markup).not.toContain('成本价')

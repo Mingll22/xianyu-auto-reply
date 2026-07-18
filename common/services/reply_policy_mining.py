@@ -109,6 +109,35 @@ def candidate_dedup_key(candidate: ExtractedCandidate) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def decode_candidate_rows(content: str) -> list[Any]:
+    """Decode a bounded candidate payload without trusting provider formatting."""
+    text = str(content or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
+    decoder = json.JSONDecoder()
+    decoded: Any = None
+    for match in re.finditer(r"[\[{]", text):
+        try:
+            decoded, _ = decoder.raw_decode(text[match.start():])
+            break
+        except ValueError:
+            continue
+    if isinstance(decoded, list):
+        return decoded
+    if isinstance(decoded, dict):
+        candidates = decoded.get("candidates")
+        if isinstance(candidates, list):
+            return candidates
+        if "candidate_type" in decoded or "proposed_rule" in decoded:
+            return [decoded]
+    raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID")
+
+
+def _bounded_string_tuple(value: Any, *, limit: int, item_limit: int) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(item).strip()[:item_limit] for item in value[:limit] if str(item).strip())
+
+
 class LLMPolicyCandidateExtractor:
     model_version = "reply-policy-extractor-v1"
 
@@ -150,20 +179,17 @@ class LLMPolicyCandidateExtractor:
         content = result.message.get("content")
         if not isinstance(content, str):
             raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID")
-        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I)
-        try:
-            rows = json.loads(content)
-        except ValueError as exc:
-            raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID") from exc
-        if not isinstance(rows, list):
-            raise ReplyPolicyError("POLICY_EXTRACTION_RESPONSE_INVALID")
+        rows = decode_candidate_rows(content)
         allowed_ids = {sample.message_id for sample in samples}
         output: list[ExtractedCandidate] = []
         for row in rows[:20]:
             if not isinstance(row, dict):
                 continue
+            raw_source_ids = row.get("source_message_ids")
+            if not isinstance(raw_source_ids, list):
+                continue
             source_ids = tuple(
-                int(value) for value in row.get("source_message_ids", [])
+                int(value) for value in raw_source_ids
                 if isinstance(value, int) and value in allowed_ids
             )
             if not source_ids:
@@ -180,9 +206,11 @@ class LLMPolicyCandidateExtractor:
                     scope=row.get("scope") if isinstance(row.get("scope"), dict) else {},
                     proposed_rule=proposed_rule,
                     response_guideline=guideline,
-                    prohibited_behavior=tuple(str(v)[:300] for v in row.get("prohibited_behavior", [])[:20]),
-                    required_tools=tuple(str(v)[:80] for v in row.get("required_tools", [])[:10]),
-                    manual_review_conditions=tuple(str(v)[:300] for v in row.get("manual_review_conditions", [])[:20]),
+                    prohibited_behavior=_bounded_string_tuple(row.get("prohibited_behavior"), limit=20, item_limit=300),
+                    required_tools=_bounded_string_tuple(row.get("required_tools"), limit=10, item_limit=80),
+                    manual_review_conditions=_bounded_string_tuple(
+                        row.get("manual_review_conditions"), limit=20, item_limit=300
+                    ),
                     source_message_ids=source_ids,
                 )
             )
@@ -348,13 +376,26 @@ class ReplyPolicyMiningService:
             )
         ).scalar_one_or_none() or 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        resolved_scope = dict(scope if scope is not None else candidate.scope_json or {})
+        if not resolved_scope.get("intent"):
+            inferred_intent = infer_policy_intent(
+                " ".join(
+                    (
+                        str(candidate.intent or ""),
+                        str(candidate.proposed_rule or ""),
+                        str(candidate.response_guideline or ""),
+                    )
+                )
+            )
+            if inferred_intent != "general":
+                resolved_scope["intent"] = inferred_intent
         policy = ReviewedReplyPolicy(
             platform_user_id=self.platform_user_id,
             policy_key=policy_key,
             version=int(latest) + 1,
             status="published",
             priority=max(0, min(int(priority), 1000)),
-            scope_json=scope if scope is not None else candidate.scope_json,
+            scope_json=resolved_scope,
             conditions_json=candidate.trigger_conditions_json,
             instructions=(instructions or candidate.response_guideline).strip()[:4000],
             safety_constraints_json=[
@@ -428,6 +469,72 @@ class ReplyPolicyMiningService:
         self._audit("policy_disabled", policy=disabled, actor_user_id=actor_user_id, details={"version": disabled.version})
         return disabled
 
+    async def revise_policy(
+        self,
+        *,
+        policy_id: int,
+        actor_user_id: int,
+        instructions: str,
+        scope: dict[str, Any] | None = None,
+        priority: int | None = None,
+    ) -> ReviewedReplyPolicy:
+        current = (
+            await self.session.execute(
+                select(ReviewedReplyPolicy).where(
+                    ReviewedReplyPolicy.id == policy_id,
+                    ReviewedReplyPolicy.platform_user_id == self.platform_user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if current is None:
+            raise ReplyPolicyError("POLICY_NOT_FOUND")
+        if current.status != "published" or current.effective_until is not None:
+            raise ReplyPolicyError("POLICY_VERSION_NOT_CURRENT")
+        latest = (
+            await self.session.execute(
+                select(func.max(ReviewedReplyPolicy.version)).where(
+                    ReviewedReplyPolicy.platform_user_id == self.platform_user_id,
+                    ReviewedReplyPolicy.policy_key == current.policy_key,
+                )
+            )
+        ).scalar_one()
+        if int(latest or 0) != current.version:
+            raise ReplyPolicyError("POLICY_VERSION_NOT_CURRENT")
+        normalized = str(instructions or "").strip()
+        if not normalized:
+            raise ReplyPolicyError("POLICY_INSTRUCTIONS_REQUIRED")
+        resolved_scope = dict(current.scope_json if scope is None else scope)
+        if not resolved_scope.get("intent"):
+            inferred_intent = infer_policy_intent(normalized)
+            if inferred_intent != "general":
+                resolved_scope["intent"] = inferred_intent
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        revised = ReviewedReplyPolicy(
+            platform_user_id=self.platform_user_id,
+            policy_key=current.policy_key,
+            version=current.version + 1,
+            status="published",
+            priority=current.priority if priority is None else max(0, min(int(priority), 1000)),
+            scope_json=resolved_scope,
+            conditions_json=current.conditions_json,
+            instructions=normalized[:4000],
+            safety_constraints_json=current.safety_constraints_json,
+            effective_from=now,
+            source_candidate_id=current.source_candidate_id,
+            reviewed_by=actor_user_id,
+            reviewed_at=now,
+        )
+        current.effective_until = now
+        self.session.add(revised)
+        await self.session.flush()
+        self._audit(
+            "policy_revised",
+            policy=revised,
+            actor_user_id=actor_user_id,
+            details={"previous_policy_id": current.id, "version": revised.version},
+        )
+        return revised
+
     def _audit(
         self,
         event_type: str,
@@ -466,7 +573,7 @@ class ReplyPolicyMiningService:
 def infer_policy_intent(message: str) -> str:
     text = str(message or "")
     for intent, pattern in (
-        ("price", r"价格|多少钱|优惠|便宜"),
+        ("price", r"价格|多少钱|优惠|便宜|降价|议价|还价|砍价"),
         ("inventory", r"库存|现货|还有吗"),
         ("shipping", r"发货|快递|多久到|包邮"),
         ("after_sales", r"售后|退货|退款|质量"),

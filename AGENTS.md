@@ -11,6 +11,7 @@
 - `common/agent/` 是 Agent Runtime、提示词和工具契约；`common/services/product_intelligence_service.py` 只做上游适配。
 - `common/agent/product_tools.py` 是 Provider Schema、Runtime dispatcher 和 Debug 安全投影的唯一商品工具定义；`AgentToolGroup` / `AgentToolDefinition` 只管理服务端批准的工具组、映射和权限，不得在消费者侧另建硬编码工具表。
 - `ProductSourceRouter` 是三个 `product.*` 工具访问用户选中商品源的唯一出口；现有 Product Source 必须幂等映射为受管理工具组，只允许服务端批准的只读工具类型，禁止通用 HTTP Tool、任意代码、任意 Header secret 或任意写请求。
+- `services/inventory-reverse/` 是商品库存采集站的唯一代码维护位置；开发 Compose 使用 `inventory-reverse-data` / `inventory-reverse-exports` named volume 并对宿主开放 18080，禁止重新依赖、构建或挂载已退役的外部 `wang_shang_guan_jia_po` 仓库。
 - `ContextBuilder` 与 `xy_agent_execution_events` 共同提供可恢复的安全审计元数据；不得持久化完整 Prompt、reasoning_content、raw HTTP 或凭据。
 - `xy_canonical_conversations` / `xy_canonical_conversation_messages` 是在线会话历史、Agent Context 和人工策略提炼的统一消息事实；Agent Run、Draft、Send Attempt 只作为 provenance 关联，不得再作为第二条历史消息注入。远端事实与本地来源字段必须按字段权威合并，来源未知的卖家历史只能保持 `probable_human` / `external_unknown` 低置信度，不能自动升级为可信人工。
 - Agent Debug 是管理员显式触发的真实买家咨询模拟入口：即使 `enabled=false` 也可运行，但必须保持 `trigger_mode=manual`，不得创建 Draft 或进入任何发送路径。Agent 输出面向手机客服的自然中文纯文本；右侧轨迹只投影服务端持久化 Execution Events，并使用后端决定的安全错误码、retryable、处置建议与 correlation ID；不得展示模型思维链。

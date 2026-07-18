@@ -101,6 +101,49 @@ async def test_stale_price_source_creates_public_manual_review_quote() -> None:
     assert session.added[0].private_hard_floor_fen is None
 
 
+@pytest.mark.asyncio
+async def test_quote_applies_wholesale_markup_to_total_quantity() -> None:
+    policy = SimpleNamespace(
+        platform_user_id=2, version=3, enabled=True, currency="CNY",
+        pricing_basis_mode="cost_markup_v1", selected_cost_fields_json=["preprice"],
+        cost_aggregation_rule="max_positive", cost_mapping_name="protected_cost_candidates_v1",
+        minimum_profit_rate_bps=1_000, target_profit_rate_min_bps=2_000,
+        target_profit_rate_max_bps=3_000, initial_markup_bps=3_000,
+        counter_markup_bps=2_000, final_markup_bps=1_000,
+        min_absolute_profit_fen=5_000, shipping_cost_fen=0,
+        quote_ttl_seconds=900, price_freshness_seconds=86_400,
+        max_quantity=100, max_auto_negotiation_rounds=2,
+        below_floor_action="manual_review", invalid_price_action="manual_review",
+    )
+
+    class Result:
+        def __init__(self, value): self.value = value
+        def scalar_one_or_none(self): return self.value
+
+    class Session:
+        def __init__(self): self.select_values = [policy, None]; self.added = []
+        async def execute(self, statement):
+            return Result(self.select_values.pop(0)) if getattr(statement, "is_select", False) else Result(None)
+        def add(self, value): self.added.append(value)
+        async def flush(self): return None
+
+    now = datetime(2026, 7, 15, tzinfo=timezone.utc)
+    session = Session()
+    engine = PricingPolicyEngine(
+        session,
+        price_resolver=lambda **_kwargs: _async_value({"cost_basis_fen": 10_000, "freshness_at": now}),
+    )
+    quote = await engine.quote(
+        platform_user_id=2, conversation_id=7, debug_session_id="debug-1", run_id=11,
+        product_id="p-1", quantity=2, negotiation_stage="initial", buyer_offer_fen=None,
+        grounded_product_ids={"p-1"}, source=SimpleNamespace(id=9, enabled=True, version=8), now=now,
+    )
+
+    assert quote.approved_price_fen == 26_000
+    assert session.added[0].private_cost_fen == 20_000
+    assert session.added[0].quantity == 2
+
+
 async def _async_value(value):
     return value
 
@@ -126,17 +169,26 @@ def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
         validate_safety_policy_rules(tampered)
 
 
-def test_safety_registry_renders_every_enabled_rule_before_business_prompt() -> None:
+def test_prompt_composition_renders_business_safety_and_sales_in_four_blocks() -> None:
     rules = default_safety_policy_rules()
     disabled = next(rule for rule in rules if rule["code"] == "markdown_forbidden")
     disabled["enabled"] = False
     hard = next(rule for rule in rules if rule["code"] == "grounded_product_claims")
     hard["supplemental_model_instruction"] = "遇到缩写型号时先确认品牌。"
     dynamic = render_safety_policy_prompt(rules)
-    effective = build_effective_system_prompt("使用简洁语气。", rules)
+    effective = build_effective_system_prompt("使用简洁语气。", rules, {
+        "version": 4,
+        "shipping_policy": "free_shipping",
+        "shipping_bearer": "seller",
+        "dispatch_policy": "within_24h",
+        "after_sales_policy": "standard_support",
+        "return_policy": "quality_issue_only",
+    })
     assert "遇到缩写型号时先确认品牌" in dynamic
     assert "不得使用 Markdown" not in dynamic
-    assert effective.index(PLATFORM_BASE_PROMPT) < effective.index(dynamic) < effective.index("使用简洁语气")
+    assert effective.index(PLATFORM_BASE_PROMPT) < effective.index("使用简洁语气") < effective.index(dynamic) < effective.index("【销售策略动态注入】")
+    assert "包邮" in effective
+    assert "24小时内发货" in effective
 
 
 def test_duplicate_prompt_warning_exposes_readable_rule_and_exact_match() -> None:
@@ -347,6 +399,21 @@ def test_history_merge_hash_fallback_owner_isolation_and_truncation() -> None:
         merge_context_history(owner_id=2, external_history=[ContextHistoryMessage(3, "buyer", "x", now, "external")], session_history=[])
 
 
+def test_history_merge_exact_text_uses_inclusive_ten_second_window() -> None:
+    now = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
+    external = [
+        ContextHistoryMessage(2, "assistant", "已核实，可以发货", now, "canonical", external_message_id="remote-1"),
+        ContextHistoryMessage(2, "assistant", "超过窗口应保留", now, "canonical", external_message_id="remote-2"),
+    ]
+    session = [
+        ContextHistoryMessage(2, "assistant", " 已核实，可以发货 ", now + timedelta(seconds=10), "debug_session", external_message_id="debug-1"),
+        ContextHistoryMessage(2, "assistant", "超过窗口应保留", now + timedelta(seconds=11), "debug_session", external_message_id="debug-2"),
+    ]
+    result = merge_context_history(owner_id=2, external_history=external, session_history=session)
+    assert result.deduplicated_count == 1
+    assert [row.content.strip() for row in result.messages] == ["超过窗口应保留", "已核实，可以发货", "超过窗口应保留"]
+
+
 def test_cache_stable_prefix_hash_ignores_dynamic_history() -> None:
     prefix = ["platform-v1", "business-v3", "sales-v4", "safety-v2", "tools-v7"]
     assert stable_prefix_hash(prefix) == stable_prefix_hash(list(prefix))
@@ -394,6 +461,11 @@ def test_health_bucket_reports_cache_p95_and_tool_results() -> None:
     bucket = AgentObservabilityService._metric_bucket(start, end, providers, runs, tools)
     assert bucket.agent_success_rate == 0.5
     assert bucket.agent_p95_latency_ms == 900
+    assert bucket.provider_p95_latency_ms == 300
+    assert bucket.tool_p95_latency_ms == 60
+    assert bucket.agent_last_completed_at == end
+    assert bucket.provider_last_completed_at == end
+    assert bucket.tool_last_completed_at == end
     assert bucket.cache_rate == 0.4
     assert bucket.tool_result_count == 3
     assert bucket.tool_name_summary == {"product.search_products": 2}

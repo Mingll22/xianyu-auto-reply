@@ -15,6 +15,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -25,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models import AgentDebugFixture, AgentProductSource, AgentUserSettings
 from common.schemas.product_intelligence import (
+    AdminSafeProduct,
     AdminSafeProductPage,
     CategoryOut,
     InternalProductFacts,
@@ -38,6 +40,7 @@ SAFE_PRODUCT_FIELDS = frozenset({
     "product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id",
     "category_name", "category_path", "primary_category", "secondary_category", "specification", "description", "image_available",
     "availability_state", "updated_at", "stock_quantity", "unit",
+    "wholesale_price_yuan",
 })
 SAFE_CATEGORY_FIELDS = frozenset({
     "category_id", "name", "path", "parent_id", "level",
@@ -45,7 +48,10 @@ SAFE_CATEGORY_FIELDS = frozenset({
 })
 PROTECTED_PRICE_FIELDS = frozenset({"recprice", "costprice", "dprecprice", "preprice"})
 LEGACY_PROTECTED_PRICE_FIELDS = frozenset({"cost_price"})
-FORBIDDEN_FIELD_MARKERS = ("price", "cost", "profit", "margin", "supplier", "raw", "cookie", "token", "secret", "remark")
+FORBIDDEN_FIELD_MARKERS = (
+    "authorization", "cookie", "apikey", "accesstoken", "refreshtoken",
+    "secret", "rawjson",
+)
 INPUT_KEYS = frozenset({
     "query", "category_re", "brand", "usercode", "fullname", "category_id",
     "include_children", "only_in_stock", "only_updated", "updated_after", "sort",
@@ -556,6 +562,31 @@ class ProductSourceRouter:
             raise ProductSourceError("source_schema_invalid")
         return rows[0]
 
+    async def catalog_product(self, product_id: str) -> AdminSafeProduct:
+        """Owner-admin detail projection with stock and mapped wholesale price."""
+        raw, _, _ = await self._request("detail", {"product_id": product_id})
+        rows = await self._products_from("detail", raw, 1)
+        if not rows:
+            raise ProductSourceError("source_schema_invalid")
+        source = self.source or await self.resolve()
+        _, response_mappings = validate_source_mapping(
+            source.parameter_mapping_json,
+            source.response_mapping_json,
+        )
+        entries = _walk_path(raw, response_mappings["detail"]["items_path"])
+        entry = entries[0] if isinstance(entries, list) and entries else entries if isinstance(entries, dict) else None
+        if not isinstance(entry, dict):
+            raise ProductSourceError("source_schema_invalid")
+        protected = validate_protected_price_mapping(
+            getattr(source, "protected_price_mapping_json", {}) or {}
+        )
+        wholesale_path = protected.get("preprice", "")
+        wholesale = _admin_money(_walk_path(entry, wholesale_path)) if wholesale_path else None
+        return AdminSafeProduct.model_validate({
+            **rows[0].model_dump(),
+            "wholesale_price_yuan": wholesale,
+        })
+
     async def protected_price(self, product_id: str) -> dict[str, Any]:
         """Resolve only the server-side cost mapping; never return raw response."""
         source = self.source or await self.resolve()
@@ -586,8 +617,19 @@ class ProductSourceRouter:
         if set(protected_mapping) == LEGACY_PROTECTED_PRICE_FIELDS:
             # Legacy rows remain readable but cannot activate cost_markup_v1.
             raise ProductSourceError("pricing_policy_invalid")
-        raw_values = {field: walk(entry, protected_mapping.get(field, field)) for field in selected_fields}
-        freshness = walk(entry, response_mappings["detail"]["fields"].get("updated_at", ""))
+        # Upstream JSON prices are expressed in yuan and commonly arrive as
+        # numbers (for example ``850.0``). Convert them to canonical decimal
+        # text at the adapter boundary so the pricing engine never performs
+        # binary-float arithmetic or mistakes an integer yuan value for fen.
+        raw_values = {
+            field: _admin_money(walk(entry, protected_mapping.get(field, field)))
+            for field in selected_fields
+        }
+        # Quote freshness measures when the protected price was retrieved from
+        # the live owner-scoped source. The upstream product modification time
+        # describes catalog edits and can legitimately be months old even
+        # though this request just confirmed the current wholesale value.
+        freshness = datetime.now(timezone.utc)
         from common.agent.pricing import aggregate_cost_basis_fen
         return {"cost_basis_fen": aggregate_cost_basis_fen(raw_values, selected_fields), "freshness_at": freshness}
 
@@ -611,7 +653,7 @@ class ProductSourceRouter:
                 matched_category_path_compact=entry.get("matched_category_path_compact") or data.get("category_path"),
             )
             data["display_name"] = semantics.display_name
-            for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("updated_at", 100)):
+            for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("unit", 40), ("updated_at", 100)):
                 data[key] = _safe_text(data.get(key), limit=size)
             if not data.get("sku") and data.get("model_or_sku"):
                 data["sku"] = data["model_or_sku"]
@@ -625,7 +667,19 @@ class ProductSourceRouter:
             data["primary_category"] = semantics.primary_category
             data["secondary_category"] = semantics.secondary_category
             data["image_available"] = bool(data.get("image_available"))
-            data["availability_state"] = _availability(data.get("availability_state"))
+            raw_quantity = data.get("stock_quantity")
+            data["stock_quantity"] = (
+                float(raw_quantity)
+                if isinstance(raw_quantity, (int, float))
+                and not isinstance(raw_quantity, bool)
+                and raw_quantity >= 0
+                else None
+            )
+            data["availability_state"] = _availability(
+                data.get("availability_state")
+                if data.get("availability_state") is not None
+                else data.get("stock_quantity")
+            )
             try:
                 result.append(InternalProductFacts.model_validate({
                     key: value for key, value in data.items()

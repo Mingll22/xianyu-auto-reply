@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Logs{% endblock %}
+{% block topbar_title %}日志{% endblock %}
+{% block content %}
+<script id="logs-page-config" type="application/json">{{ initial_query | tojson }}</script>
+<section class="screen-layout logs-layout" data-logs-page>
+  <article class="panel list-panel">
+    <div class="panel-head">
+      <div>
+        <h3>请求日志</h3>
+        <p data-logs-summary>准备加载</p>
+      </div>
+      <div class="panel-actions">
+        <button class="ghost-button" type="button" data-logs-filter="all">全部</button>
+        <button class="ghost-button" type="button" data-logs-filter="failed">仅失败</button>
+      </div>
+    </div>
+    <div class="table-scroll" id="logs-table-region">
+      <div class="loading-block">正在加载日志…</div>
+    </div>
+    <div class="pagination-bar" id="logs-pagination"></div>
+  </article>
+</section>
+{% endblock %}

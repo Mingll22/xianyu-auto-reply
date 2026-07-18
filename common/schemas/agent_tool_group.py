@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class AgentToolDefinitionResponse(BaseModel):
@@ -24,11 +25,70 @@ class AgentToolDefinitionResponse(BaseModel):
     output_schema_json: dict = Field(default_factory=dict)
     model_visible_fields: list[str] = Field(default_factory=list)
     debug_visible_fields: list[str] = Field(default_factory=list)
+    field_mapping_json: dict = Field(default_factory=dict)
+    imported_from: str | None = None
     timeout_seconds: int
     enabled: bool
     version: int
     last_test_status: str | None
     last_tested_at: datetime | None
+
+
+class AgentToolDebugRequest(BaseModel):
+    """Owner-scoped arguments for a read-only managed tool probe."""
+
+    model_config = ConfigDict(extra="forbid")
+    arguments: dict[str, object] = Field(default_factory=dict)
+
+
+class AgentToolFieldUpdate(BaseModel):
+    """Only descriptions and allow-mapping flags are editable in the tree."""
+
+    model_config = ConfigDict(extra="forbid")
+    input_schema_json: dict = Field(default_factory=dict)
+    output_schema_json: dict = Field(default_factory=dict)
+    field_mapping_json: dict = Field(default_factory=dict)
+
+
+class OpenAPIImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=8, max_length=512)
+    mode: Literal["new", "append"] = "new"
+    source_id: int | None = None
+    selected_operation_ids: list[str] = Field(default_factory=list, max_length=100)
+    capability_operation_ids: dict[Literal["categories", "search", "detail"], str] = Field(default_factory=dict)
+    document: dict
+
+    @model_validator(mode="after")
+    def exactly_one_operation_per_product_capability(self) -> "OpenAPIImportRequest":
+        expected = {"categories", "search", "detail"}
+        if set(self.capability_operation_ids) != expected:
+            raise ValueError("openapi_product_capabilities_required")
+        capabilities = list(self.capability_operation_ids.values())
+        if len(set(capabilities)) != len(capabilities) or any(not value.strip() for value in capabilities):
+            raise ValueError("openapi_product_capabilities_must_be_unique")
+        selected = self.selected_operation_ids or capabilities
+        if any(not value.strip() for value in selected) or len(set(selected)) != len(selected):
+            raise ValueError("openapi_selected_operations_must_be_unique")
+        if not set(capabilities).issubset(selected):
+            raise ValueError("openapi_product_capabilities_must_be_selected")
+        self.selected_operation_ids = selected
+        return self
+
+
+class OpenAPIOperationPreview(BaseModel):
+    operation_id: str
+    display_name: str
+    description: str
+    method: str
+    path_template: str
+    input_schema_json: dict
+    output_schema_json: dict
+
+
+class OpenAPIImportPreviewResponse(BaseModel):
+    operations: list[OpenAPIOperationPreview]
 
 
 class AgentToolGroupResponse(BaseModel):

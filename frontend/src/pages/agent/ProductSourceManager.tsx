@@ -1,33 +1,43 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  Database,
+  FileJson2,
+  Play,
   Plus,
   Power,
   Save,
-  TestTube2,
+  Search,
+  Settings2,
   Trash2,
   X,
 } from "lucide-react";
 import {
   activateProductSource,
   createProductSource,
+  debugAgentTool,
   deleteProductSource,
   disableProductSource,
   enableProductSource,
   getAgentToolGroups,
   getProductSources,
-  testProductSource,
+  importOpenAPI,
+  previewOpenAPI,
   updateAgentToolDefinition,
+  updateAgentToolFields,
   updateProductSource,
   type AgentToolDefinition,
+  type AgentToolDebugResult,
+  type AgentToolFieldMapping,
   type AgentToolGroup,
   type ProductSource,
   type ProductSourceInput,
-  type ProductSourceTestResult,
 } from "@/api/agent";
 import { getApiErrorMessage } from "@/utils/apiError";
 import {
-  AgentSectionCard,
+  AgentPageHeader,
   AgentStatusTag,
   SafeErrorPanel,
   agentFieldClass,
@@ -37,6 +47,11 @@ import {
 import { SafeJsonViewer } from "./SafeJsonViewer";
 
 type Capability = "categories" | "search" | "detail";
+const capabilityMeta: Record<Capability, {title:string;description:string;stableName:string}> = {
+  categories: {title:"获取类别",description:"读取分类树，供商品查询导航和 Agent 理解类目范围。",stableName:"product.list_categories"},
+  search: {title:"搜索商品",description:"按关键词与分类查询候选商品，返回安全商品摘要。",stableName:"product.search_products"},
+  detail: {title:"商品详情",description:"根据已知商品 ID 获取单个商品的安全详情。",stableName:"product.get_product_detail"},
+};
 type ParameterMapping = Record<Capability, Record<string, string>>;
 type ResponseMapping = Record<
   Capability,
@@ -63,7 +78,11 @@ type JsonSchemaField = {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
-  items?: { type?: string; $ref?: string };
+  example?: unknown;
+  title?: string;
+  properties?: Record<string, JsonSchemaField>;
+  required?: string[];
+  items?: JsonSchemaField;
   $ref?: string;
 };
 
@@ -86,12 +105,81 @@ function schemaRange(field: JsonSchemaField) {
   return parts.join(" · ") || "—";
 }
 
+function initialDebugArguments(tool: AgentToolDefinition) {
+  const properties = (tool.input_schema_json.properties || {}) as Record<string, JsonSchemaField>;
+  return Object.fromEntries(
+    Object.entries(properties).flatMap(([name, field]) => {
+      if (field.default !== undefined) return [[name, field.default]];
+      if (field.examples?.length) return [[name, field.examples[0]]];
+      return [];
+    }),
+  ) as Record<string, unknown>;
+}
+
 function SchemaFieldTable({schema,modelVisible,debugVisible,input=false}:{schema:Record<string,unknown>;modelVisible:string[];debugVisible:string[];input?:boolean}) {
   const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
   const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
   const rows = Object.entries(properties);
   if (!rows.length) return <p className="text-sm text-slate-500">此工具没有输入字段。</p>;
   return <div className="overflow-x-auto rounded-xl border border-slate-200"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500"><tr>{["字段名","类型","必填","默认值","字段含义","示例","枚举 / 范围","模型可见","Debug 可见"].map((label)=><th key={label} className="px-3 py-2">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map(([name,field])=><tr key={name} className="align-top"><td className="px-3 py-3 font-mono font-semibold text-slate-900">{name}</td><td className="px-3 py-3">{schemaType(field)}</td><td className="px-3 py-3">{required.has(name)?"是":"否"}</td><td className="px-3 py-3">{field.default == null?"—":String(field.default)}</td><td className="max-w-72 px-3 py-3 text-slate-700">{field.description||"—"}</td><td className="px-3 py-3">{field.examples?.length?field.examples.map(String).join(" / "):"—"}</td><td className="max-w-56 px-3 py-3 text-xs">{schemaRange(field)}</td><td className="px-3 py-3">{input||modelVisible.includes(name)?"是":"否"}</td><td className="px-3 py-3">{input||debugVisible.includes(name)?"是":"否"}</td></tr>)}</tbody></table></div>;
+}
+
+function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, rootLabel, defaultMapped=false}:{schema:Record<string,any>;mapping:Record<string,AgentToolFieldMapping>;onSchemaChange:(schema:Record<string,any>)=>void;onMappingChange:(mapping:Record<string,AgentToolFieldMapping>)=>void;rootLabel:string;defaultMapped?:boolean}) {
+  const cloneSchema = <T,>(value:T):T => JSON.parse(JSON.stringify(value)) as T;
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const copyPath = (path:string) => { void navigator.clipboard?.writeText(path); };
+  const updateDescription = (path:string, description:string) => {
+    const next = cloneSchema(schema);
+    let node:any = next;
+    for (const part of path.split(".")) {
+      const container = node?.type === "array" ? node.items : node;
+      node = container?.properties?.[part];
+    }
+    if (node) node.description = description;
+    onSchemaChange(next);
+    const current = mapping[path] || { internal_name:path.split(".").at(-1) || path, mapped:defaultMapped };
+    onMappingChange({...mapping, [path]: {...current, description}});
+  };
+  const constraintText = (field:JsonSchemaField) => schemaRange(field) === "—" ? "—" : schemaRange(field);
+  const exampleText = (field:JsonSchemaField) => {
+    const value = field.example ?? field.examples?.[0];
+    return value == null ? "—" : typeof value === "string" ? value : JSON.stringify(value);
+  };
+  const rows = (node:JsonSchemaField, prefix:string, depth=0):React.ReactNode[] => {
+    const properties = node.properties;
+    if (!properties) return [];
+    const required = new Set((node.required || []).map(String));
+    return Object.entries(properties).flatMap(([name, child]) => {
+      const path = prefix ? `${prefix}.${name}` : name;
+      const childNode = child?.type === "array" && child.items?.properties ? child.items : child;
+      const isBranch = Boolean(childNode?.properties);
+      if (isBranch) {
+        const branchCollapsed = collapsed.has(path);
+        return [
+          <button key={`${path}:branch`} type="button" className="grid h-10 w-full grid-cols-[minmax(300px,1fr)_110px_minmax(0,3fr)] items-center gap-3 border-b border-slate-200 bg-slate-50/80 px-3 text-left text-sm hover:bg-slate-100" onClick={()=>setCollapsed(current=>{const next=new Set(current);branchCollapsed?next.delete(path):next.add(path);return next;})}>
+            <span className="flex min-w-0 items-center gap-2 font-semibold text-slate-800" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}>{branchCollapsed?<ChevronRight size={15}/>:<ChevronDown size={15}/>}<span className="truncate">{name}</span><code className="truncate text-[11px] font-normal text-slate-400">{path}</code></span>
+            <span className="font-mono text-xs text-slate-500">{schemaType(child)}</span>
+            <span className="truncate text-xs text-slate-500">{child.description || `${Object.keys(childNode.properties || {}).length} 个字段`}</span>
+          </button>,
+          ...(branchCollapsed ? [] : rows(childNode, path, depth + 1)),
+        ];
+      }
+      const entry = mapping[path] || { internal_name:name, mapped:defaultMapped, mappable:true };
+      return [<div key={path} role="row" className="grid min-h-16 grid-cols-[minmax(240px,1.25fr)_100px_64px_110px_minmax(190px,1.1fr)_120px_140px_28px_minmax(160px,.9fr)_108px] items-center gap-3 border-b border-slate-100 px-3 py-2.5 text-sm hover:bg-emerald-50/30">
+        <div className="min-w-0" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}><div className="flex min-w-0 items-center gap-2"><span className="truncate font-mono font-semibold text-slate-950" title={name}>{name}</span><button type="button" className="shrink-0 text-[11px] font-medium text-slate-400 hover:text-emerald-700" onClick={()=>copyPath(path)}>复制路径</button></div><code className="mt-1 block truncate text-[10px] text-slate-400" title={path}>{path}</code></div>
+        <span className="font-mono text-xs text-slate-600">{schemaType(child)}</span>
+        <span className={`text-xs font-semibold ${required.has(name)?"text-rose-700":"text-slate-400"}`}>{required.has(name)?"必填":"可选"}</span>
+        <span className="truncate text-xs text-slate-600" title={child.default == null?"":String(child.default)}>{child.default == null?"—":String(child.default)}</span>
+        <input name={`field_description_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 字段描述`} className="min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" value={child.description || entry.description || ""} placeholder="补充这个字段的业务含义" onChange={e=>updateDescription(path,e.target.value)} />
+        <span className="truncate text-xs text-slate-600" title={exampleText(child)}>{exampleText(child)}</span>
+        <span className="truncate text-xs text-slate-600" title={constraintText(child)}>{constraintText(child)}</span>
+        <span className="text-center font-semibold text-slate-300">→</span>
+        <input name={`field_mapping_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 映射后的名字`} className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs font-semibold text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:bg-slate-100 disabled:text-slate-400" disabled={entry.mappable === false} value={entry.internal_name || name} onChange={e=>onMappingChange({...mapping,[path]:{...entry,internal_name:e.target.value}})} />
+        <label className="flex items-center justify-end gap-2 text-xs font-semibold text-slate-600"><input name={`field_mapped_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 是否映射`} type="checkbox" className="h-4 w-4 accent-emerald-700" disabled={entry.mappable === false} checked={entry.mapped === true} onChange={e=>onMappingChange({...mapping,[path]:{...entry,mapped:e.target.checked}})} />{entry.mappable === false ? "不可用" : entry.mapped ? "已映射" : "未映射"}</label>
+      </div>];
+    });
+  };
+  return <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white"><div className="min-w-[1500px]"><div role="row" className="sticky top-0 z-[1] grid h-11 grid-cols-[minmax(240px,1.25fr)_100px_64px_110px_minmax(190px,1.1fr)_120px_140px_28px_minmax(160px,.9fr)_108px] items-center gap-3 border-b border-slate-200 bg-slate-100 px-3 text-xs font-semibold text-slate-600"><span>{rootLabel}原始字段</span><span>类型</span><span>要求</span><span>默认值</span><span>字段含义</span><span>示例</span><span>枚举 / 范围</span><span></span><span>映射字段名</span><span className="text-right">是否映射</span></div>{rows(schema as JsonSchemaField,"")}</div></div>;
 }
 
 const defaultParameters: ParameterMapping = {
@@ -172,14 +260,14 @@ const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const blank = (): ProductSourceInput => ({
   name: "真实库存商品库",
   source_type: "http_product_v1",
-  base_url: "http://host.docker.internal:18080",
+  base_url: "http://inventory-reverse:18080",
   enabled: false,
   categories_endpoint: "/api/categories/tree",
   search_endpoint: "/api/products",
   detail_endpoint: "/api/products/{product_id}",
   parameter_mapping_json: clone(defaultParameters),
   response_mapping_json: clone(defaultResponseMapping),
-  protected_price_mapping_json: { cost_price: "recprice" },
+  protected_price_mapping_json: { preprice: "preprice" },
   authentication_type: "none",
   credential_reference: null,
   timeout_seconds: 8,
@@ -189,10 +277,11 @@ export function ProductSourceManager() {
   const [items, setItems] = useState<ProductSource[]>([]);
   const [groups, setGroups] = useState<AgentToolGroup[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null);
+  const [sourceTab, setSourceTab] = useState<"overview" | "tools" | "settings" | "health">("overview");
   const [selectedTool, setSelectedTool] = useState<AgentToolDefinition | null>(
     null,
   );
-  const [toolTab,setToolTab]=useState<'basic'|'input'|'output'|'mapping'|'test'>('basic');
+  const [toolTab,setToolTab]=useState<'basic'|'input'|'output'|'debug'>('basic');
   const [editing, setEditing] = useState<ProductSource | null | "new">(null);
   const [form, setForm] = useState<ProductSourceInput>(blank);
   const [parameters, setParameters] = useState<ParameterMapping>(
@@ -203,18 +292,35 @@ export function ProductSourceManager() {
   );
   const [protectedPrices, setProtectedPrices] = useState<
     Record<string, string>
-  >({ cost_price: "recprice" });
+  >({ preprice: "preprice" });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [result, setResult] = useState<ProductSourceTestResult | null>(null);
-  const [probeQuery, setProbeQuery] = useState("V3");
-  const [probeProductId, setProbeProductId] = useState("");
+  const [toolDebugResult, setToolDebugResult] = useState<AgentToolDebugResult | null>(null);
+  const [debugInputText, setDebugInputText] = useState("{}");
+  const [debugInputError, setDebugInputError] = useState<string | null>(null);
+  const [debugBusy, setDebugBusy] = useState(false);
+  const [openApiImportOpen, setOpenApiImportOpen] = useState(false);
+  const [openApiText, setOpenApiText] = useState("");
+  const [openApiName, setOpenApiName] = useState("OpenAPI 商品源");
+  const [openApiBaseUrl, setOpenApiBaseUrl] = useState("http://inventory-reverse:18080");
+  const [openApiMode, setOpenApiMode] = useState<"new"|"append">("new");
+  const [openApiSourceId, setOpenApiSourceId] = useState<number | null>(null);
+  const [openApiOperations, setOpenApiOperations] = useState<Array<{operation_id:string;display_name:string;description:string;path_template:string}>>([]);
+  const [openApiAssignments, setOpenApiAssignments] = useState<Record<Capability,string>>({categories:"",search:"",detail:""});
+  const [openApiSelectedOperationIds, setOpenApiSelectedOperationIds] = useState<string[]>([]);
+  const [openApiError, setOpenApiError] = useState<string | null>(null);
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [toolQuery, setToolQuery] = useState("");
+  const openApiFileRef = useRef<HTMLInputElement | null>(null);
   const load = useCallback(async () => {
     try {
       const [nextItems, nextGroups] = await Promise.all([
         getProductSources(),
         getAgentToolGroups(),
       ]);
+      if (!Array.isArray(nextItems) || !Array.isArray(nextGroups)) {
+        throw new Error("商品数据源接口返回格式无效");
+      }
       setItems(nextItems);
       setGroups(nextGroups);
       setSelectedSourceId(
@@ -257,7 +363,6 @@ export function ProductSourceManager() {
     setProtectedPrices(
       clone(next.protected_price_mapping_json || {}) as Record<string, string>,
     );
-    setResult(null);
     setEditing(item || "new");
   };
   const save = async () => {
@@ -292,29 +397,6 @@ export function ProductSourceManager() {
       );
     }
   };
-  const test = async (
-    source: ProductSource,
-    capability: "connection" | Capability | "protected_price",
-  ) => {
-    try {
-      const next = await testProductSource(source.id, capability, {
-        query: probeQuery,
-        product_id: probeProductId || undefined,
-      });
-      setResult(next);
-      const firstId = next.sample[0]?.product_id;
-      if (capability === "search" && typeof firstId === "string")
-        setProbeProductId(firstId);
-      setNotice(
-        next.success
-          ? `${capability} 测试成功，返回安全样例。`
-          : `测试失败：${next.error_code || "source_unavailable"}`,
-      );
-      await load();
-    } catch (cause) {
-      setError(getApiErrorMessage(cause, "测试失败"));
-    }
-  };
   const action = async (
     kind: "activate" | "toggle" | "delete",
     source: ProductSource,
@@ -342,6 +424,17 @@ export function ProductSourceManager() {
   const saveTool = async () => {
     if (!selectedTool || !selectedGroup) return;
     try {
+      if (selectedTool.imported_from === "openapi") {
+        await updateAgentToolFields(selectedGroup.id, selectedTool.id, {
+          input_schema_json: selectedTool.input_schema_json,
+          output_schema_json: selectedTool.output_schema_json,
+          field_mapping_json: selectedTool.field_mapping_json,
+        });
+        setSelectedTool(null);
+        setNotice("OpenAPI 工具字段描述与映射已保存。");
+        await load();
+        return;
+      }
       await updateAgentToolDefinition(selectedGroup.id, selectedTool.id, {
         display_name: selectedTool.display_name,
         description: selectedTool.description,
@@ -361,261 +454,173 @@ export function ProductSourceManager() {
       setError(getApiErrorMessage(cause, "工具定义保存失败"));
     }
   };
+  const openTool = (tool: AgentToolDefinition) => {
+    setSelectedTool(tool);
+    setToolTab("basic");
+    setToolDebugResult(null);
+    setDebugInputError(null);
+    setDebugInputText(JSON.stringify(initialDebugArguments(tool), null, 2));
+  };
+  const openToolDebug = (tool: AgentToolDefinition) => {
+    openTool(tool);
+    setToolTab("debug");
+  };
+  const runToolDebug = async () => {
+    if (!selectedTool || !selectedGroup) return;
+    let argumentsJson: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(debugInputText);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+        throw new Error("输入必须是 JSON 对象");
+      }
+      argumentsJson = parsed as Record<string, unknown>;
+    } catch (cause) {
+      setDebugInputError(cause instanceof Error ? cause.message : "输入 JSON 格式无效");
+      return;
+    }
+    setDebugBusy(true);
+    setDebugInputError(null);
+    try {
+      const next = await debugAgentTool(selectedGroup.id, selectedTool.id, argumentsJson);
+      setToolDebugResult(next);
+      setNotice(next.success ? "工具调试成功，已返回安全输出。" : `工具调试失败：${next.error_code || "source_unavailable"}`);
+      await load();
+    } catch (cause) {
+      setDebugInputError(getApiErrorMessage(cause, "工具调试失败"));
+    } finally {
+      setDebugBusy(false);
+    }
+  };
+  const previewOpenApiDocument = async (text: string) => {
+    setOpenApiText(text); setOpenApiError(null);
+    try {
+      const document = JSON.parse(text) as Record<string, unknown>;
+      const result = await previewOpenAPI(document);
+      const operations = result.operations.map(({operation_id,display_name,description,path_template}) => ({operation_id,display_name,description,path_template}));
+      const findOperation = (predicate:(path:string)=>boolean) => operations.find(item=>predicate(item.path_template))?.operation_id || "";
+      const assignments = {
+        categories:findOperation(path=>/\/categories\/tree\/?$/.test(path)),
+        search:findOperation(path=>/\/products\/?$/.test(path)),
+        detail:findOperation(path=>/\/products\/\{product_id\}\/?$/.test(path)),
+      };
+      setOpenApiOperations(operations);
+      setOpenApiAssignments(assignments);
+      setOpenApiSelectedOperationIds([...new Set(Object.values(assignments).filter(Boolean))]);
+    } catch (cause) { setOpenApiError(getApiErrorMessage(cause, "OpenAPI 解析失败；仅支持 GET 接口")); setOpenApiOperations([]); setOpenApiSelectedOperationIds([]); }
+  };
+  const submitOpenApiImport = async () => {
+    try {
+      const document = JSON.parse(openApiText) as Record<string, unknown>;
+      const targetSource = items.find(item=>item.id===openApiSourceId);
+      await importOpenAPI({name:openApiMode==="append"?(targetSource?.name||openApiName):openApiName,base_url:openApiMode==="append"?(targetSource?.base_url||openApiBaseUrl):openApiBaseUrl,mode:openApiMode,source_id:openApiMode === "append" ? openApiSourceId : null,selected_operation_ids:openApiSelectedOperationIds,capability_operation_ids:openApiAssignments,document});
+      setOpenApiImportOpen(false); setNotice(`已导入 ${openApiSelectedOperationIds.length} 个工具。`); await load();
+    } catch (cause) { setOpenApiError(getApiErrorMessage(cause, "OpenAPI 导入失败")); }
+  };
+  const parseSelectedOpenApi = async () => {
+    const file = openApiFileRef.current?.files?.[0];
+    if (file) {
+      await previewOpenApiDocument(await file.text());
+      return;
+    }
+    await previewOpenApiDocument(openApiText);
+  };
+
+  const visibleSources = items.filter((source) =>
+    `${source.name} ${source.base_url}`.toLocaleLowerCase().includes(sourceQuery.trim().toLocaleLowerCase()),
+  );
+  const selectedTools = selectedGroup?.tools || [];
+  const visibleTools = selectedTools.filter((tool) =>
+    `${tool.display_name} ${tool.stable_tool_name} ${tool.path_template}`.toLocaleLowerCase().includes(toolQuery.trim().toLocaleLowerCase()),
+  );
+  const openImport = () => {
+    const source = selectedSource;
+    setOpenApiMode(source ? "append" : "new");
+    setOpenApiSourceId(source?.id || null);
+    setOpenApiName(source?.name || "OpenAPI 商品源");
+    setOpenApiBaseUrl(source?.base_url || "http://inventory-reverse:18080");
+    setOpenApiImportOpen(true);
+    setOpenApiError(null);
+  };
 
   return (
-    <div className="space-y-4">
-      <AgentSectionCard className="overflow-hidden p-0">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5 dark:border-slate-700">
-          <h2 className="font-semibold text-slate-950 dark:text-white">
-            数据源
-          </h2>
-          <button
-            type="button"
-            className={agentPrimaryButtonClass}
-            onClick={() => open()}
-          >
-            <Plus size={16} />
-            新增数据源
-          </button>
-        </div>
-        {error && (
-          <div className="p-5 pb-0">
-            <SafeErrorPanel
-              title="商品数据源操作未完成"
-              detail={error}
-              code="product_source_request_failed"
-            />
+    <div className="flex h-full min-h-0 flex-col gap-4">
+      <AgentPageHeader
+        title="商品数据源"
+        actions={<>
+          <button type="button" className={agentSecondaryButtonClass} onClick={() => open()}><Plus size={16}/>新增数据源</button>
+          <button type="button" className={agentPrimaryButtonClass} onClick={openImport}><FileJson2 size={16}/>导入 OpenAPI</button>
+        </>}
+      />
+      {error && <div className="shrink-0"><SafeErrorPanel title="商品数据源操作未完成" detail={error} code="product_source_request_failed"/></div>}
+      {notice && <p className="shrink-0 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100">{notice}</p>}
+      <div className="agent-workspace-grid grid min-h-0 flex-1 grid-rows-[220px_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1" data-testid="product-source-workspace">
+        <aside className="agent-panel flex min-h-0 flex-col border-b border-slate-200 md:border-b-0 md:border-r dark:border-slate-700" data-testid="product-source-list-panel">
+          <div className="agent-panel-header grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-3 px-4">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">数据源</h2>
+            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-600">{items.length} 个</span>
           </div>
-        )}
-        {notice && (
-          <p className="mx-5 mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100">
-            {notice}
-          </p>
-        )}
-        <div className="grid gap-3 border-b border-slate-200 p-5 md:grid-cols-2 dark:border-slate-700">
-          <label className="text-sm font-medium">
-            健康测试关键词
-            <input
-              id="agent-source-health-query"
-              name="source_health_query"
-              className={agentFieldClass}
-              value={probeQuery}
-              onChange={(event) => setProbeQuery(event.target.value)}
-              placeholder="例如 V3"
-            />
-          </label>
-          <label className="text-sm font-medium">
-            详情测试 Product ID
-            <input
-              id="agent-source-health-product-id"
-              name="source_health_product_id"
-              className={agentFieldClass}
-              value={probeProductId}
-              onChange={(event) => setProbeProductId(event.target.value)}
-              placeholder="搜索测试后自动带入"
-            />
-          </label>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[1180px] text-sm">
-            <thead className="bg-slate-50 text-left text-xs text-slate-500 dark:bg-slate-950/35 dark:text-slate-300">
-              <tr>
-                {[
-                  "名称 / 类型",
-                  "Base URL",
-                  "认证",
-                  "Timeout",
-                  "健康",
-                  "Enabled / Active",
-                  "版本",
-                  "工具",
-                  "操作",
-                ].map((label) => (
-                  <th className="px-4 py-3 font-semibold" key={label}>
-                    {label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((source) => (
-                <tr
-                  className={`cursor-pointer border-t border-slate-100 dark:border-slate-700/80 ${selectedSourceId === source.id ? "bg-emerald-50/60" : ""}`}
-                  key={source.id}
-                  onClick={() => setSelectedSourceId(source.id)}
-                >
-                  <td className="px-4 py-4">
-                    <p className="font-semibold">{source.name}</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      HTTP Product v1
-                    </p>
-                  </td>
-                  <td className="max-w-[240px] truncate px-4 py-4 font-mono text-xs">
-                    {source.base_url}
-                  </td>
-                  <td className="px-4 py-4 text-xs">
-                    {source.authentication_type === "none"
-                      ? "无"
-                      : source.credential_configured
-                        ? "受保护引用"
-                        : "引用缺失"}
-                  </td>
-                  <td className="px-4 py-4">{source.timeout_seconds}s</td>
-                  <td className="px-4 py-4">
-                    <AgentStatusTag
-                      value={source.last_test_status || "unknown"}
-                    />
-                  </td>
-                  <td className="px-4 py-4 text-xs">
-                    {source.enabled ? "已启用" : "停用"} ·{" "}
-                    {source.active ? "Active" : "非 Active"}
-                  </td>
-                  <td className="px-4 py-4">v{source.version}</td>
-                  <td className="px-4 py-4">
-                    {groups.find(
-                      (group) => group.provider_source_id === source.id,
-                    )?.tools.length || 0}
-                  </td>
-                  <td
-                    className="px-4 py-4"
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    <div className="flex flex-wrap gap-2 text-xs font-semibold">
-                      <button
-                        type="button"
-                        className="text-emerald-700 hover:underline"
-                        onClick={() => void action("activate", source)}
-                      >
-                        激活
-                      </button>
-                      <button type="button" onClick={() => open(source)}>
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void test(source, "connection")}
-                      >
-                        <TestTube2 className="mr-1 inline" size={13} />
-                        健康测试
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void action("toggle", source)}
-                      >
-                        <Power className="mr-1 inline" size={13} />
-                        {source.enabled ? "停用" : "启用"}
-                      </button>
-                      <button
-                        type="button"
-                        className="text-rose-700 hover:underline"
-                        onClick={() => void action("delete", source)}
-                      >
-                        <Trash2 className="mr-1 inline" size={13} />
-                        删除
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-              {items.length === 0 && (
-                <tr>
-                  <td
-                    colSpan={9}
-                    className="p-8 text-center text-sm text-slate-500"
-                  >
-                    暂无数据源。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </AgentSectionCard>
-      {selectedSource && (
-        <AgentSectionCard>
-          <div className="grid gap-6 xl:grid-cols-[300px_minmax(0,1fr)]">
-            <section>
-              <h3 className="font-semibold">数据源详情</h3>
-              <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-3 text-sm">
-                <dt className="text-slate-500">基本信息</dt>
-                <dd className="font-semibold">{selectedSource.name}</dd>
-                <dt className="text-slate-500">认证</dt>
-                <dd>
-                  {selectedSource.authentication_type === "none"
-                    ? "无"
-                    : "受保护引用"}
-                </dd>
-                <dt className="text-slate-500">网络安全</dt>
-                <dd>只读 GET · SSRF 防护</dd>
-                <dt className="text-slate-500">健康状态</dt>
-                <dd>{selectedSource.last_test_status || "未测试"}</dd>
-                <dt className="text-slate-500">版本</dt>
-                <dd>v{selectedSource.version}</dd>
-              </dl>
-            </section>
-            <section>
-              <div className="flex items-center justify-between">
-                <h3 className="font-semibold">工具列表</h3>
-                <span className="text-xs text-slate-500">
-                  {selectedGroup?.tools.length || 0} 个受管理定义
-                </span>
+          <div className="shrink-0 border-b border-slate-100 p-3 dark:border-slate-800">
+            <label className="relative block">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={15}/>
+              <input aria-label="搜索数据源" className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-sm outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 dark:border-slate-700 dark:bg-slate-900" placeholder="搜索数据源" value={sourceQuery} onChange={(event)=>setSourceQuery(event.target.value)}/>
+            </label>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+            {visibleSources.map(source=>{const group=groups.find(item=>item.provider_source_id===source.id);const selected=source.id===selectedSourceId;return <button type="button" key={source.id} onClick={()=>{setSelectedSourceId(source.id);setSourceTab("overview");setToolQuery("");}} className={`mb-1.5 grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-lg border px-3 py-3 text-left transition ${selected?"border-emerald-300 bg-emerald-50 shadow-sm dark:border-emerald-800 dark:bg-emerald-950/30":"border-transparent hover:border-slate-200 hover:bg-slate-50 dark:hover:border-slate-700 dark:hover:bg-slate-800"}`}>
+              <span className="min-w-0"><strong className="block truncate text-sm font-semibold text-slate-950 dark:text-white">{source.name}</strong><span className="mt-0.5 block truncate text-[11px] text-slate-500">v{source.version} · {source.enabled?"已启用":"已停用"}</span></span>
+              <span className="flex flex-col items-end gap-1"><span className="text-xs font-semibold tabular-nums text-slate-700">{group?.tools.length||0} 个工具</span>{source.active&&<span className="rounded-full bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white">当前</span>}</span>
+            </button>})}
+            {!visibleSources.length&&<div className="px-4 py-10 text-center"><Database className="mx-auto text-slate-300" size={26}/><p className="mt-2 text-sm font-medium text-slate-600">{items.length?"没有匹配的数据源":"还没有数据源"}</p></div>}
+          </div>
+        </aside>
+        <section className="agent-panel flex min-h-0 flex-col" data-testid="product-source-detail-panel">
+          {selectedSource ? <>
+            <header className="shrink-0 border-b border-slate-200 bg-white px-5 pt-4 dark:border-slate-700 dark:bg-slate-900">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2"><h3 className="truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-white">{selectedSource.name}</h3><AgentStatusTag value={selectedSource.enabled?"enabled":"disabled"}/>{selectedSource.active&&<span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">当前生效</span>}</div>
+                <div className="flex shrink-0 gap-2"><button type="button" className={agentSecondaryButtonClass} onClick={()=>void action("toggle",selectedSource)}><Power size={15}/>{selectedSource.enabled?"停用":"启用"}</button>{!selectedSource.active&&<button type="button" className={agentPrimaryButtonClass} onClick={()=>void action("activate",selectedSource)}>设为当前</button>}</div>
               </div>
-              <div className="mt-3 divide-y divide-slate-100 border-y border-slate-200">
-                {selectedGroup?.tools.map((tool) => (
-                  <button
-                    type="button"
-                    key={tool.id}
-                    className="flex w-full items-center justify-between gap-3 px-2 py-3 text-left hover:bg-slate-50"
-                    onClick={() => {setSelectedTool(tool);setToolTab('basic')}}
-                  >
-                    <span>
-                      <strong className="block text-sm">
-                        {tool.display_name}
-                      </strong>
-                      <code className="text-xs text-slate-500">
-                        {tool.stable_tool_name}
-                      </code>
-                      <span className="ml-2 text-xs text-slate-500">
-                        {tool.read_only ? "只读" : "有副作用"} · {tool.method}
-                      </span>
-                    </span>
-                    <span className="flex items-center gap-2 text-xs">
-                      <AgentStatusTag
-                        value={tool.enabled ? "enabled" : "disabled"}
-                      />
-                      <ChevronRight size={15} />
-                    </span>
-                  </button>
-                )) || (
-                  <p className="py-5 text-sm text-amber-700">
-                    工具组迁移尚未完成。
-                  </p>
-                )}
-              </div>
-            </section>
-          </div>
-        </AgentSectionCard>
-      )}
-      {result && (
-        <AgentSectionCard>
-          <h3 className="font-semibold">最近测试结果</h3>
-          <p className="mt-2 text-sm">
-            {result.success ? "成功" : "失败"} · {result.latency_ms} ms ·{" "}
-            {result.result_count} 条 · {result.error_code || "无安全错误码"}
-          </p>
-          <div className="mt-3">
-            <SafeJsonViewer value={result.sample} label="安全测试投影" />
-          </div>
-        </AgentSectionCard>
-      )}
+              <nav className="mt-4 flex gap-6 overflow-x-auto" role="tablist" aria-label="数据源详情标签">{([['overview','数据源介绍'],['tools','工具列表'],['settings','设置'],['health','健康测试']] as const).map(([key,label])=><button type="button" key={key} role="tab" aria-selected={sourceTab===key} className={`shrink-0 border-b-2 pb-3 text-sm font-semibold transition ${sourceTab===key?"border-emerald-600 text-emerald-800":"border-transparent text-slate-500 hover:text-slate-800"}`} onClick={()=>setSourceTab(key)}>{label}</button>)}</nav>
+            </header>
+            <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 dark:bg-slate-950/20">
+              {sourceTab === "overview" && <div className="w-full p-6"><h4 className="text-base font-semibold text-slate-950 dark:text-white">数据源介绍</h4><p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">该数据源通过当前工具的字段树映射向 Agent 提供只读商品能力；业务字段由管理员逐项决定是否映射，凭据和原始响应仍留在服务端边界内。</p><dl className="mt-6 divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-700 dark:border-slate-700">{[
+                ["Base URL",selectedSource.base_url,"font-mono break-all"],
+                ["工具数量",`${selectedTools.length} 个`,"font-semibold tabular-nums"],
+                ["访问方式","只读 GET · SSRF 防护",""],
+                ["认证方式",selectedSource.authentication_type==="none"?"无需认证":"受保护凭据引用",""],
+                ["请求超时",`${selectedSource.timeout_seconds} 秒`,"tabular-nums"],
+              ].map(([label,value,className])=><div key={label} className="grid grid-cols-[minmax(110px,.32fr)_minmax(0,1fr)] items-baseline gap-4 py-3"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className={`text-[15px] font-semibold text-slate-950 dark:text-slate-100 ${className}`}>{value}</dd></div>)}</dl></div>}
+              {sourceTab === "tools" && <div className="flex h-full min-h-0 flex-col p-5">
+                <div className="mb-3 grid shrink-0 grid-cols-[minmax(0,1fr)_minmax(220px,320px)] items-center gap-3"><div className="flex min-w-0 items-baseline gap-2"><h4 className="text-base font-semibold text-slate-950 dark:text-white">工具列表</h4><span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-600">{selectedTools.length} 个</span></div><label className="relative block"><Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={14}/><input aria-label="搜索工具" className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" placeholder="搜索名称、ID 或路径" value={toolQuery} onChange={(event)=>setToolQuery(event.target.value)}/></label></div>
+                <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900" data-testid="tool-table">
+                  <div className="min-w-[920px]">
+                    <div className="grid h-10 grid-cols-[minmax(150px,1fr)_minmax(220px,1.35fr)_minmax(220px,1.35fr)_92px_150px] items-center gap-4 border-b border-slate-200 bg-slate-50 px-4 text-xs font-semibold text-slate-500 dark:border-slate-700 dark:bg-slate-800"><span>工具名称</span><span>稳定 ID</span><span>请求</span><span>状态</span><span className="text-right">操作</span></div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">{visibleTools.map(tool=><div key={tool.id} className="grid h-14 grid-cols-[minmax(150px,1fr)_minmax(220px,1.35fr)_minmax(220px,1.35fr)_92px_150px] items-center gap-4 px-4 text-sm hover:bg-slate-50/80 dark:hover:bg-slate-800/60" data-testid="tool-row">
+                      <strong className="truncate font-medium text-slate-950 dark:text-white" title={tool.display_name}>{tool.display_name}</strong>
+                      <code className="truncate text-xs text-slate-600 dark:text-slate-300" title={tool.stable_tool_name}>{tool.stable_tool_name}</code>
+                      <code className="truncate text-xs text-slate-500" title={`${tool.method} ${tool.path_template}`}>{tool.method} {tool.path_template}</code>
+                      <AgentStatusTag value={tool.enabled?"enabled":"disabled"}/>
+                      <div className="flex justify-end gap-1.5"><button type="button" className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50" onClick={()=>openTool(tool)}>详情</button><button type="button" className="rounded-md bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50" disabled={!tool.enabled} onClick={()=>openToolDebug(tool)}>调试</button></div>
+                    </div>)}</div>
+                    {!visibleTools.length&&<div className="flex h-28 items-center justify-center text-sm text-slate-500">{selectedTools.length?"没有匹配的工具":"当前数据源还没有工具"}</div>}
+                  </div>
+                </div>
+              </div>}
+              {sourceTab === "settings" && <div className="w-full p-6"><div className="flex items-center justify-between gap-3"><h4 className="text-base font-semibold text-slate-950 dark:text-white">设置</h4><button type="button" className={agentPrimaryButtonClass} onClick={()=>open(selectedSource)}><Settings2 size={15}/>编辑设置</button></div><dl className="mt-5 divide-y divide-slate-200 border-y border-slate-200">{[["Base URL",selectedSource.base_url],["认证方式",selectedSource.authentication_type==="none"?"无需认证":"受保护凭据引用（不回显 secret）"],["请求超时",`${selectedSource.timeout_seconds} 秒`],["当前版本",`v${selectedSource.version}`]].map(([label,value])=><div key={label} className="grid grid-cols-[minmax(110px,.32fr)_minmax(0,1fr)] items-baseline gap-4 py-3"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className="break-all text-[15px] font-semibold text-slate-950">{value}</dd></div>)}</dl><button type="button" className="mt-6 inline-flex items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50" onClick={()=>void action("delete",selectedSource)}><Trash2 size={15}/>删除数据源</button></div>}
+              {sourceTab === "health" && <div className="w-full p-6"><h4 className="text-base font-semibold text-slate-950 dark:text-white">健康测试</h4><div className="mt-5 flex items-center justify-between gap-4 border-y border-slate-200 py-4"><div className="flex items-center gap-3"><span className={`h-2.5 w-2.5 rounded-full ${selectedSource.last_test_status==="healthy"?"bg-emerald-500":"bg-slate-300"}`}/><span className="text-[15px] font-semibold text-slate-950">{selectedSource.last_test_status==="healthy"?"最近一次工具执行成功":"暂无工具执行记录"}</span></div><button type="button" className={agentSecondaryButtonClass} onClick={()=>setSourceTab("tools")}>查看工具</button></div></div>}
+            </div>
+          </> : <div className="flex h-full items-center justify-center text-sm font-medium text-slate-500">请选择或创建数据源</div>}
+        </section>
+      </div>
       {selectedTool && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/45"
           role="dialog"
           aria-modal="true"
           aria-label="工具定义详情"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedTool(null); }}
         >
-          <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
+          <aside className="flex h-full w-[min(1180px,calc(100vw-48px))] max-w-none flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5">
               <div>
                 <p className="text-xs font-semibold text-emerald-700">
@@ -637,12 +642,14 @@ export function ProductSourceManager() {
                 <X size={18} />
               </button>
             </header>
-            <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2" aria-label="工具定义标签">{([['basic','基本信息'],['input','输入字段'],['output','输出字段'],['mapping','技术映射'],['test','测试结果']] as const).map(([key,label])=><button type="button" key={key} className={`rounded-md px-3 py-2 text-sm font-semibold ${toolTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>setToolTab(key)}>{label}</button>)}</nav>
+            <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2" aria-label="工具定义标签">{([['basic','基本信息'],['input','输入字段'],['output','输出字段'],['debug','工具调试']] as const).map(([key,label])=><button type="button" key={key} className={`rounded-md px-3 py-2 text-sm font-semibold ${toolTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>setToolTab(key)}>{label}</button>)}</nav>
             <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
               {toolTab==='basic' && <div className="grid gap-4 md:grid-cols-2">
                 <label className="text-sm font-medium">
                   用户可读名称
                   <input
+                    id="agent-tool-display-name"
+                    name="tool_display_name"
                     className={agentFieldClass}
                     value={selectedTool.display_name}
                     onChange={(event) =>
@@ -657,6 +664,8 @@ export function ProductSourceManager() {
                 <label className="text-sm font-medium">
                   URL / Path
                   <input
+                    id="agent-tool-path-template"
+                    name="tool_path_template"
                     className={agentFieldClass}
                     value={selectedTool.path_template}
                     onChange={(event) =>
@@ -671,6 +680,8 @@ export function ProductSourceManager() {
                 <label className="text-sm font-medium md:col-span-2">
                   描述
                   <textarea
+                    id="agent-tool-description"
+                    name="tool_description"
                     className={`${agentFieldClass} min-h-32 resize-y`}
                     value={selectedTool.description}
                     onChange={(event) =>
@@ -684,11 +695,13 @@ export function ProductSourceManager() {
                 </label>
                 <label className="text-sm font-medium">
                   HTTP Method
-                  <input className={agentFieldClass} value="GET" disabled />
+                  <input id="agent-tool-method" name="tool_method" className={agentFieldClass} value="GET" disabled />
                 </label>
                 <label className="text-sm font-medium">
                   Timeout（秒）
                   <input
+                    id="agent-tool-timeout"
+                    name="tool_timeout"
                     className={agentFieldClass}
                     type="number"
                     min="1"
@@ -708,6 +721,8 @@ export function ProductSourceManager() {
                 </label>
                 <label className="flex items-center gap-2 text-sm">
                   <input
+                    id="agent-tool-enabled"
+                    name="tool_enabled"
                     type="checkbox"
                     checked={selectedTool.enabled}
                     onChange={(event) =>
@@ -724,10 +739,39 @@ export function ProductSourceManager() {
                   只读：是 · 版本 v{selectedTool.version}
                 </span>
               </div>}
-              {toolTab==='input' && <SchemaFieldTable schema={selectedTool.input_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} input />}
-              {toolTab==='output' && <SchemaFieldTable schema={selectedTool.output_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} />}
-              {toolTab==='mapping' && <div className="space-y-4"><SafeJsonViewer value={selectedTool.parameter_mapping_json} label="Request mapping"/><SafeJsonViewer value={selectedTool.response_mapping_json} label="Response mapping"/></div>}
-              {toolTab==='test' && (result?<SafeJsonViewer value={result.sample} label="安全测试结果"/>:<p className="text-sm text-slate-500">尚无测试结果。</p>)}
+              {toolTab==='input' && (selectedTool.imported_from === "openapi" ? <MappedSchemaTree rootLabel="输入" schema={selectedTool.input_schema_json} mapping={selectedTool.field_mapping_json.input || {}} onSchemaChange={input_schema_json=>setSelectedTool(current=>current ? {...current,input_schema_json}:current)} onMappingChange={input=>setSelectedTool(current=>current ? {...current,field_mapping_json:{...current.field_mapping_json,input}}:current)} /> : <SchemaFieldTable schema={selectedTool.input_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} input />)}
+              {toolTab==='output' && (selectedTool.imported_from === "openapi" ? <MappedSchemaTree rootLabel="输出" schema={selectedTool.output_schema_json} mapping={selectedTool.field_mapping_json.output || {}} onSchemaChange={output_schema_json=>setSelectedTool(current=>current ? {...current,output_schema_json}:current)} onMappingChange={output=>setSelectedTool(current=>current ? {...current,field_mapping_json:{...current.field_mapping_json,output}}:current)} /> : <SchemaFieldTable schema={selectedTool.output_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} />)}
+              {toolTab==='debug' && <div className="space-y-4">
+                <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h4 className="font-semibold text-slate-950">输入参数</h4>
+                      <p className="mt-1 text-xs text-slate-500">只提交当前工具 Schema 允许的 JSON；服务端仍会复用当前用户数据源与安全 DTO。</p>
+                    </div>
+                    <button type="button" className={agentPrimaryButtonClass} disabled={debugBusy || !selectedTool.enabled} onClick={() => void runToolDebug()}>
+                      <Play size={15} />{debugBusy ? "调试中…" : "运行工具调试"}
+                    </button>
+                  </div>
+                  <textarea
+                    id="agent-tool-debug-input"
+                    name="tool_debug_input"
+                    aria-label="工具调试输入参数 JSON"
+                    className={`${agentFieldClass} mt-3 min-h-44 resize-y font-mono text-xs leading-5`}
+                    value={debugInputText}
+                    onChange={(event) => setDebugInputText(event.target.value)}
+                    spellCheck={false}
+                  />
+                  {debugInputError && <p className="mt-2 text-sm text-rose-700">{debugInputError}</p>}
+                </section>
+                <section>
+                  <h4 className="mb-2 font-semibold text-slate-950">输出结果</h4>
+                  {toolDebugResult ? <div className="space-y-3">
+                    <p className="text-xs text-slate-500">{toolDebugResult.success ? "成功" : "失败"} · {toolDebugResult.latency_ms} ms · {toolDebugResult.error_code || "无安全错误码"} · 数据源 v{toolDebugResult.source_version}</p>
+                    <SafeJsonViewer value={toolDebugResult.input} label="输入参数 JSON" />
+                    <SafeJsonViewer value={toolDebugResult.output} label="输出 JSON（安全格式化）" />
+                  </div> : <p className="rounded-xl border border-dashed border-slate-300 p-5 text-sm text-slate-500">尚未运行工具调试。</p>}
+                </section>
+              </div>}
             </div>
             <footer className="flex justify-end gap-2 border-t border-slate-200 p-4">
               <button
@@ -754,6 +798,7 @@ export function ProductSourceManager() {
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/45"
           role="dialog"
           aria-modal="true"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null); }}
         >
           <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
@@ -894,6 +939,20 @@ export function ProductSourceManager() {
           </aside>
         </div>
       )}
+      {openApiImportOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="dialog" aria-modal="true" aria-label="导入 OpenAPI 工具" onMouseDown={(event)=>{if(event.target===event.currentTarget)setOpenApiImportOpen(false)}}>
+        <section className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+          <header className="flex items-center justify-between border-b border-slate-200 px-6 py-4"><div><h3 className="text-lg font-semibold text-slate-950">导入 OpenAPI 工具</h3><p className="mt-1 text-sm text-slate-500">选择要导入的 GET 接口，并指定商品核心能力。</p></div><button type="button" className="rounded-lg p-2 hover:bg-slate-100" onClick={()=>setOpenApiImportOpen(false)} aria-label="关闭 OpenAPI 导入"><X size={18}/></button></header>
+          <div className="grid min-h-0 flex-1 overflow-y-auto lg:grid-cols-[0.82fr_1.18fr]">
+            <section className="space-y-4 border-b border-slate-200 p-5 lg:border-b-0 lg:border-r"><h4 className="text-sm font-semibold text-slate-900">OpenAPI 文档</h4><label className="block text-xs font-medium text-slate-600">openapi.json 文件<input ref={openApiFileRef} type="file" accept=".json,application/json" className={`${agentFieldClass} mt-1`} /></label><textarea aria-label="OpenAPI JSON" className={`${agentFieldClass} min-h-52 font-mono text-xs leading-5`} value={openApiText} onChange={event=>setOpenApiText(event.target.value)} placeholder="也可以直接粘贴 openapi.json"/><button type="button" className={`${agentSecondaryButtonClass} w-full justify-center`} onClick={()=>void parseSelectedOpenApi()}><FileJson2 size={15}/>解析 GET 接口</button>{openApiOperations.length>0&&<p className="flex items-center gap-2 text-xs font-medium text-emerald-700"><CheckCircle2 size={14}/>已读取 {openApiOperations.length} 个 GET 接口</p>}</section>
+            <section className="space-y-5 p-5"><div className="grid gap-3 md:grid-cols-2"><label className="text-xs font-medium text-slate-600">导入位置<select className={agentFieldClass} value={openApiMode} onChange={event=>setOpenApiMode(event.target.value as "new"|"append")}><option value="append">替换已有数据源工具</option><option value="new">创建新数据源</option></select></label>{openApiMode==="append"?<label className="text-xs font-medium text-slate-600">目标数据源<select className={agentFieldClass} value={openApiSourceId||""} onChange={event=>setOpenApiSourceId(Number(event.target.value)||null)}><option value="">选择数据源</option>{items.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>:<><label className="text-xs font-medium text-slate-600">数据源名称<input className={agentFieldClass} value={openApiName} onChange={event=>setOpenApiName(event.target.value)}/></label><label className="text-xs font-medium text-slate-600 md:col-span-2">Base URL<input className={agentFieldClass} value={openApiBaseUrl} onChange={event=>setOpenApiBaseUrl(event.target.value)}/></label></>}</div>
+              <div><div className="mb-2 flex items-center justify-between"><h4 className="text-sm font-semibold text-slate-900">选择工具</h4><span className="text-xs font-medium tabular-nums text-slate-500">已选 {openApiSelectedOperationIds.length}</span></div><div className="max-h-48 overflow-y-auto rounded-lg border border-slate-200"><div className="min-w-[620px] divide-y divide-slate-100">{openApiOperations.map(operation=><label key={operation.operation_id} className="grid h-11 cursor-pointer grid-cols-[24px_minmax(150px,1fr)_minmax(210px,1.3fr)] items-center gap-3 px-3 text-sm hover:bg-slate-50"><input type="checkbox" checked={openApiSelectedOperationIds.includes(operation.operation_id)} onChange={(event)=>setOpenApiSelectedOperationIds(current=>event.target.checked?[...new Set([...current,operation.operation_id])]:current.filter(id=>id!==operation.operation_id))}/><span className="truncate font-medium text-slate-900" title={operation.display_name}>{operation.display_name}</span><code className="truncate text-xs text-slate-500" title={`GET ${operation.path_template}`}>GET {operation.path_template}</code></label>)}</div>{!openApiOperations.length&&<div className="flex h-20 items-center justify-center text-sm text-slate-500">请先解析 OpenAPI 文档</div>}</div></div>
+              <div><h4 className="mb-2 text-sm font-semibold text-slate-900">核心能力映射</h4><div className="divide-y divide-slate-100 rounded-lg border border-slate-200">{(Object.entries(capabilityMeta) as Array<[Capability,typeof capabilityMeta[Capability]]>).map(([capability,meta])=><label key={capability} className="grid gap-2 px-3 py-3 md:grid-cols-[170px_minmax(0,1fr)] md:items-center"><span><strong className="block text-sm font-medium text-slate-900">{meta.title}</strong><code className="text-[11px] text-slate-500">{meta.stableName}</code></span><select aria-label={`${meta.title}接口`} className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" value={openApiAssignments[capability]} onChange={event=>{const value=event.target.value;setOpenApiAssignments(current=>({...current,[capability]:value}));if(value)setOpenApiSelectedOperationIds(current=>[...new Set([...current,value])]);}}><option value="">选择一个已解析的 GET 接口</option>{openApiOperations.map(operation=><option key={operation.operation_id} value={operation.operation_id}>GET {operation.path_template} · {operation.display_name}</option>)}</select></label>)}</div></div>
+            </section>
+          </div>
+          {openApiError&&<p className="border-t border-rose-100 bg-rose-50 px-6 py-3 text-sm text-rose-700">{openApiError}</p>}
+          <footer className="flex items-center justify-between gap-3 border-t border-slate-200 px-6 py-4"><p className="text-xs text-slate-500">只读 GET · owner scope · SSRF 防护</p><div className="flex gap-2"><button type="button" className={agentSecondaryButtonClass} onClick={()=>setOpenApiImportOpen(false)}>取消</button><button type="button" className={agentPrimaryButtonClass} disabled={!openApiOperations.length||Object.values(openApiAssignments).some(value=>!value)||new Set(Object.values(openApiAssignments)).size!==3||Object.values(openApiAssignments).some(value=>!openApiSelectedOperationIds.includes(value))||(openApiMode==="append"&&!openApiSourceId)} onClick={()=>void submitOpenApiImport()}><Save size={15}/>导入 {openApiSelectedOperationIds.length} 个工具</button></div></footer>
+        </section>
+      </div>}
     </div>
   );
 }

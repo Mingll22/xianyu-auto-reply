@@ -41,6 +41,13 @@ class RejectRequest(BaseModel):
     disposition: Literal["rejected", "one_time_exception"] = "rejected"
 
 
+class ReviseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    instructions: str = Field(min_length=1, max_length=4000)
+    scope: dict[str, Any] | None = None
+    priority: int | None = Field(default=None, ge=0, le=1000)
+
+
 def _candidate_view(row: ReplyPolicyCandidate, *, include_rule: bool = True) -> dict:
     output = {
         "id": row.id,
@@ -292,6 +299,27 @@ async def disable_policy(
     try:
         row = await ReplyPolicyMiningService(session, platform_user_id=current.id).disable_policy(
             policy_id=policy_id, actor_user_id=current.id
+        )
+        await session.commit()
+        return _policy_view(row)
+    except ReplyPolicyError as exc:
+        raise _policy_http_error(exc) from exc
+
+
+@router.post("/policies/{policy_id}/revise")
+async def revise_policy(
+    policy_id: int,
+    payload: ReviseRequest,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    try:
+        row = await ReplyPolicyMiningService(session, platform_user_id=current.id).revise_policy(
+            policy_id=policy_id,
+            actor_user_id=current.id,
+            instructions=payload.instructions,
+            scope=payload.scope,
+            priority=payload.priority,
         )
         await session.commit()
         return _policy_view(row)

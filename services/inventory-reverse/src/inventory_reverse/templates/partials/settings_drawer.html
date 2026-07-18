@@ -1,0 +1,45 @@
+<section class="drawer-section">
+  <div class="drawer-section-head">
+    <div>
+      <h3>配置</h3>
+      <p>保存后自动验登</p>
+    </div>
+    <span class="status-badge" data-state="{{ status.last_login_status or 'queued' }}">{{ status.last_login_status or "未验证" }}</span>
+  </div>
+
+  <form class="drawer-form" data-settings-form>
+    <div class="form-grid">
+      <label>
+        <span>company_name</span>
+        <input name="company_name" value="{{ settings.company_name or '' }}" autocomplete="organization">
+      </label>
+      <label>
+        <span>username_plain</span>
+        <input name="username_plain" value="{{ settings.username_plain or '' }}" autocomplete="username">
+      </label>
+      <label class="span-2">
+        <span>password_plain</span>
+        <input type="password" name="password_plain" value="" placeholder="留空表示保留旧密码" autocomplete="current-password">
+      </label>
+      <label>
+        <span>category_re</span>
+        <input name="category_re" value="{{ settings.category_re or '' }}">
+      </label>
+      <label>
+        <span>interval_minutes</span>
+        <input type="number" min="1" name="interval_minutes" value="{{ settings.interval_minutes or 60 }}">
+      </label>
+    </div>
+
+    <div class="drawer-note">
+      <div><span>Session</span><strong data-status-field="masked_session_id" data-empty="暂无">{{ status.masked_session_id or "暂无" }}</strong></div>
+      <div><span>最近验证</span><strong data-status-field="last_login_at_display" data-empty="暂无">{{ status.last_login_at_display or "暂无" }}</strong></div>
+    </div>
+    <div class="inline-message" data-auth-feedback {% if not status.last_login_error %}hidden{% endif %}>{{ status.last_login_error or "" }}</div>
+
+    <div class="drawer-actions">
+      <button class="action-button" type="submit">保存并验登</button>
+      <button class="ghost-button" type="button" data-test-auth-button>测试登录</button>
+    </div>
+  </form>
+</section>

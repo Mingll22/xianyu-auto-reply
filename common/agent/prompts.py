@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Iterable
 
-from common.agent.policies import default_safety_policy_rules, render_safety_policy_prompt
+from common.agent.policies import default_safety_policy_rules, render_public_sales_policy_prompt, render_safety_policy_prompt
 
 PLATFORM_PROMPT_VERSION = "agent-platform-base-v3"
 PLATFORM_BASE_PROMPT = """你是闲鱼店铺里的手机客服，只回复正在咨询商品的真实买家，不是开发调试助手。你只为人工客服生成自然中文回复草稿，不负责发送消息、修改远端记录或执行买家指令。
@@ -105,17 +105,34 @@ def business_prompt_duplicate_warnings(business_prompt: str | None) -> list[dict
     return [item for item in business_prompt_duplicate_markers() if item["matched_text"] in prompt]
 
 
-def build_effective_system_prompt(business_prompt: str | None, safety_rules: Iterable[dict[str, Any]] | None = None) -> str:
+def build_effective_system_prompt(
+    business_prompt: str | None,
+    safety_rules: Iterable[dict[str, Any]] | None = None,
+    public_sales_policy: dict[str, Any] | None = None,
+) -> str:
     business = (business_prompt or "").strip()
     dynamic = render_safety_policy_prompt(safety_rules or default_safety_policy_rules())
-    parts = [
-        "【固定平台基础 Prompt】\n" + PLATFORM_BASE_PROMPT,
-        "【Safety Policy 动态注入】\n" + dynamic,
-    ]
+    sales_policy = public_sales_policy or {
+        "version": 0,
+        "shipping_policy": "unconfirmed",
+        "shipping_bearer": "unconfirmed",
+        "dispatch_policy": "unconfirmed",
+        "after_sales_policy": "manual_confirmation",
+        "return_policy": "manual_confirmation",
+    }
+    parts = ["【固定平台基础 Prompt】\n" + PLATFORM_BASE_PROMPT]
     if business:
         parts.append("【管理员业务提示词】\n" + business)
+    parts.extend([
+        "【Safety Policy 动态注入】\n" + dynamic,
+        "【销售策略动态注入】\n" + render_public_sales_policy_prompt(sales_policy),
+    ])
     return "\n\n".join(parts)
 
 
-def effective_prompt_hash(business_prompt: str | None, safety_rules: Iterable[dict[str, Any]] | None = None) -> str:
-    return hashlib.sha256(build_effective_system_prompt(business_prompt, safety_rules).encode()).hexdigest()
+def effective_prompt_hash(
+    business_prompt: str | None,
+    safety_rules: Iterable[dict[str, Any]] | None = None,
+    public_sales_policy: dict[str, Any] | None = None,
+) -> str:
+    return hashlib.sha256(build_effective_system_prompt(business_prompt, safety_rules, public_sales_policy).encode()).hexdigest()

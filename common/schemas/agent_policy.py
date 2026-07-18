@@ -63,6 +63,10 @@ class PromptCompositionResponse(BaseModel):
     dynamic_rules: list[dict[str, Any]]
     business_prompt: str
     business_prompt_version: int
+    sales_policy_version: int
+    sales_policy_hash: str
+    dynamic_sales_prompt: str
+    public_sales_policy: dict[str, Any]
     effective_prompt: str
     effective_prompt_hash: str
     settings_version: int

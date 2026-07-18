@@ -27,6 +27,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
       WEBSOCKET_SERVICE_URL: http://websocket:8090
       SCHEDULER_SERVICE_URL: http://scheduler:8091
+      CONVERSATION_SYNC_SERVICE_TOKEN: ${CONVERSATION_SYNC_SERVICE_TOKEN:-dev-read-only-sync}
       STATIC_DIR: /app/static
       BACKUP_DIR: /app/backups
       SQL_ECHO: "false"
@@ -40,7 +41,7 @@ services:
       # product-source SSRF policy.  Empty by default and never exposed to UI.
       # Exact development-only exception for the user-run inventory service.
       # Production compose has no equivalent fallback and remains fail-closed.
-      PRODUCT_SOURCE_DEV_ALLOWLIST: ${PRODUCT_SOURCE_DEV_ALLOWLIST:-host.docker.internal:18080}
+      PRODUCT_SOURCE_DEV_ALLOWLIST: ${PRODUCT_SOURCE_DEV_ALLOWLIST:-host.docker.internal:18080,inventory-reverse:18080}
       PYTHONDONTWRITEBYTECODE: "1"
       WATCHFILES_FORCE_POLLING: "true"
       BROWSER_HEADLESS: "true"
@@ -156,6 +157,7 @@ services:
       HOST: 0.0.0.0
       WEBSOCKET_SERVICE_URL: http://websocket:8090
       BACKEND_WEB_SERVICE_URL: http://backend-web:8089
+      CONVERSATION_SYNC_SERVICE_TOKEN: ${CONVERSATION_SYNC_SERVICE_TOKEN:-dev-read-only-sync}
       STATIC_DIR: /app/static
       BACKUP_DIR: /app/backups
       SQL_ECHO: "false"
@@ -222,6 +224,40 @@ services:
       backend-web:
         condition: service_healthy
 
+  inventory-reverse:
+    image: xianyu-inventory-reverse:dev
+    build:
+      context: ./services/inventory-reverse
+      dockerfile: Dockerfile
+    container_name: xianyu-inventory-reverse
+    restart: "no"
+    labels:
+      app.service: inventory-reverse
+      app.runtime_mode: development
+      app.git_sha: ${INVENTORY_REVERSE_GIT_SHA:-unknown}
+    environment:
+      INVENTORY_DB_PATH: /app/data/app.sqlite3
+      INVENTORY_EXPORT_DIR: /app/exports
+      RUN_REAL_SMOKE: ${RUN_REAL_SMOKE:-0}
+      TZ: Asia/Shanghai
+    volumes:
+      - inventory-reverse-data:/app/data
+      - inventory-reverse-exports:/app/exports
+    ports:
+      - "${INVENTORY_REVERSE_PORT:-18080}:18080"
+    networks:
+      - xianyu-network
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
 volumes:
   frontend_node_modules:
     name: xianyu-auto-reply_frontend_node_modules
+  inventory-reverse-data:
+    name: xianyu-auto-reply_inventory-reverse-data
+  inventory-reverse-exports:
+    name: xianyu-auto-reply_inventory-reverse-exports

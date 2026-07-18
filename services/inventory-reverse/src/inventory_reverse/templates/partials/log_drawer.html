@@ -1,0 +1,23 @@
+<section class="drawer-section">
+  <div class="drawer-section-head">
+    <div>
+      <h3>{{ log.phase or "请求详情" }}</h3>
+      <p>{{ log.created_at_display or "-" }}</p>
+    </div>
+    <span class="status-badge" data-state="{{ 'success' if log.success else 'failed' }}">{{ "成功" if log.success else "失败" }}</span>
+  </div>
+
+  <dl class="detail-list">
+    <div><dt>method</dt><dd>{{ log.method }}</dd></div>
+    <div><dt>url</dt><dd>{{ log.url }}</dd></div>
+    <div><dt>status</dt><dd>{{ log.status_code or "-" }}</dd></div>
+    <div><dt>retry</dt><dd>{{ log.retry_count or 0 }}</dd></div>
+    <div><dt>duration_ms</dt><dd>{{ log.duration_ms or "-" }}</dd></div>
+    <div><dt>error</dt><dd>{{ log.error_summary or "-" }}</dd></div>
+  </dl>
+
+  <section class="detail-card">
+    <h4>response_preview</h4>
+    <pre class="code-preview">{{ log.response_preview or "-" }}</pre>
+  </section>
+</section>

@@ -23,6 +23,9 @@ import {
   getAgentToolCalls,
   getAgentSettings,
   getLegacyConfigSummary,
+  getPricingPolicy,
+  getProductSources,
+  getSafetyPolicy,
   updateAgentSettings,
   type AgentCredential,
   type AgentMetrics,
@@ -33,6 +36,9 @@ import {
   type AgentToolCallLog,
   type AgentSettings,
   type LegacyConfigSummary,
+  type PricingPolicy,
+  type ProductSource,
+  type SafetyPolicy,
 } from "@/api/agent";
 import { useAuthStore } from "@/store/authStore";
 import { getApiErrorMessage } from "@/utils/apiError";
@@ -64,11 +70,18 @@ const date = (value?: string | null) =>
 const sourceLabel = (value: string) =>
   value === "debug_console" ? "调试台" : "消息触发";
 const formatDuration = (value?: number | null) => value == null ? "—" : value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(1)}s`;
+export const formatMetricDuration = (value?: number | null) => {
+  const safeValue = value ?? 0;
+  return safeValue >= 1000
+    ? `${(safeValue / 1000).toFixed(2)}s`
+    : `${safeValue.toFixed(2)}ms`;
+};
+export const formatMetricRate = (value?: number | null) =>
+  `${((value ?? 0) * 100).toFixed(2)}%`;
 export const formatCompactCount = (value:number) => {
-  if(value===0)return "0";
   const units:Array<[number,string]>=[[1_000_000_000,"B"],[1_000_000,"M"],[1_000,"K"]];
   const unit=units.find(([threshold])=>Math.abs(value)>=threshold);
-  return unit?`${(value/unit[0]).toFixed(2)}${unit[1]}`:String(value);
+  return unit?`${(value/unit[0]).toFixed(2)}${unit[1]}`:value.toFixed(2);
 };
 function HeaderValue({ label, value }: { label:string; value:string }) { return <span className="whitespace-nowrap"><span className="text-slate-500">{label}</span><strong className="ml-1 text-slate-900 dark:text-white">{value}</strong></span>; }
 function InlineFilter({label,children,className=""}:{label:string;children:ReactNode;className?:string}) { return <label className={`group flex h-11 min-w-0 items-stretch overflow-hidden rounded-xl border border-slate-200 bg-white text-sm shadow-sm transition hover:border-slate-300 focus-within:border-sky-400 focus-within:ring-2 focus-within:ring-sky-500/10 ${className}`}><span className="flex shrink-0 items-center bg-[linear-gradient(135deg,#eff6ff,#f0fdfa)] px-3 text-[11px] font-bold tracking-wide text-sky-800">{label}</span><span aria-hidden="true" className="w-px bg-slate-200"/><span className="flex min-w-0 flex-1 items-center [&>input]:h-full [&>input]:w-full [&>input]:border-0 [&>input]:bg-transparent [&>input]:px-3 [&>input]:text-xs [&>input]:font-medium [&>input]:outline-none [&>select]:h-full [&>select]:w-full [&>select]:appearance-none [&>select]:border-0 [&>select]:bg-white [&>select]:px-3 [&>select]:text-xs [&>select]:font-semibold [&>select]:outline-none">{children}</span></label>; }
@@ -91,19 +104,30 @@ function MetricMatrix({title,kind,buckets}:{title:string;kind:'run'|'provider'|'
   const totalFailed=buckets.reduce((sum,bucket)=>sum+failed(bucket),0);
   const overallRate=total?totalSuccess/total:null;
   const Icon=kind==='run'?Bot:kind==='provider'?Cpu:Wrench;
-  const metrics=(bucket:MetricsBucket):Array<[string,string]>=>kind==='run'
-    ? [['任务',String(bucket.agent_runs)],['成功',String(bucket.agent_success_count)],['失败',String(bucket.agent_failed_count)],['平均耗时',formatDuration(bucket.agent_average_latency_ms)],['P95',formatDuration(bucket.agent_p95_latency_ms)]]
+  const lastCompleted=(bucket:MetricsBucket)=>kind==='run'?bucket.agent_last_completed_at:kind==='provider'?bucket.provider_last_completed_at:bucket.tool_last_completed_at;
+  const metricGroups=(bucket:MetricsBucket):Array<{label:string;items:Array<[string,string]>}>=>kind==='run'
+    ? [
+        {label:'调用表现',items:[['咨询数',String(bucket.agent_runs)],['成功',String(bucket.agent_success_count)],['失败',String(bucket.agent_failed_count)]]},
+        {label:'耗时表现',items:[['平均耗时',formatMetricDuration(bucket.agent_average_latency_ms)],['P95 耗时',formatMetricDuration(bucket.agent_p95_latency_ms)]]},
+      ]
     : kind==='provider'
-      ? [['调用',String(bucket.provider_calls)],['成功',String(bucket.provider_success_count)],['失败',String(bucket.provider_failed_count)],['输入 Token',formatCompactCount(bucket.prompt_tokens)],['输出 Token',formatCompactCount(bucket.completion_tokens)],['缓存率',bucket.cache_rate==null?'—':`${(bucket.cache_rate*100).toFixed(1)}%`]]
-      : [['调用',String(bucket.tool_calls)],['成功',String(bucket.tool_success_count)],['失败',String(bucket.tool_failed_count)],['结果数',String(bucket.tool_result_count)],['平均耗时',formatDuration(bucket.tool_average_latency_ms)]];
-  return <div className="grid min-w-0 gap-4 rounded-2xl border border-white/80 bg-white/90 p-3.5 shadow-[0_8px_28px_rgba(15,23,42,.06)] ring-1 ring-slate-200/70 lg:grid-cols-[190px_minmax(0,1fr)] dark:border-slate-700 dark:bg-slate-900/80 dark:ring-slate-700">
+      ? [
+          {label:'调用表现',items:[['调用数',String(bucket.provider_calls)],['成功',String(bucket.provider_success_count)],['失败',String(bucket.provider_failed_count)]]},
+          {label:'耗时表现',items:[['平均耗时',formatMetricDuration(bucket.provider_average_latency_ms)],['P95 耗时',formatMetricDuration(bucket.provider_p95_latency_ms)]]},
+          {label:'Token 使用',items:[['输入',formatCompactCount(bucket.prompt_tokens)],['输出',formatCompactCount(bucket.completion_tokens)],['缓存率',bucket.cache_rate==null?'—':`${(bucket.cache_rate*100).toFixed(2)}%`]]},
+        ]
+      : [
+          {label:'调用表现',items:[['调用数',String(bucket.tool_calls)],['成功',String(bucket.tool_success_count)],['失败',String(bucket.tool_failed_count)],['结果数',String(bucket.tool_result_count)]]},
+          {label:'耗时表现',items:[['平均耗时',formatMetricDuration(bucket.tool_average_latency_ms)],['P95 耗时',formatMetricDuration(bucket.tool_p95_latency_ms)]]},
+        ];
+  return <div className="grid min-w-0 gap-4 border-t border-slate-200/80 py-4 first:border-t-0 first:pt-0 last:pb-0 lg:grid-cols-[190px_minmax(0,1fr)] dark:border-slate-700">
     <div className="grid min-h-[82px] grid-cols-2 grid-rows-2 border-r border-slate-100 pr-4 dark:border-slate-700">
       <span className={`flex h-10 w-10 items-center justify-center self-start rounded-xl ${kind==='run'?'bg-emerald-100 text-emerald-700':kind==='provider'?'bg-sky-100 text-sky-700':'bg-violet-100 text-violet-700'}`}><Icon size={19}/></span>
       <h3 className="self-start justify-self-end rounded-full bg-slate-100 px-2.5 py-1 text-xs font-black tracking-[.16em] text-slate-700 dark:bg-slate-700 dark:text-slate-100">{title}</h3>
       <strong className="self-end text-2xl font-black tabular-nums tracking-tight text-slate-950 dark:text-white">{overallRate==null?'—':`${(overallRate*100).toFixed(1)}%`}</strong>
       <div className="self-end justify-self-end text-right text-[10px] font-semibold leading-4 text-slate-500"><span className="block">总次数 <b className="text-slate-800 dark:text-slate-100">{total}</b></span><span className="block">失败 <b className="text-rose-600">{totalFailed}</b></span></div>
     </div>
-    <div className="min-w-0 self-center"><div className="mb-2 flex items-center justify-between text-[10px] font-medium text-slate-400"><span>较早</span><span>{buckets.length} 个统计时段</span><span>最近</span></div><div className="grid h-11 items-stretch gap-1 rounded-xl border border-slate-100 bg-[linear-gradient(180deg,rgba(248,250,252,.5),rgba(241,245,249,.9))] p-1.5 dark:border-slate-700 dark:bg-slate-950/30" style={{gridTemplateColumns:`repeat(${Math.max(1,buckets.length)},minmax(0,1fr))`}}>{buckets.map((bucket,index)=>{const successRate=rate(bucket);const items=metrics(bucket);const edge=index<2?'left-0':index>buckets.length-3?'right-0':'left-1/2 -translate-x-1/2';const time=`${new Date(bucket.start_at).toLocaleString()}${bucket.end_at?` — ${new Date(bucket.end_at).toLocaleString()}`:''}`;const label=`${title} 第 ${index+1} 个时段，成功率 ${successRate==null?'暂无数据':`${(successRate*100).toFixed(1)}%`}`;const color=successRateColor(successRate);return <button key={bucket.start_at} type="button" aria-label={label} className="group relative h-full rounded-md border border-white/70 outline-none ring-offset-2 transition hover:z-20 hover:-translate-y-0.5 hover:shadow-md focus-visible:z-20 focus-visible:ring-2 focus-visible:ring-emerald-500" style={{background:`radial-gradient(circle at 28% 20%,rgba(255,255,255,.82),transparent 38%),linear-gradient(145deg,color-mix(in srgb,${color} 58%,white),${color})`,boxShadow:'inset 0 1px 0 rgba(255,255,255,.7),inset 0 -7px 13px rgba(15,23,42,.08)',opacity:count(bucket)?1:.48}}><span role="tooltip" className={`pointer-events-none absolute bottom-full ${edge} mb-3 hidden w-[276px] overflow-hidden rounded-2xl border border-slate-200 bg-white text-left text-slate-900 shadow-[0_18px_50px_rgba(15,23,42,.18)] group-hover:block group-focus-visible:block dark:border-slate-600 dark:bg-slate-800 dark:text-white`}><span className="block h-1" style={{background:`linear-gradient(90deg,color-mix(in srgb,${color} 45%,white),${color})`}}/><span className="block border-b border-slate-100 px-4 py-3 dark:border-slate-700"><span className="flex items-center justify-between gap-3"><strong className="text-sm">{title}</strong><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-100">{successRate==null?'暂无数据':`${(successRate*100).toFixed(1)}%`}</span></span><span className="mt-1.5 block text-[10px] leading-4 text-slate-500 dark:text-slate-300">{time}</span></span><span className="grid grid-cols-2 gap-2 px-4 py-3.5">{items.map(([key,value])=><span className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-2.5 py-2 dark:bg-slate-700/70" key={key}><span className="text-[10px] font-medium text-slate-500 dark:text-slate-300">{key}</span><strong className="text-xs font-bold tabular-nums text-slate-800 dark:text-slate-100">{value}</strong></span>)}</span></span></button>})}</div></div>
+    <div className="min-w-0 self-center"><div className="mb-2 flex items-center justify-between text-[10px] font-medium text-slate-400"><span>较早</span><span>{buckets.length} 个统计时段</span><span>最近</span></div><div className="grid h-11 items-stretch gap-1 rounded-xl border border-slate-100 bg-[linear-gradient(180deg,rgba(248,250,252,.5),rgba(241,245,249,.9))] p-1.5 dark:border-slate-700 dark:bg-slate-950/30" style={{gridTemplateColumns:`repeat(${Math.max(1,buckets.length)},minmax(0,1fr))`}}>{buckets.map((bucket,index)=>{const successRate=rate(bucket);const groups=metricGroups(bucket);const edge=index<2?'left-0':index>buckets.length-3?'right-0':'left-1/2 -translate-x-1/2';const time=`${new Date(bucket.start_at).toLocaleString()}${bucket.end_at?` — ${new Date(bucket.end_at).toLocaleString()}`:''}`;const recent=lastCompleted(bucket);const label=`${title} 第 ${index+1} 个时段，成功率 ${successRate==null?'暂无数据':`${(successRate*100).toFixed(1)}%`}，最近调用 ${date(recent)}`;const color=successRateColor(successRate);return <button key={bucket.start_at} type="button" aria-label={label} className="group relative h-full rounded-md border border-white/70 outline-none ring-offset-2 transition hover:z-20 hover:-translate-y-0.5 hover:shadow-md focus-visible:z-20 focus-visible:ring-2 focus-visible:ring-emerald-500" style={{background:`radial-gradient(circle at 28% 20%,rgba(255,255,255,.82),transparent 38%),linear-gradient(145deg,color-mix(in srgb,${color} 58%,white),${color})`,boxShadow:'inset 0 1px 0 rgba(255,255,255,.7),inset 0 -7px 13px rgba(15,23,42,.08)',opacity:count(bucket)?1:.48}}><span role="tooltip" className={`pointer-events-none absolute bottom-full ${edge} mb-3 hidden w-[320px] overflow-hidden rounded-2xl border border-slate-200 bg-white text-left text-slate-900 shadow-[0_18px_50px_rgba(15,23,42,.18)] group-hover:block group-focus-visible:block dark:border-slate-600 dark:bg-slate-800 dark:text-white`}><span className="block h-1" style={{background:`linear-gradient(90deg,color-mix(in srgb,${color} 45%,white),${color})`}}/><span className="block border-b border-slate-100 px-4 py-3 dark:border-slate-700"><span className="flex items-center justify-between gap-3"><strong className="text-sm">{title}</strong><span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:bg-slate-700 dark:text-slate-100">{successRate==null?'暂无数据':`${(successRate*100).toFixed(1)}%`}</span></span><span className="mt-1.5 block text-[10px] leading-4 text-slate-500 dark:text-slate-300">{time}</span><span className="mt-1 flex items-center justify-between gap-4 text-[10px] font-semibold text-slate-600 dark:text-slate-200"><span>最近调用</span><strong className="whitespace-nowrap text-right tabular-nums">{date(recent)}</strong></span></span><span className="block space-y-3 px-4 py-3.5">{groups.map((group)=><span className="block" key={group.label}><span className="mb-1.5 block text-[9px] font-black uppercase tracking-[.14em] text-slate-400">{group.label}</span><span className="grid grid-cols-2 gap-2">{group.items.map(([key,value])=><span className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-2.5 py-2 dark:bg-slate-700/70" key={key}><span className="text-[10px] font-medium text-slate-500 dark:text-slate-300">{key}</span><strong className="whitespace-nowrap text-right text-xs font-bold tabular-nums text-slate-800 dark:text-slate-100">{value}</strong></span>)}</span></span>)}</span></span></button>})}</div></div>
   </div>
 }
 
@@ -111,20 +135,29 @@ function useAgentDashboard() {
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [credentials, setCredentials] = useState<AgentCredential[]>([]);
   const [metrics, setMetrics] = useState<AgentMetrics | null>(null);
+  const [productSources, setProductSources] = useState<ProductSource[]>([]);
+  const [pricingPolicy, setPricingPolicy] = useState<PricingPolicy | null>(null);
+  const [safetyPolicy, setSafetyPolicy] = useState<SafetyPolicy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const initialLoad = useRef(false);
   const load = useCallback(async () => {
     try {
       setLoading(true);
-      const [nextSettings, nextCredentials, nextMetrics] = await Promise.all([
+      const [nextSettings, nextCredentials, nextMetrics, nextSources, nextPricingPolicy, nextSafetyPolicy] = await Promise.all([
         getAgentSettings(),
         getAgentCredentials(),
         getAgentMetrics("24h"),
+        getProductSources(),
+        getPricingPolicy(),
+        getSafetyPolicy(),
       ]);
       setSettings(nextSettings);
       setCredentials(nextCredentials);
       setMetrics(nextMetrics);
+      setProductSources(nextSources);
+      setPricingPolicy(nextPricingPolicy);
+      setSafetyPolicy(nextSafetyPolicy);
       setError(null);
     } catch (cause) {
       setError(getApiErrorMessage(cause, "无法读取当前用户的 Agent 配置。"));
@@ -137,87 +170,121 @@ function useAgentDashboard() {
     initialLoad.current = true;
     void load();
   }, [load]);
-  return { settings, credentials, metrics, error, loading, load };
+  return { settings, credentials, metrics, productSources, pricingPolicy, safetyPolicy, error, loading, load };
 }
 
 export function AgentOverviewPage() {
   const navigate = useNavigate();
   const { user } = useAuthStore();
-  const { settings, credentials, metrics, error, loading, load } =
+  const { settings, credentials, metrics, productSources, pricingPolicy, safetyPolicy, error, loading, load } =
     useAgentDashboard();
   const active = credentials.find((item) => item.active);
+  const activeSource = productSources.find((item) => item.active);
   const [metricRange,setMetricRange]=useState<MetricsRange>('24h');
   const [matrixMetrics,setMatrixMetrics]=useState<AgentMetrics|null>(null);
   useEffect(()=>{if(metrics&&metricRange==='24h')setMatrixMetrics(metrics)},[metrics,metricRange]);
   const changeRange=async(next:MetricsRange)=>{setMetricRange(next);setMatrixMetrics(await getAgentMetrics(next))};
   const readiness = [
     {
-      title: "配置模型与 Key",
+      title: "模型与凭据",
       description: active
         ? `当前生效：${active.name}`
         : "添加、测试并激活当前用户 Credential。",
-      state: active ? "ready" : "missing",
-      to: "/admin/agent/config?section=credentials",
+      state: active?.last_test_status === "failed" || active?.last_test_status === "unavailable" ? "error" : active ? "ready" : "missing",
+      to: "/admin/agent/model",
     },
     {
-      title: "配置业务提示词",
+      title: "回复策略",
       description: settings?.system_prompt?.trim()
         ? "业务 Prompt 已保存。"
         : "补充客服语气、边界与追问策略。",
       state: settings?.system_prompt?.trim() ? "ready" : "missing",
-      to: "/admin/agent/config?section=prompt",
+      to: "/admin/agent/reply-policy",
     },
     {
-      title: "配置商品服务",
-      description: settings?.product_intelligence_enabled
-        ? "商品服务已启用，仍建议执行当前用户的连接测试。"
-        : "启用当前用户的商品情报配置。",
-      state: settings?.product_intelligence_enabled
-        ? settings.product_last_test_status === "unavailable"
-          ? "error"
-          : "ready"
-        : "missing",
-      to: "/admin/agent/config?section=product",
+      title: "安全策略",
+      description: safetyPolicy?.rules.length
+        ? `${safetyPolicy.rules.length} 条服务端安全规则已生效。`
+        : "加载并确认当前用户的安全规则。",
+      state: safetyPolicy?.rules.length ? "ready" : "missing",
+      to: "/admin/agent/safety",
     },
     {
-      title: "执行 Debug 验证",
+      title: "商品数据源",
+      description: activeSource
+        ? `当前生效：${activeSource.name} · v${activeSource.version}`
+        : "新增、测试并激活当前用户的商品数据源。",
+      state: activeSource?.last_test_status === "failed" ? "error" : activeSource?.enabled ? "ready" : "missing",
+      to: "/admin/agent/product-sources",
+    },
+    {
+      title: "销售策略",
+      description: pricingPolicy
+        ? `策略 v${pricingPolicy.version} 已保存${pricingPolicy.enabled ? "，自动报价已启用" : "，自动报价未启用"}。`
+        : "配置公开履约政策与受保护报价规则。",
+      state: pricingPolicy ? "ready" : "missing",
+      to: "/admin/agent/pricing",
+    },
+    {
+      title: "Agent 调试",
       description: metrics?.agent_runs
         ? `已有 ${metrics.agent_runs} 次历史 Run。`
         : "使用隔离调试会话验证配置，不会发送消息。",
       state: metrics?.agent_runs ? "ready" : "missing",
       to: "/admin/agent/debug",
     },
-    {
-      title: "在线聊天人工审批",
-      description: "Agent 仅生成建议；在线聊天仍由人工审批和发送。",
-      state: "missing",
-      to: "/online-chat-new",
-    },
   ] as const;
   const summary = [
-    ["24h Agent Run", String(metrics?.agent_runs || 0)],
-    [
-      "成功率",
-      metrics?.agent_success_rate == null
-        ? "—"
-        : `${(metrics.agent_success_rate * 100).toFixed(1)}%`,
-    ],
-    ["Provider Calls", String(metrics?.provider_calls || 0)],
-    ["Tool Calls", String(metrics?.tool_calls || 0)],
-    ["Token", String(metrics?.total_tokens || 0)],
-    [
-      "平均耗时",
-      metrics?.average_latency_ms == null
-        ? "—"
-        : `${metrics.average_latency_ms} ms`,
-    ],
-  ];
+    {
+      label: "Agent Runs",
+      value: String(metrics?.agent_runs ?? 0),
+      tone: "emerald",
+      details: [
+        ["成功率", formatMetricRate(metrics?.agent_success_rate)],
+        ["平均耗时", formatMetricDuration(metrics?.agent_average_latency_ms)],
+        ["P95 耗时", formatMetricDuration(metrics?.agent_p95_latency_ms)],
+        ["最近调用", date(metrics?.agent_last_completed_at)],
+      ],
+    },
+    {
+      label: "Provider Calls",
+      value: String(metrics?.provider_calls ?? 0),
+      tone: "sky",
+      details: [
+        ["成功率", formatMetricRate(metrics?.provider_success_rate)],
+        ["平均耗时", formatMetricDuration(metrics?.provider_average_latency_ms)],
+        ["P95 耗时", formatMetricDuration(metrics?.provider_p95_latency_ms)],
+        ["最近调用", date(metrics?.provider_last_completed_at)],
+      ],
+    },
+    {
+      label: "Tool Calls",
+      value: String(metrics?.tool_calls ?? 0),
+      tone: "violet",
+      details: [
+        ["成功率", formatMetricRate(metrics?.tool_success_rate)],
+        ["平均耗时", formatMetricDuration(metrics?.tool_average_latency_ms)],
+        ["P95 耗时", formatMetricDuration(metrics?.tool_p95_latency_ms)],
+        ["最近调用", date(metrics?.tool_last_completed_at)],
+      ],
+    },
+    {
+      label: "Token",
+      value: formatCompactCount(metrics?.total_tokens ?? 0),
+      tone: "amber",
+      details: [
+        ["输入", formatCompactCount(metrics?.prompt_tokens ?? 0)],
+        ["输出", formatCompactCount(metrics?.completion_tokens ?? 0)],
+        ["缓存", formatCompactCount(metrics?.cached_prompt_tokens ?? 0)],
+        ["缓存率", formatMetricRate(metrics?.cache_rate)],
+      ],
+    },
+  ] as const;
   return (
     <AgentPageShell>
       <AgentPageHeader
         eyebrow="Agent 控制台"
         title="Agent 概览"
-        description="先确认当前用户的配置是否完整，再进行隔离 Debug 和人工审批。"
         actions={
           <button
             type="button"
@@ -243,7 +310,7 @@ export function AgentOverviewPage() {
           code="agent_overview_load_failed"
         />
       )}
-      <section className="grid gap-3 xl:grid-cols-6">
+      <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         {[
           ["Agent", settings?.enabled ? "已启用" : "已停用"],
           [
@@ -254,32 +321,29 @@ export function AgentOverviewPage() {
           ],
           ["当前 Credential", active?.name || "未激活"],
           [
-            "商品服务",
-            settings?.product_last_test_status ||
-              (settings?.product_intelligence_enabled
-                ? "unknown"
-                : "unconfigured"),
+            "商品数据源",
+            activeSource?.last_test_status || (activeSource ? "unknown" : "unconfigured"),
           ],
           ["最近成功", date(metrics?.last_success_at)],
           ["最近失败", date(metrics?.last_error_at)],
         ].map(([label, value]) => (
-          <AgentSectionCard className="min-w-0 p-4" key={label}>
+          <AgentSectionCard className="grid min-w-0 grid-cols-[minmax(100px,.42fr)_minmax(0,1fr)] items-baseline gap-4 p-4" key={label}>
             <p className="text-xs font-medium text-slate-500 dark:text-slate-300">
               {label}
             </p>
-            <p className="mt-2 truncate text-sm font-semibold text-slate-950 dark:text-white">
-              {label === "商品服务" ? <AgentStatusTag value={value} /> : value}
+            <p className="truncate text-right text-[15px] font-bold text-slate-950 dark:text-white">
+              {label === "商品数据源" ? <AgentStatusTag value={value} /> : value}
             </p>
           </AgentSectionCard>
         ))}
       </section>
-      <div className="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
+      <div className="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_350px]">
         <AgentSectionCard className="min-w-0 overflow-visible border-emerald-100 bg-[radial-gradient(circle_at_top_right,rgba(186,230,253,.34),transparent_32%),linear-gradient(145deg,rgba(236,253,245,.75),rgba(248,250,252,.95)_48%)] dark:border-slate-700 dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-4"><div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shadow-[0_0_0_5px_rgba(16,185,129,.12)]"/><h2 className="font-bold text-slate-950 dark:text-white">业务健康矩阵</h2></div><div className="flex items-center gap-3"><span className="hidden items-center gap-2 text-[10px] font-medium text-slate-500 sm:flex"><i className="h-2 w-2 rounded-full bg-rose-500"/>异常<i className="ml-1 h-2 w-2 rounded-full bg-amber-500"/>波动<i className="ml-1 h-2 w-2 rounded-full bg-emerald-500"/>健康</span><div className="inline-flex rounded-xl border border-white bg-white/80 p-1 shadow-sm ring-1 ring-slate-200/70 dark:border-slate-700 dark:bg-slate-800">{(['24h','7d','30d'] as MetricsRange[]).map((range)=><button type="button" key={range} className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${metricRange===range?'bg-emerald-600 text-white shadow-sm':'text-slate-500 hover:bg-emerald-50 hover:text-emerald-800 dark:text-slate-300 dark:hover:bg-slate-700'}`} onClick={()=>void changeRange(range)}>{range==='24h'?'1 天':range==='7d'?'7 天':'30 天'}</button>)}</div></div></div>
           <div className="mt-4 grid gap-3"><MetricMatrix title="咨询" kind="run" buckets={matrixMetrics?.buckets||[]}/><MetricMatrix title="模型" kind="provider" buckets={matrixMetrics?.buckets||[]}/><MetricMatrix title="工具" kind="tool" buckets={matrixMetrics?.buckets||[]}/></div>
         </AgentSectionCard>
         <AgentSectionCard className="flex flex-col">
-          <div className="flex items-center justify-between gap-3"><h2 className="font-semibold text-slate-950 dark:text-white">配置完整度</h2><span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-200">{readiness.filter((item) => item.state === "ready").length}/5</span></div>
+          <div className="flex items-center justify-between gap-3"><h2 className="font-semibold text-slate-950 dark:text-white">配置完整度</h2><span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-200">{readiness.filter((item) => item.state === "ready").length}/{readiness.length}</span></div>
           <div className="mt-3 flex-1 divide-y divide-slate-100 dark:divide-slate-700">{readiness.map((item,index)=><button type="button" className="group flex w-full items-center gap-2.5 py-3 text-left" key={item.title} title={item.description} onClick={()=>navigate(item.to)}><ReadinessIcon state={item.state}/><span className="w-4 text-[11px] font-semibold text-slate-400">{index+1}</span><span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-900 dark:text-white">{item.title}</span><ChevronRight className="shrink-0 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-emerald-600" size={15}/></button>)}</div>
           <p className="mt-3 text-xs leading-5 text-slate-500">所有设置只作用于当前平台用户。</p>
         </AgentSectionCard>
@@ -299,19 +363,28 @@ export function AgentOverviewPage() {
             查看运行记录
           </button>
         </div>
-        {metrics?.agent_runs ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-            {summary.map(([label, value]) => (
+        {metrics ? (
+          <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            {summary.map((card) => (
               <div
-                className="rounded-xl bg-slate-50 p-3 dark:bg-slate-950/35"
-                key={label}
+                className={`relative overflow-hidden rounded-2xl border p-5 shadow-sm ${card.tone === "emerald" ? "border-emerald-100 bg-emerald-50/60" : card.tone === "sky" ? "border-sky-100 bg-sky-50/60" : card.tone === "violet" ? "border-violet-100 bg-violet-50/60" : "border-amber-100 bg-amber-50/60"} dark:border-slate-700 dark:bg-slate-950/35`}
+                key={card.label}
               >
-                <p className="text-xs text-slate-500 dark:text-slate-300">
-                  {label}
+                <span className={`absolute inset-x-0 top-0 h-1 ${card.tone === "emerald" ? "bg-emerald-500" : card.tone === "sky" ? "bg-sky-500" : card.tone === "violet" ? "bg-violet-500" : "bg-amber-500"}`} />
+                <p className="text-xs font-bold uppercase tracking-[.12em] text-slate-500 dark:text-slate-300">
+                  {card.label}
                 </p>
-                <p className="mt-1.5 text-lg font-semibold text-slate-950 dark:text-white">
-                  {value}
+                <p className="mt-2 text-3xl font-black tabular-nums tracking-tight text-slate-950 dark:text-white">
+                  {card.value}
                 </p>
+                <dl className="mt-5 grid gap-2">
+                  {card.details.map(([label, value]) => (
+                    <div className="grid min-w-0 grid-cols-[minmax(72px,.62fr)_minmax(0,1fr)] items-baseline gap-3 rounded-lg bg-white/75 px-3 py-2.5 dark:bg-slate-900/70" key={label}>
+                      <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-300">{label}</dt>
+                      <dd className="truncate text-right text-[14px] font-bold tabular-nums text-slate-950 dark:text-white">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             ))}
           </div>
@@ -567,7 +640,7 @@ function PromptPolicyEditor({
               onClick={() =>
                 update({
                   system_prompt:
-                    "你是客服助理。先确认商品依据，不承诺库存或价格；信息不足时请追问。",
+                    "你是客服助理。先确认商品依据；按商品工具事实回答库存，按有效报价回答价格；信息不足时请追问。",
                 })
               }
             >
@@ -707,6 +780,7 @@ function PromptPolicyEditor({
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/40"
           role="dialog"
           aria-modal="true"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setDrawer(null); }}
         >
           <aside className="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
@@ -913,7 +987,6 @@ export function AgentConfigPage() {
         <AgentPageHeader
           eyebrow="Agent 控制台"
           title="Agent 配置"
-          description="统一管理当前平台用户的模型、凭据、策略和商品服务。"
         />
         {dashboard.error ? (
           <SafeErrorPanel
@@ -933,7 +1006,6 @@ export function AgentConfigPage() {
       <AgentPageHeader
         eyebrow="Agent 控制台"
         title="Agent 配置"
-        description="所有设置属于当前平台用户，不存在“全局 Agent”或“系统统一配置”。"
         actions={
           <button
             type="button"
@@ -1046,7 +1118,6 @@ export function AgentRunsPage() {
       <AgentPageHeader
         eyebrow="Agent 控制台"
         title="运行记录"
-        description="任务、模型与工具调用记录共用一组筛选和服务端分页，可相互定位关联 Run。"
         actions={<div className="grid grid-cols-3 gap-x-5 gap-y-1 text-xs lg:grid-cols-6"><HeaderValue label="当前 Agent" value={user?.username || "当前用户"}/><HeaderValue label="作用域" value="当前平台用户"/><HeaderValue label="Agent 状态" value={dashboard.settings?.enabled ? "启用" : "停用"}/><HeaderValue label="触发方式" value={dashboard.settings?.trigger_mode === "incoming_draft" ? "消息草稿" : "手动调试"}/><HeaderValue label="Credential" value={dashboard.credentials.find(item => item.active)?.last_test_status === "healthy" ? "健康" : "异常"}/><HeaderValue label="商品服务" value={dashboard.settings?.active_product_source_id ? "已配置" : "未配置"}/></div>}
       />
       <AgentSectionCard className="flex min-h-0 flex-1 flex-col overflow-hidden p-0">
@@ -1198,6 +1269,7 @@ export function AgentRunsPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Run 详情"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}
         >
           <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">

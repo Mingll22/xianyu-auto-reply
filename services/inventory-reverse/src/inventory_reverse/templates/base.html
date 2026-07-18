@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Inventory Reverse{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body
+  data-page="{{ active_page }}"
+  data-auto-refresh="on"
+  data-initial-drawer-url="{{ initial_drawer_url or '' }}"
+  data-initial-drawer-title="{{ initial_drawer_title or '' }}"
+>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand-block">
+        <span class="brand-kicker">Inventory Reverse</span>
+        <h1>网店库存</h1>
+        <p>本地库存工作台</p>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="主导航">
+        <a class="sidebar-link {% if active_page == 'workspace' %}is-active{% endif %}" href="/">
+          <span>工作台</span>
+        </a>
+        <a class="sidebar-link {% if active_page == 'products' %}is-active{% endif %}" href="/products">
+          <span>商品库</span>
+        </a>
+        <a class="sidebar-link {% if active_page == 'runs' %}is-active{% endif %}" href="/runs">
+          <span>采集</span>
+        </a>
+        <a class="sidebar-link {% if active_page == 'logs' %}is-active{% endif %}" href="/logs">
+          <span>日志</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div>
+          <span class="sidebar-label">最近采集</span>
+          <strong data-status-field="last_collect_at_display" data-empty="暂无">{{ status.last_collect_at_display or "暂无" }}</strong>
+        </div>
+        <div>
+          <span class="sidebar-label">商品总数</span>
+          <strong data-status-field="product_count" data-empty="0">{{ status.product_count or 0 }}</strong>
+        </div>
+      </div>
+    </aside>
+
+    <section class="app-main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <span class="eyebrow">Local Console</span>
+          <h2>{% block topbar_title %}库存工作台{% endblock %}</h2>
+        </div>
+        <div class="topbar-actions">
+          <div class="status-pill status-pill-compact status-chip">
+            <span class="chip-label">登录</span>
+            <strong
+              class="status-badge"
+              data-kind="badge"
+              data-status-field="last_login_status"
+              data-state="{{ status.last_login_status or 'queued' }}"
+              data-empty="未验证"
+            >{{ status.last_login_status or "未验证" }}</strong>
+          </div>
+          <div class="status-pill status-pill-detail status-chip">
+            <span class="chip-label">调度</span>
+            <strong class="chip-value">下次 <span data-status-field="next_run_at_display" data-empty="-">{{ status.next_run_at_display or "-" }}</span></strong>
+            <small class="chip-meta">
+              <span
+                class="status-badge"
+                data-kind="boolean-badge"
+                data-boolean-field="scheduler_running"
+                data-true-label="运行中"
+                data-false-label="未启动"
+                data-true-state="success"
+                data-false-state="queued"
+                data-state="{{ 'success' if status.scheduler_running else 'queued' }}"
+              >{{ "运行中" if status.scheduler_running else "未启动" }}</span>
+            </small>
+          </div>
+          <div class="status-pill status-pill-detail status-chip">
+            <span class="chip-label">采集</span>
+            <strong class="chip-value">上次 <span data-status-field="last_collect_at_display" data-empty="-">{{ status.last_collect_at_display or "-" }}</span></strong>
+            <small class="chip-meta">
+              <span
+                class="status-badge"
+                data-kind="badge"
+                data-status-field="last_run.status"
+                data-state="{{ status.last_run.status if status.last_run and status.last_run.status else 'queued' }}"
+                data-empty="空闲"
+              >{{ status.last_run.status if status.last_run and status.last_run.status else "空闲" }}</span>
+            </small>
+          </div>
+          <button class="ghost-button" type="button" data-drawer-url="/partials/settings" data-drawer-title="配置">配置</button>
+          <button class="action-button" type="button" data-collect-button {% if not status.configured %}disabled{% endif %}>立即采集</button>
+        </div>
+      </header>
+
+      <main class="page-frame">
+        {% block content %}{% endblock %}
+      </main>
+    </section>
+  </div>
+
+  <div id="toast-root" class="toast-root" data-ui-feedback aria-live="polite"></div>
+
+  <div class="drawer-backdrop" data-drawer-backdrop hidden></div>
+  <aside class="app-drawer" data-drawer hidden aria-hidden="true">
+    <header class="drawer-header">
+      <div>
+        <span class="eyebrow">Detail</span>
+        <h3 data-drawer-title>详情</h3>
+      </div>
+      <button class="drawer-close" type="button" data-drawer-close aria-label="关闭">×</button>
+    </header>
+    <section class="drawer-body" data-drawer-content>
+      <div class="drawer-loading">正在加载…</div>
+    </section>
+  </aside>
+</body>
+</html>

@@ -328,6 +328,7 @@ export function CredentialManager() {
           role="dialog"
           aria-modal="true"
           aria-label={editing > 0 ? "编辑凭据" : "添加凭据"}
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null); }}
         >
           <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl dark:bg-slate-900">
             <header className="flex items-center justify-between border-b border-slate-200 p-5 dark:border-slate-700">
@@ -429,7 +430,6 @@ export function AgentCredentialPage() {
       <AgentPageHeader
         eyebrow="Agent 管理"
         title="模型与凭据"
-        description="仅管理当前平台用户的 Provider 凭据。"
       />
       <CredentialManager />
     </AgentPageShell>

@@ -1,0 +1,29 @@
+# Environment
+.env
+.env.local
+.venv/
+.python-version
+
+# Python
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.eggs/
+build/
+dist/
+wheels/
+*.egg-info/
+
+# IDE
+.idea/
+
+# Runtime data
+data/*.sqlite3
+data/*.sqlite
+data/*.db
+exports/*.csv
+exports/*.xlsx
+*.log
+
+# OS
+.DS_Store

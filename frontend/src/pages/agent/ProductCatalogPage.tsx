@@ -212,7 +212,6 @@ export function ProductCatalogPage() {
       <AgentPageHeader
         eyebrow="商品能力"
         title="商品查询"
-        description="分类、搜索与 Agent 商品工具复用当前用户的活动数据源和安全映射。"
         actions={
           <div className="flex items-center gap-4 text-xs">
             <span className="text-slate-500">
@@ -541,6 +540,7 @@ export function ProductCatalogPage() {
           role="dialog"
           aria-modal="true"
           aria-label="商品详情"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null); }}
         >
           <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
@@ -560,7 +560,7 @@ export function ProductCatalogPage() {
               </button>
             </header>
             <div className="min-h-0 flex-1 overflow-y-auto p-5">
-              <dl className="grid gap-3 sm:grid-cols-2">
+              <dl className="divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-800 dark:border-slate-800">
                 {[
                   ["Product ID", detail.product_id],
                   ["品牌", text(detail.brand)],
@@ -568,6 +568,8 @@ export function ProductCatalogPage() {
                   ["SKU", text(detail.sku)],
                   ["分类", text(detail.category_path)],
                   ["库存状态", stockLabel(detail.availability_state)],
+                  ["库存数量", detail.stock_quantity == null ? "未提供" : `${detail.stock_quantity}${detail.unit || ""}`],
+                  ["批发价格", detail.wholesale_price_yuan == null ? "未映射" : `¥${detail.wholesale_price_yuan}`],
                   ["规格", text(detail.specification)],
                   [
                     "更新时间",
@@ -577,21 +579,19 @@ export function ProductCatalogPage() {
                   ],
                 ].map(([label, value]) => (
                   <div
-                    className="rounded-lg bg-slate-50 p-3 dark:bg-slate-900"
+                    className="grid grid-cols-[minmax(120px,.34fr)_minmax(0,1fr)] items-baseline gap-4 py-3"
                     key={label}
                   >
-                    <dt className="text-xs text-slate-500 dark:text-slate-300">
+                    <dt className="text-xs font-medium text-slate-500 dark:text-slate-300">
                       {label}
                     </dt>
-                    <dd className="mt-1 break-words font-medium">{value}</dd>
+                    <dd className="break-words text-[15px] font-bold text-slate-950 dark:text-white">{value}</dd>
                   </div>
                 ))}
               </dl>
-              <div className="mt-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
-                <p className="text-xs text-slate-500 dark:text-slate-300">
-                  安全描述
-                </p>
-                <p className="mt-2 whitespace-pre-wrap text-sm leading-6">
+              <div className="mt-4 grid grid-cols-[minmax(120px,.34fr)_minmax(0,1fr)] gap-4 border-y border-slate-200 py-3 dark:border-slate-700">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-300">商品描述</p>
+                <p className="whitespace-pre-wrap text-[15px] font-semibold leading-6 text-slate-950 dark:text-white">
                   {text(detail.description)}
                 </p>
               </div>

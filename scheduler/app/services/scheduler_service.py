@@ -163,7 +163,13 @@ class SchedulerService:
         if get_settings().dev_health_only:
             self._agent_deepseek_health_task_handle = asyncio.create_task(self._run_agent_deepseek_health_loop())
             self._product_intelligence_health_task_handle = asyncio.create_task(self._run_product_intelligence_health_loop())
-            logger.info("[定时任务调度] 开发安全模式：仅启动 Agent 健康检查任务")
+            # Canonical conversation synchronization is read-only by contract:
+            # the provider exposes no send/update operation and the task remains
+            # controlled by its persisted enabled flag.  It is therefore safe
+            # to keep it available in development without starting legacy order,
+            # DM, delivery, backup, or other side-effect schedulers.
+            self._conversation_sync_task_handle = asyncio.create_task(self._run_conversation_sync_loop())
+            logger.info("[定时任务调度] 开发安全模式：启动 Agent 健康检查与只读会话同步")
             return
 
         # 启动任务循环

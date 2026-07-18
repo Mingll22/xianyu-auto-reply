@@ -158,7 +158,6 @@ export function AgentModelPage() {
       <AgentPageHeader
         eyebrow="配置"
         title="模型与凭据"
-        description="模型配置与自动触发彼此独立；保存本页不会改变 Agent 启用状态。"
       />
       {state.error && (
         <SafeErrorPanel
@@ -276,6 +275,7 @@ export function AgentModelPage() {
 }
 
 export function AgentReplyPolicyPage() {
+  const navigate = useNavigate();
   const state = useConfiguration();
   const [template, setTemplate] = useState("");
   const [composition, setComposition] = useState<PromptComposition | null>(null);
@@ -337,7 +337,8 @@ export function AgentReplyPolicyPage() {
   const platformPromptVersion=composition?.platform_prompt_version.match(/v\d+(?:\.\d+)*$/)?.[0]||'—';
   const platformPromptLength=composition?.platform_prompt.length||0;
   const dynamicPromptLength=composition?.dynamic_safety_prompt.length||0;
-  const totalPromptLength=composition?platformPromptLength+prompt.length+dynamicPromptLength:null;
+  const dynamicSalesPromptLength=composition?.dynamic_sales_prompt.length||0;
+  const totalPromptLength=composition?platformPromptLength+prompt.length+dynamicPromptLength+dynamicSalesPromptLength:null;
   const savePermission = async (
     group: AgentToolGroup,
     allowAll: boolean,
@@ -363,7 +364,6 @@ export function AgentReplyPolicyPage() {
       <AgentPageHeader
         eyebrow="配置"
         title="回复策略"
-        description="业务提示词可编辑；固定平台 Prompt 与 Safety Policy 动态注入只读展示，并按同一顺序进入 Runtime。"
       />
       {state.error && (
         <SafeErrorPanel
@@ -375,7 +375,7 @@ export function AgentReplyPolicyPage() {
       <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(420px,1fr)]">
         <AgentSectionCard className="flex min-h-0 flex-col overflow-hidden p-0">
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3 dark:border-slate-700 dark:bg-slate-900">
-            <div className="flex items-center gap-1.5"><h2 className="font-bold tracking-tight text-[#173b3d] dark:text-white">Prompt 编排画布</h2><SectionHelp label="Prompt 编排画布说明">三层内容共同构成 Runtime 系统指令；只有中间的业务层允许当前管理员编辑。</SectionHelp></div>
+            <div className="flex items-center gap-1.5"><h2 className="font-bold tracking-tight text-[#173b3d] dark:text-white">Prompt 编排画布</h2><SectionHelp label="Prompt 编排画布说明">四层内容共同构成 Runtime 系统指令；只有业务层允许当前管理员在本页编辑，销售层来自版本化销售策略。</SectionHelp></div>
             <span className="text-xs font-semibold tabular-nums text-slate-500">总计 <strong className="ml-1 text-sm text-teal-700">{totalPromptLength??'—'}</strong> 字符</span>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto bg-[#f5f7f5] dark:bg-slate-950/30">
@@ -394,6 +394,14 @@ export function AgentReplyPolicyPage() {
             <section className="grid gap-4 border-t border-slate-200 px-5 py-4 sm:grid-cols-[148px_minmax(0,1fr)] dark:border-slate-700">
               <div className="flex min-h-full flex-col items-start justify-center py-2"><div className="flex items-center gap-2"><Braces className="text-indigo-400" size={21}/><span className="font-mono text-[10px] font-bold tracking-[0.18em] text-indigo-600">03 / POLICY</span></div><div className="mt-4 flex items-center gap-1"><h3 className="whitespace-nowrap text-sm font-bold leading-5 text-[#173b3d] dark:text-white">动态安全策略注入</h3><SectionHelp label="动态安全策略注入说明">内容由当前启用的 Safety Policy 规则实时生成，规则修改后这里会随版本更新。</SectionHelp></div><span className="mt-2 text-[10px] font-bold leading-4 text-indigo-700">{composition?`v${composition.safety_policy_version} · ${dynamicPromptLength} 字符 · 只读`:'— 字符 · 只读'}</span></div>
               <pre className="min-w-0 whitespace-pre-wrap rounded-[14px] border border-slate-200 bg-white px-4 py-3.5 text-[13px] leading-7 text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{composition?.dynamic_safety_prompt||'正在加载动态安全策略…'}</pre>
+            </section>
+
+            <section className="grid gap-4 border-t border-slate-200 bg-emerald-50/35 px-5 py-4 sm:grid-cols-[148px_minmax(0,1fr)] dark:border-slate-700 dark:bg-emerald-950/10">
+              <div className="flex min-h-full flex-col items-start justify-center py-2"><div className="flex items-center gap-2"><Truck className="text-emerald-500" size={21}/><span className="font-mono text-[10px] font-bold tracking-[0.18em] text-emerald-700">04 / SALES</span></div><div className="mt-4 flex items-center gap-1"><h3 className="whitespace-nowrap text-sm font-bold leading-5 text-[#173b3d] dark:text-white">动态销售策略注入</h3><SectionHelp label="动态销售策略注入说明">运费、发货、售后与退货等公开政策由版本化销售策略实时生成；成本、利润和硬底价不会进入 Prompt。</SectionHelp></div><span className="mt-2 text-[10px] font-bold leading-4 text-emerald-700">{composition?`v${composition.sales_policy_version} · ${dynamicSalesPromptLength} 字符 · 只读`:'— 字符 · 只读'}</span></div>
+              <div className="min-w-0">
+                <pre className="whitespace-pre-wrap rounded-[14px] border border-emerald-200 bg-white px-4 py-3.5 text-[13px] leading-7 text-slate-700 shadow-sm dark:border-emerald-900/70 dark:bg-slate-900 dark:text-slate-200">{composition?.dynamic_sales_prompt||'正在加载动态销售策略…'}</pre>
+                <button type="button" className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-emerald-700 hover:text-emerald-900" onClick={()=>navigate('/admin/agent/pricing')}>前往销售策略 <ArrowRight size={13}/></button>
+              </div>
             </section>
           </div>
           <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 bg-white px-5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
@@ -570,12 +578,7 @@ function ToolGroupPermission({
 
 export function AgentProductSourcesPage() {
   return (
-    <AgentPageShell>
-      <AgentPageHeader
-        eyebrow="商品能力"
-        title="商品数据源"
-        description="为当前用户声明式映射并测试真实库存服务；不会创建通用 HTTP Tool。"
-      />
+    <AgentPageShell workspace>
       <ProductSourceManager />
     </AgentPageShell>
   );
@@ -593,7 +596,7 @@ export function AgentPricingPage() {
   const [policy, setPolicy] = useState<PricingPolicy | null>(null);
   const [form, setForm] = useState<Record<string, string | boolean | string[]>>({
     enabled: false,
-    selected_cost_fields: ["recprice", "costprice", "dprecprice", "preprice"],
+    selected_cost_fields: ["preprice"],
     minimum_profit_rate: "10",
     target_profit_rate_min: "20",
     target_profit_rate_max: "30",
@@ -623,7 +626,7 @@ export function AgentPricingPage() {
         if (!value) return;
         setForm({
           enabled: value.enabled,
-          selected_cost_fields: value.selected_cost_fields_json,
+          selected_cost_fields: ["preprice"],
           minimum_profit_rate:
             value.minimum_profit_rate_bps == null
               ? ""
@@ -666,7 +669,7 @@ export function AgentPricingPage() {
   const text = (key: string) => String(form[key] ?? "");
   const number = (key: string, scale = 1) =>
     text(key) === "" ? null : Math.round(Number(text(key)) * scale);
-  const selected = form.selected_cost_fields as ProtectedCostField[];
+  const selected: ProtectedCostField[] = ["preprice"];
   const shippingPolicy = text("shipping_policy");
   const completeKeys = ["minimum_profit_rate","target_profit_rate_min","target_profit_rate_max","min_absolute_profit","initial_target","counter_target","final_target","max_rounds","quote_ttl","price_freshness",...(shippingPolicy==="seller_paid"?["shipping_cost"]:[])];
   const complete = selected.length > 0 && completeKeys.every((key) => text(key) !== "" && Number.isFinite(Number(text(key))));
@@ -748,8 +751,8 @@ export function AgentPricingPage() {
         <div className="min-w-0">
           {!complete&&<div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium leading-5 text-amber-900">参数尚未齐全，自动报价保持禁用且不会输出数字报价。</div>}
           <fieldset>
-            <legend className="text-sm font-medium">受保护成本候选字段</legend>
-            <div className="mt-2 flex flex-wrap gap-2">{(["recprice","costprice","dprecprice","preprice"] as ProtectedCostField[]).map((field) => {const active=selected.includes(field);return <label key={field} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold shadow-sm transition ${active?'border-emerald-300 bg-emerald-50 text-emerald-800':'border-slate-200 bg-white text-slate-600 hover:border-slate-300'}`}><input className="sr-only" type="checkbox" checked={active} onChange={(event) => set("selected_cost_fields", event.target.checked ? [...selected,field] : selected.filter((item) => item !== field))}/><span className={`flex h-4 w-4 items-center justify-center rounded border ${active?'border-emerald-600 bg-emerald-600 text-white':'border-slate-300'}`}>{active&&<CheckCircle2 size={11}/>}</span><code>{field}</code></label>})}</div>
+            <legend className="text-sm font-medium">议价成本基准</legend>
+            <div className="mt-2 grid grid-cols-[minmax(120px,.34fr)_minmax(0,1fr)_auto] items-center gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3"><span className="text-xs font-medium text-slate-500">批发价格字段</span><span className="text-[15px] font-bold text-slate-950"><code>preprice</code> → 批发价成本基准</span><span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700"><CheckCircle2 size={14}/>已启用</span></div>
           </fieldset>
           <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <PricingMetricField name="minimum_profit_rate" label="最低利润率" suffix="%" value={text("minimum_profit_rate")} onChange={(value)=>set("minimum_profit_rate",value)}/>
@@ -1095,7 +1098,6 @@ export function CustomerReadinessOverviewPage() {
       <AgentPageHeader
         eyebrow="总览"
         title="Agent 总览"
-        description="当前用户的真实商品问答就绪中心；就绪不代表自动发送。"
         actions={
           <button
             type="button"

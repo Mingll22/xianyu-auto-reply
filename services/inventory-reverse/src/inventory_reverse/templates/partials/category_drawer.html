@@ -1,0 +1,24 @@
+<section class="drawer-section">
+  <div class="drawer-section-head">
+    <div>
+      <h3>{{ category.text }}</h3>
+      <p>{{ category.path or "-" }}</p>
+    </div>
+    <span class="status-badge" data-state="info">{{ category.subtree_product_count or 0 }}</span>
+  </div>
+
+  <dl class="detail-list">
+    <div><dt>data_id</dt><dd>{{ category.data_id or "-" }}</dd></div>
+    <div><dt>typeid</dt><dd>{{ category.typeid or "-" }}</dd></div>
+    <div><dt>partypeid</dt><dd>{{ category.partypeid or "-" }}</dd></div>
+    <div><dt>parid</dt><dd>{{ category.parid or "-" }}</dd></div>
+    <div><dt>level</dt><dd>{{ category.leveal or "-" }}</dd></div>
+    <div><dt>direct</dt><dd>{{ category.direct_product_count or 0 }}</dd></div>
+    <div><dt>subtree</dt><dd>{{ category.subtree_product_count or 0 }}</dd></div>
+  </dl>
+
+  <details class="raw-details">
+    <summary>原始分类</summary>
+    <pre class="code-preview">{{ category.raw_json or "{}" }}</pre>
+  </details>
+</section>

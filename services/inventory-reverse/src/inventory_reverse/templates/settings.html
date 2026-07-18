@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block topbar_title %}配置 / 账号与采集参数{% endblock %}
+{% block content %}
+<section class="settings-page">
+  {% if request.query_params.get("saved") == "1" %}
+  <section class="alert {{ 'alert-success' if request.query_params.get('auth') == 'success' else 'alert-danger' }}">
+    {% if request.query_params.get("auth") == "success" %}
+    配置已保存，并且登录验证成功。
+    {% else %}
+    配置已保存，但登录验证失败，请检查账号信息或查看失败摘要。
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <section class="metric-strip metric-strip-3">
+    <article class="metric-card">
+      <span class="metric-label">验证状态</span>
+      <div class="metric-inline">
+        <strong data-status-field="last_login_status" data-empty="未验证">{{ status.last_login_status or "未验证" }}</strong>
+        <span class="status-badge" data-kind="badge" data-status-field="last_login_status" data-state="{{ status.last_login_status or 'neutral' }}">{{ status.last_login_status or "未验证" }}</span>
+      </div>
+      <p class="metric-copy" data-status-field="last_login_at_display" data-empty="暂无">{{ status.last_login_at_display or "暂无" }}</p>
+    </article>
+    <article class="metric-card">
+      <span class="metric-label">Session 掩码</span>
+      <div class="metric-inline">
+        <strong class="metric-mono" data-status-field="masked_session_id" data-empty="暂无">{{ status.masked_session_id or "暂无" }}</strong>
+        <span class="status-badge" data-state="{{ 'success' if status.masked_session_id else 'queued' }}">脱敏</span>
+      </div>
+      <p class="metric-copy">只显示前后少量字符，不回显真实 Cookie。</p>
+    </article>
+    <article class="metric-card">
+      <span class="metric-label">失败摘要</span>
+      <div class="metric-copy" data-status-field="last_login_error" data-empty="暂无失败记录">{{ status.last_login_error or "暂无失败记录" }}</div>
+      <div class="inline-feedback" data-auth-feedback hidden></div>
+    </article>
+  </section>
+
+  <section class="settings-layout">
+    <form method="post" class="form-card">
+      <div class="form-card-head">
+        <div>
+          <h3>登录配置</h3>
+          <p>保存后立即执行一次登录验证，只验证业务 Cookie，不采商品。</p>
+        </div>
+        <button type="button" class="ghost-button" data-test-auth-button>测试登录</button>
+      </div>
+      <div class="form-grid">
+        <label>
+          <span>company_name</span>
+          <input name="company_name" value="{{ settings.company_name }}" required autocomplete="organization">
+        </label>
+        <label>
+          <span>username_plain</span>
+          <input name="username_plain" value="{{ settings.username_plain }}" required autocomplete="username">
+        </label>
+        <label class="field-span-2">
+          <span>password_plain</span>
+          <input type="password" name="password_plain" placeholder="留空表示保留旧密码" autocomplete="current-password">
+          <small>当前掩码：{{ settings.password_mask or "未配置" }}</small>
+        </label>
+      </div>
+
+      <div class="form-card-head">
+        <div>
+          <h3>采集配置</h3>
+          <p>分类正则和自动调度频率。</p>
+        </div>
+      </div>
+      <div class="form-grid">
+        <label>
+          <span>category_re</span>
+          <input name="category_re" value="{{ settings.category_re }}" required>
+        </label>
+        <label>
+          <span>interval_minutes</span>
+          <input type="number" min="1" name="interval_minutes" value="{{ settings.interval_minutes }}" required>
+        </label>
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="action-button">保存并验证登录</button>
+        <a class="ghost-button" href="/">返回概览</a>
+      </div>
+    </form>
+
+    <aside class="settings-side">
+      <section class="panel info-panel">
+        <div class="panel-head compact-head">
+          <div>
+            <h3>说明</h3>
+            <p>本地单机使用场景。</p>
+          </div>
+        </div>
+        <ul class="plain-list">
+          <li>密码留空表示保留旧密码。</li>
+          <li>失败摘要会自动脱敏，不显示明文密码、完整 Cookie、完整 SessionId。</li>
+          <li>当前密码存储在本地 SQLite，适合本机使用，不适合多用户生产部署。</li>
+        </ul>
+      </section>
+
+      <section class="panel info-panel">
+        <div class="panel-head compact-head">
+          <div>
+            <h3>调度状态</h3>
+            <p>保存配置后会自动刷新调度器。</p>
+          </div>
+        </div>
+        <dl class="detail-list detail-list-compact">
+          <div><dt>调度状态</dt><dd>{{ "运行中" if status.scheduler_running else "未启动" }}</dd></div>
+          <div><dt>下次执行</dt><dd>{{ status.next_run_at_display or "未计划" }}</dd></div>
+          <div><dt>最近采集</dt><dd>{{ status.last_collect_at_display or "暂无" }}</dd></div>
+        </dl>
+      </section>
+    </aside>
+  </section>
+</section>
+{% endblock %}

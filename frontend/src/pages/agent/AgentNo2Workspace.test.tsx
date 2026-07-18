@@ -12,7 +12,8 @@ describe('Agent NO2 production workspace', () => {
   })
 
   it('formats token counts with fixed K M B precision while preserving zero', () => {
-    expect(formatCompactCount(0)).toBe('0')
+    expect(formatCompactCount(0)).toBe('0.00')
+    expect(formatCompactCount(12)).toBe('12.00')
     expect(formatCompactCount(1250)).toBe('1.25K')
     expect(formatCompactCount(2_000_000)).toBe('2.00M')
     expect(formatCompactCount(3_500_000_000)).toBe('3.50B')

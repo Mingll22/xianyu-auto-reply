@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Runs{% endblock %}
+{% block topbar_title %}采集{% endblock %}
+{% block content %}
+<script id="runs-page-config" type="application/json">{{ initial_query | tojson }}</script>
+<section class="screen-layout runs-layout" data-runs-page>
+  <article class="panel runs-current-panel runs-summary-panel">
+    <div class="runs-summary-row">
+      <div class="summary-chip"><span>状态</span><strong data-status-field="last_run.status" data-empty="空闲">{{ status.last_run.status if status.last_run and status.last_run.status else "空闲" }}</strong></div>
+      <div class="summary-chip"><span>阶段</span><strong data-status-field="progress.stage" data-empty="暂无">{{ status.progress.stage or "暂无" }}</strong></div>
+      <div class="summary-chip summary-chip-wide"><span>当前节点</span><strong data-status-field="progress.current_node_text" data-empty="暂无">{{ status.progress.current_node_text or "暂无" }}</strong></div>
+      <div class="summary-chip"><span>节点</span><strong><span data-status-field="progress.completed_node_count">{{ status.progress.completed_node_count or 0 }}</span>/<span data-status-field="progress.matched_node_count">{{ status.progress.matched_node_count or 0 }}</span></strong></div>
+      <div class="summary-chip"><span>分页</span><strong><span data-status-field="progress.success_page_count">{{ status.progress.success_page_count or 0 }}</span>/<span data-status-field="progress.requested_page_count">{{ status.progress.requested_page_count or 0 }}</span></strong></div>
+      <div class="summary-chip"><span>商品</span><strong data-status-field="progress.total_product_count">{{ status.progress.total_product_count or 0 }}</strong></div>
+      <div class="summary-chip"><span>新增</span><strong data-status-field="progress.inserted_count">{{ status.progress.inserted_count or 0 }}</strong></div>
+      <div class="summary-chip"><span>更新</span><strong data-status-field="progress.updated_count">{{ status.progress.updated_count or 0 }}</strong></div>
+      <div class="summary-chip"><span>未变</span><strong data-status-field="progress.unchanged_count">{{ status.progress.unchanged_count or 0 }}</strong></div>
+      {% if current_run %}
+      <button class="ghost-button compact-button" type="button" data-drawer-url="/partials/runs/{{ current_run.id }}" data-drawer-title="采集详情 #{{ current_run.id }}">详情</button>
+      {% endif %}
+    </div>
+  </article>
+
+  <article class="panel list-panel">
+    <div class="panel-head">
+      <div>
+        <h3>运行记录</h3>
+        <p data-runs-summary>准备加载</p>
+      </div>
+    </div>
+    <div class="table-scroll" id="runs-table-region">
+      <div class="loading-block">正在加载采集记录…</div>
+    </div>
+    <div class="pagination-bar" id="runs-pagination"></div>
+  </article>
+</section>
+{% endblock %}

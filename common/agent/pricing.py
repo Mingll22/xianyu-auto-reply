@@ -251,6 +251,29 @@ class PriceIntentDetector:
         return any(not cls._MODEL.fullmatch(token) for token in tokens) and False
 
 
+_QUANTITY_PATTERN = re.compile(
+    r"(?:买|要|拿|来|订|购买|想买)?\s*(\d{1,3}|[一二两三四五六七八九十]{1,3})\s*(?:支|件|个|把|套|盒|份)",
+    re.I,
+)
+
+
+def requested_quantity(text: str, *, default: int = 1) -> int:
+    """Extract an explicitly requested merchandise quantity, without treating model numbers as quantities."""
+    match = _QUANTITY_PATTERN.search(str(text or ""))
+    if not match:
+        return default
+    raw = match.group(1)
+    if raw.isdigit():
+        return max(1, int(raw))
+    digits = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if raw == "十":
+        return 10
+    if "十" in raw:
+        tens, ones = raw.split("十", 1)
+        return (digits.get(tens, 1) * 10) + digits.get(ones, 0)
+    return digits.get(raw, default)
+
+
 def _chinese_amount_to_fen(text: str) -> int | None:
     if "一分钱" in text:
         return 1
@@ -287,11 +310,32 @@ class QuoteBoundOutputValidator:
         *,
         price_intent: bool,
         quote: PublicQuoteDTO | dict[str, Any] | None,
+        allow_reviewed_price_policy: bool = False,
         now: datetime | None = None,
     ) -> str:
         amounts = extract_price_amounts(text)
         if not amounts:
-            if price_intent and quote is None:
+            decision = (
+                quote.decision
+                if isinstance(quote, PublicQuoteDTO)
+                else str(quote.get("decision") or "")
+                if isinstance(quote, dict)
+                else ""
+            )
+            approved_price_fen = (
+                quote.approved_price_fen
+                if isinstance(quote, PublicQuoteDTO)
+                else quote.get("approved_price_fen")
+                if isinstance(quote, dict)
+                else None
+            )
+            quote_has_public_amount = bool(
+                decision in {"approved", "counter"}
+                and approved_price_fen is not None
+            )
+            if price_intent and quote_has_public_amount:
+                raise PricingError("quote_amount_missing")
+            if price_intent and not quote_has_public_amount:
                 safe_deferral = any(phrase in text for phrase in (
                     "价格需要进一步确认",
                     "价格需要确认",
@@ -300,7 +344,15 @@ class QuoteBoundOutputValidator:
                     "价格需要人工确认",
                     "价格这边需要再确认一下",
                 ))
-                if not safe_deferral:
+                reviewed_policy_reply = bool(
+                    allow_reviewed_price_policy
+                    and re.search(
+                        r"(?:当前|目前|这款|该商品)?(?:标价|价格)?(?:暂不|暂时不|目前不)"
+                        r"(?:支持)?(?:直接)?(?:降价|优惠|议价|还价|改价|降低)",
+                        text,
+                    )
+                )
+                if not safe_deferral and not reviewed_policy_reply:
                     raise PricingError("quote_required")
             return text
         if len(amounts) != 1 or quote is None:
@@ -315,6 +367,19 @@ class QuoteBoundOutputValidator:
         if amounts[0] != public.approved_price_fen:
             raise PricingError("quote_amount_mismatch")
         return text
+
+
+def public_quote_reply(question: str, quote: PublicQuoteDTO | dict[str, Any]) -> str:
+    """Render the one exact public amount already approved by the Quote DTO."""
+    public = quote if isinstance(quote, PublicQuoteDTO) else PublicQuoteDTO.model_validate(quote)
+    if public.decision not in {"approved", "counter"} or public.approved_price_fen is None:
+        raise PricingError("quote_required")
+    amount = (Decimal(public.approved_price_fen) / Decimal(100)).quantize(Decimal("0.01"))
+    amount_text = format(amount, "f").rstrip("0").rstrip(".")
+    quantity = requested_quantity(question)
+    unit = next((candidate for candidate in ("支", "件", "个", "把", "套", "盒", "份") if candidate in str(question or "")), "件")
+    numeral = {1: "一", 2: "两", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九", 10: "十"}.get(quantity, str(quantity))
+    return f"{numeral}{unit}一共{amount_text}元" if quantity > 1 else f"这款当前可给到{amount_text}元"
 
 
 class PricingPolicyEngine:
@@ -385,13 +450,14 @@ class PricingPolicyEngine:
         if invalid_price_source or cost_fen is None:
             decision, approved = "manual_review", None
         else:
+            total_cost_fen = cost_fen * quantity
             effective_min = int(policy.minimum_profit_rate_bps)
             effective_abs = int(override.min_absolute_profit_fen) if override and override.min_absolute_profit_fen is not None else int(policy.min_absolute_profit_fen)
             shipping_cost = int(policy.shipping_cost_fen)
-            hard_floor = minimum_sale_price_fen(cost_fen, effective_min, effective_abs, shipping_cost)
+            hard_floor = minimum_sale_price_fen(total_cost_fen, effective_min, effective_abs, shipping_cost)
             target_field = {"initial": "initial_markup_bps", "counter": "counter_markup_bps", "final": "final_markup_bps"}[negotiation_stage]
             target_margin = int(getattr(override, target_field)) if override and getattr(override, target_field) is not None else int(getattr(policy, target_field))
-            target = max(hard_floor, markup_target_price_fen(cost_fen, target_margin, shipping_cost))
+            target = max(hard_floor, markup_target_price_fen(total_cost_fen, target_margin, shipping_cost))
             decision, approved = "counter", target
             if negotiation_stage == "final" and offer is not None:
                 if offer >= target:
@@ -420,7 +486,7 @@ class PricingPolicyEngine:
             currency=_CURRENCY, decision=decision, public_reason_code="approved" if decision == "approved" else "price_requires_confirmation" if decision == "manual_review" else "rejected" if decision == "reject" else "counter_offer",
             policy_version=policy.version, policy_snapshot_hash=snapshot_hash, product_source_id=source.id,
             product_source_version=source.version, product_price_freshness_at=freshness, quote_expires_at=expires,
-            status="active", private_cost_fen=cost_fen, private_hard_floor_fen=hard_floor, private_target_fen=target,
+            status="active", private_cost_fen=(cost_fen * quantity if cost_fen is not None else None), private_hard_floor_fen=hard_floor, private_target_fen=target,
             private_snapshot_json={"source_hash": source_hash, "override_version": override.version if override else None},
         )
         self.session.add(row)

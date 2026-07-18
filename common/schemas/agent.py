@@ -147,6 +147,11 @@ class MetricsBucket(BaseModel):
     tool_average_latency_ms: float | None = None
     agent_average_latency_ms: float | None = None
     agent_p95_latency_ms: float | None = None
+    provider_p95_latency_ms: float | None = None
+    tool_p95_latency_ms: float | None = None
+    agent_last_completed_at: datetime | None = None
+    provider_last_completed_at: datetime | None = None
+    tool_last_completed_at: datetime | None = None
     last_completed_at: datetime | None = None
 
 

@@ -1,14 +1,217 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from datetime import datetime, timezone
 
 import pytest
 
 from common.agent.context_builder import ContextBuilder
+from common.schemas.agent_tool_group import OpenAPIImportRequest
 from common.services.agent_execution_events import safe_event_summary
 from common.services.product_source_router import ProductSourceError, SafeProductHttpClient, validate_endpoint_path, validate_source_mapping
 from common.schemas.product_intelligence import ProductSearchInput
 from common.services.product_source_router import ProductSourceRouter
+from common.services.openapi_import import capability_field_mapping, parse_openapi
+from common.services.openapi_runtime import mapped_input_schema
+
+
+def test_openapi_import_preserves_extra_selected_tools_and_requires_core_capabilities():
+    payload = OpenAPIImportRequest(
+        name="inventory",
+        base_url="http://inventory-reverse:18080",
+        mode="append",
+        source_id=9,
+        selected_operation_ids=["list_categories", "search_products", "get_product", "list_brands", "stock_summary"],
+        capability_operation_ids={
+            "categories": "list_categories",
+            "search": "search_products",
+            "detail": "get_product",
+        },
+        document={"openapi": "3.1.0", "paths": {}},
+    )
+    assert payload.selected_operation_ids == ["list_categories", "search_products", "get_product", "list_brands", "stock_summary"]
+    with pytest.raises(ValueError, match="openapi_product_capabilities_must_be_unique"):
+        OpenAPIImportRequest(
+            name="inventory",
+            base_url="http://inventory-reverse:18080",
+            capability_operation_ids={
+                "categories": "same",
+                "search": "same",
+                "detail": "get_product",
+            },
+            document={"openapi": "3.1.0", "paths": {}},
+        )
+
+
+def test_openapi_import_builds_leaf_tree_mappings_for_stock_wholesale_and_secrets():
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/products": {
+                "get": {
+                    "operationId": "search_products",
+                    "parameters": [
+                        {"name": "q", "in": "query", "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 3}},
+                    ],
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "items": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "required": ["id", "fullname"],
+                                                    "properties": {
+                                                        "id": {"type": "string"},
+                                                        "fullname": {"type": "string"},
+                                                        "qty": {"type": "number", "minimum": 0},
+                                                        "preprice": {"type": "number", "minimum": 0},
+                                                        "raw_json": {"type": "string"},
+                                                    },
+                                                },
+                                            },
+                                            "total": {"type": "integer", "minimum": 0},
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    operation = parse_openapi(document)[0]
+    output = operation["field_mapping_json"]["output"]
+    assert set(output) == {"items.id", "items.fullname", "items.qty", "items.preprice", "items.raw_json", "total"}
+    assert output["items.qty"]["mappable"] is True
+    assert output["items.preprice"]["mappable"] is True
+    assert output["items.raw_json"]["mappable"] is False
+    mapped = capability_field_mapping(
+        operation,
+        capability="search",
+        parameter_mapping={"search": {"query": "q", "limit": "limit"}},
+        response_mapping={
+            "search": {
+                "items_path": "items",
+                "total_path": "total",
+                "fields": {
+                    "product_id": "id",
+                    "title": "fullname",
+                    "stock_quantity": "qty",
+                },
+            }
+        },
+        protected_price_mapping={"preprice": "preprice"},
+    )
+    assert mapped["input"]["q"] == {
+        **mapped["input"]["q"],
+        "internal_name": "query",
+        "mapped": True,
+    }
+    assert mapped["output"]["items.qty"]["internal_name"] == "stock_quantity"
+    assert mapped["output"]["items.preprice"]["internal_name"] == "wholesale_price_yuan"
+    assert mapped["output"]["items.raw_json"]["mapped"] is False
+
+
+def test_openapi_mapping_promotes_legacy_quantity_and_unit_to_inventory_fields():
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/products": {
+                "get": {
+                    "operationId": "products",
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "items": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "id": {"type": "string"},
+                                                        "fullname": {"type": "string"},
+                                                        "qty": {"type": "number"},
+                                                        "ptypeunit": {"type": "string"},
+                                                    },
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    operation = parse_openapi(document)[0]
+    mapped = capability_field_mapping(
+        operation,
+        capability="search",
+        parameter_mapping={},
+        response_mapping={
+            "search": {
+                "items_path": "items",
+                "fields": {
+                    "product_id": "id",
+                    "title": "fullname",
+                    "availability_state": "qty",
+                },
+            }
+        },
+    )
+
+    assert mapped["output"]["items.qty"]["internal_name"] == "stock_quantity"
+    assert mapped["output"]["items.qty"]["mapped"] is True
+    assert mapped["output"]["items.ptypeunit"]["internal_name"] == "unit"
+    assert mapped["output"]["items.ptypeunit"]["mapped"] is True
+
+
+def test_openapi_runtime_schema_uses_operator_mapping_names_only():
+    tool = SimpleNamespace(
+        input_schema_json={
+            "type": "object",
+            "properties": {
+                "q": {"type": "string"},
+                "limit": {"type": "integer", "default": 3},
+            },
+            "required": ["q"],
+        },
+        field_mapping_json={
+            "input": {
+                "q": {"internal_name": "query", "mapped": True, "mappable": True},
+                "limit": {"internal_name": "page_size", "mapped": False, "mappable": True},
+            }
+        },
+    )
+    assert mapped_input_schema(tool) == {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    }
+    with pytest.raises(ValueError, match="openapi_product_capabilities_must_be_selected"):
+        OpenAPIImportRequest(
+            name="inventory",
+            base_url="http://inventory-reverse:18080",
+            selected_operation_ids=["list_categories", "search_products", "list_brands"],
+            capability_operation_ids={
+                "categories": "list_categories",
+                "search": "search_products",
+                "detail": "get_product",
+            },
+            document={"openapi": "3.1.0", "paths": {}},
+        )
 
 
 def _mapping():
@@ -100,6 +303,7 @@ def _live_source():
                     "product_id": "id", "title": "fullname", "sku": "usercode",
                     "model_or_sku": "usercode", "category_id": "typeid",
                     "category_path": "matched_category_path_display", "availability_state": "qty",
+                    "stock_quantity": "qty", "unit": "ptypeunit",
                     "specification": "standard", "image_available": "pic_url",
                     "updated_at": "modifiedtime_iso",
                 },
@@ -110,7 +314,7 @@ def _live_source():
 
 
 @pytest.mark.asyncio
-async def test_live_inventory_mapping_has_owner_admin_wholesale_but_model_stays_price_free(monkeypatch):
+async def test_live_inventory_mapping_exposes_stock_to_model_but_keeps_wholesale_pricing_only(monkeypatch):
     router = ProductSourceRouter(SimpleNamespace(), 7)
     router.source = _live_source()
     raw = {
@@ -141,9 +345,76 @@ async def test_live_inventory_mapping_has_owner_admin_wholesale_but_model_stays_
     payload = page.model_dump()
     assert "recprice" not in str(payload) and "costprice" not in str(payload) and "raw_json" not in str(payload)
     model_rows, _ = await router.search_page(ProductSearchInput(query="Clash", only_in_stock=True, limit=10))
-    assert "stock_quantity" not in model_rows[0].model_dump()
-    assert "unit" not in model_rows[0].model_dump()
+    assert model_rows[0].stock_quantity == 3
+    assert model_rows[0].unit == "支"
     assert "wholesale_price_yuan" not in model_rows[0].model_dump()
+
+
+@pytest.mark.asyncio
+async def test_owner_catalog_detail_includes_stock_unit_and_wholesale_price(monkeypatch):
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    router.source = _live_source()
+    raw = {
+        "id": "p-1",
+        "fullname": "Wilson Clash V3",
+        "usercode": "SKU-1",
+        "typeid": "cat-1",
+        "matched_category_path_display": ["球拍", "网球拍"],
+        "qty": 3,
+        "ptypeunit": "支",
+        "preprice": "128.5",
+        "standard": "100平方英寸",
+        "pic_url": "",
+        "modifiedtime_iso": "2026-07-01T00:00:00Z",
+    }
+
+    async def request(capability, values):
+        assert capability == "detail"
+        assert values == {"product_id": "p-1"}
+        return raw, 200, 1
+
+    monkeypatch.setattr(router, "_request", request)
+    item = await router.catalog_product("p-1")
+
+    assert item.stock_quantity == 3
+    assert item.unit == "支"
+    assert item.wholesale_price_yuan == "128.50"
+
+
+@pytest.mark.asyncio
+async def test_live_inventory_numeric_yuan_prices_are_normalized_before_pricing(monkeypatch):
+    policy = SimpleNamespace(
+        pricing_basis_mode="cost_markup_v1",
+        selected_cost_fields_json=["recprice", "preprice"],
+    )
+
+    class Result:
+        def scalar_one_or_none(self):
+            return policy
+
+    class Session:
+        async def execute(self, _statement):
+            return Result()
+
+    router = ProductSourceRouter(Session(), 7)
+    router.source = _live_source()
+
+    async def request(capability, values):
+        assert capability == "detail"
+        assert values["product_id"] == "p-1"
+        return {
+            "id": "p-1",
+            "recprice": 840.0,
+            "preprice": 850,
+            "modifiedtime_iso": "2026-07-17T00:00:00Z",
+        }, 200, 5
+
+    monkeypatch.setattr(router, "_request", request)
+    started = datetime.now(timezone.utc)
+    protected = await router.protected_price("p-1")
+    finished = datetime.now(timezone.utc)
+    assert protected["cost_basis_fen"] == 85_000
+    assert started <= protected["freshness_at"] <= finished
 
 
 @pytest.mark.asyncio

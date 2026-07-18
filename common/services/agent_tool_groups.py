@@ -11,7 +11,7 @@ from common.models import AgentProductSource, AgentToolDefinition, AgentToolGrou
 from common.services.product_source_router import validate_endpoint_path, validate_source_mapping
 
 
-APPROVED_TOOL_KINDS = frozenset({"product_http_get_v1"})
+APPROVED_TOOL_KINDS = frozenset({"product_http_get_v1", "openapi_http_get_v1"})
 PRODUCT_TOOL_META = {
     "product.list_categories": ("读取商品分类", "categories", "category_tree"),
     "product.search_products": ("搜索商品", "search", "product_search"),
@@ -99,6 +99,15 @@ async def ensure_product_source_tool_group(
         else:
             for key, value in values.items():
                 setattr(row, key, value)
+
+    for row in existing.values():
+        if row.tool_kind != "openapi_http_get_v1":
+            continue
+        row.read_only = True
+        row.method = "GET"
+        row.timeout_seconds = source.timeout_seconds
+        row.enabled = source.enabled
+        row.version = source.version
 
     permission = (await session.execute(select(AgentToolPermission).where(
         AgentToolPermission.platform_user_id == source.platform_user_id,

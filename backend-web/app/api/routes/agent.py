@@ -5,18 +5,20 @@ from datetime import datetime, timezone
 from typing import Literal
 import json
 import os
+import re
 import time
 from types import SimpleNamespace
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from common.models import AgentGlobalSettings, AgentLegacyConfigClaim, AgentProviderCallLog, AgentProviderCredential, AgentProductSource, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, AgentExecutionEvent, AgentToolDefinition, AgentToolGroup, AgentToolPermission, User
 from common.schemas.agent_credentials import CredentialCreate, CredentialDetail, CredentialListItem, CredentialUpdate
 from common.schemas.product_source import ProductSourceInput, ProductSourceResponse, ProductSourceTestRequest
-from common.schemas.agent_tool_group import AgentToolDefinitionResponse, AgentToolDefinitionUpdate, AgentToolGroupResponse, AgentToolPermissionUpdate
+from common.schemas.agent_tool_group import AgentToolDebugRequest, AgentToolDefinitionResponse, AgentToolDefinitionUpdate, AgentToolFieldUpdate, AgentToolGroupResponse, AgentToolPermissionUpdate, OpenAPIImportRequest, OpenAPIImportPreviewResponse, OpenAPIOperationPreview
 from common.schemas.agent import (
     AgentObservabilityMetricsResponse,
     AgentProviderFailureResponse,
@@ -38,18 +40,37 @@ from common.agent.prompts import (
     business_prompt_duplicate_markers,
     business_prompt_duplicate_warnings,
 )
-from common.agent.product_tools import ProductToolRegistry, safe_historical_debug_message_content, safe_historical_product_projection
+from common.agent.product_tools import ProductToolContext, ProductToolRegistry, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.runtime import AgentRuntime, conversation_key
 from common.models.xy_catalog_item import XYCatalogItem
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
-from common.models import AgentConversation, AgentConversationMessage, PricingPolicySettings
+from common.models import (
+    AgentConversation,
+    AgentConversationMessage,
+    CanonicalConversation,
+    CanonicalConversationMessage,
+    PricingPolicySettings,
+    XYAccount,
+)
 from pydantic import BaseModel, ConfigDict, Field
 import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
-from common.services.product_source_router import ProductSourceError, ProductSourceRouter, source_config_hash, validate_endpoint_path, validate_protected_price_mapping, validate_source_mapping
+from common.services.product_source_router import (
+    INPUT_KEYS,
+    SAFE_CATEGORY_FIELDS,
+    SAFE_PRODUCT_FIELDS,
+    ProductSourceError,
+    ProductSourceRouter,
+    SafeProductHttpClient,
+    source_config_hash,
+    validate_endpoint_path,
+    validate_protected_price_mapping,
+    validate_source_mapping,
+)
 from common.services.agent_tool_groups import PRODUCT_TOOL_META, ensure_product_source_tool_group, sync_owner_product_tool_groups
+from common.services.openapi_import import capability_field_mapping, parse_openapi, schema_leaf_paths
 from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
 from common.agent.pricing import validate_policy_values
@@ -127,7 +148,10 @@ async def update_pricing_policy(payload: PricingPolicyInput, current: User = Dep
         if source is None:
             await session.rollback()
             raise HTTPException(409, "pricing_source_missing")
-        protected_mapping = {field: field for field in payload.selected_cost_fields_json}
+        # ``preprice`` is the inventory service's explicit wholesale-price field
+        # used only by the owner-scoped admin catalog. Keep that mapping even
+        # when the pricing policy selects a different subset of cost candidates.
+        protected_mapping = {"preprice": "preprice", **{field: field for field in payload.selected_cost_fields_json}}
         validate_protected_price_mapping(protected_mapping)
         if source.protected_price_mapping_json != protected_mapping:
             source.protected_price_mapping_json = protected_mapping
@@ -307,6 +331,7 @@ class DebugRunPayload(BaseModel):
     session_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=1000)
     item_id: str | None = Field(default=None, max_length=80)
+    source_conversation_id: int | None = Field(default=None, ge=1)
     # Generated once by the UI and reused by network retries.  It is not a
     # caller-selected adapter or execution mode; it only stabilizes the
     # business idempotency key for this explicit Debug submission.
@@ -477,25 +502,10 @@ async def product_catalog_detail(
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
     try:
-        row = await ProductSourceRouter(session, current.id).product(product_id)
+        row = await ProductSourceRouter(session, current.id).catalog_product(product_id)
     except ProductSourceError as exc:
         raise _catalog_http_error(exc) from exc
-    return {
-        "product_id": row.product_id,
-        "title": row.title,
-        "brand": row.brand,
-        "model": row.model,
-        "sku": row.sku,
-        "model_or_sku": row.model_or_sku,
-        "category_id": row.category_id,
-        "category_name": row.category_name,
-        "category_path": row.category_path,
-        "availability_state": row.availability_state,
-        "specification": row.specification,
-        "description": row.description,
-        "image_available": row.image_available,
-        "updated_at": row.updated_at,
-    }
+    return row.model_dump()
 
 
 @product_sources_router.get("", response_model=list[ProductSourceResponse])
@@ -503,6 +513,153 @@ async def list_product_sources(current: User = Depends(deps.get_current_active_u
     setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
     rows = list((await session.execute(select(AgentProductSource).where(AgentProductSource.platform_user_id == current.id).order_by(AgentProductSource.created_at.desc()))).scalars())
     return [_product_source_response(row, active_id=setting.active_product_source_id) for row in rows]
+
+
+@product_sources_router.post("/openapi/preview", response_model=OpenAPIImportPreviewResponse)
+async def preview_openapi_import(payload: dict, current: User = Depends(deps.get_current_active_user)) -> OpenAPIImportPreviewResponse:
+    """Parse only safe GET metadata; no network request is made."""
+    try:
+        operations = parse_openapi(payload)
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code) from exc
+    return OpenAPIImportPreviewResponse(operations=[OpenAPIOperationPreview(**row) for row in operations])
+
+
+@product_sources_router.post("/openapi/import", response_model=ProductSourceResponse, status_code=201)
+async def import_openapi_tools(payload: OpenAPIImportRequest, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)) -> ProductSourceResponse:
+    try:
+        operations = parse_openapi(payload.document, selected=payload.selected_operation_ids)
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code) from exc
+    operations_by_id = {operation["operation_id"]: operation for operation in operations}
+    try:
+        capability_operations = {
+            capability: operations_by_id[operation_id]
+            for capability, operation_id in payload.capability_operation_ids.items()
+        }
+    except KeyError as exc:
+        raise HTTPException(422, "openapi_selected_operation_not_found") from exc
+    if set(capability_operations) != {"categories", "search", "detail"}:
+        raise HTTPException(422, "openapi_product_capabilities_required")
+    try:
+        capability_paths = {
+            capability: validate_endpoint_path(
+                operation["path_template"],
+                needs_product_id=capability == "detail",
+            )
+            for capability, operation in capability_operations.items()
+        }
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code) from exc
+    if payload.mode == "append":
+        if payload.source_id is None:
+            raise HTTPException(422, "openapi_append_source_required")
+        source = await _owned_product_source(session, payload.source_id, current.id)
+        source.name = payload.name or source.name
+    else:
+        base = payload.base_url.strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            raise HTTPException(422, "source_mapping_invalid")
+        source = AgentProductSource(
+            platform_user_id=current.id, name=payload.name, source_type="http_product_v1", base_url=base,
+            enabled=False, categories_endpoint="/api/categories/tree", search_endpoint="/api/products",
+            detail_endpoint="/api/products/{product_id}", parameter_mapping_json={"categories": {}, "search": {}, "detail": {}},
+            response_mapping_json={
+                "categories": {"items_path": "items", "children_path": "children", "fields": {"category_id": "id", "name": "name"}},
+                "search": {"items_path": "items", "fields": {"product_id": "id", "title": "title"}},
+                "detail": {"items_path": "", "fields": {"product_id": "id", "title": "title"}},
+            },
+            protected_price_mapping_json={}, authentication_type="none", timeout_seconds=8,
+        )
+        session.add(source)
+        await session.flush()
+    source.categories_endpoint = capability_paths["categories"]
+    source.search_endpoint = capability_paths["search"]
+    source.detail_endpoint = capability_paths["detail"]
+    source.version += 1
+    setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
+    group = await ensure_product_source_tool_group(session, source=source, setting=setting)
+    # Replace the complete managed set. The three required product capabilities
+    # keep canonical product.* IDs; every additional selected GET operation is
+    # stored as its own managed openapi.* tool.
+    await session.execute(delete(AgentToolDefinition).where(AgentToolDefinition.group_id == group.id))
+    await session.flush()
+    group = await ensure_product_source_tool_group(session, source=source, setting=setting)
+    definitions = {
+        row.stable_tool_name: row
+        for row in (await session.execute(select(AgentToolDefinition).where(
+            AgentToolDefinition.group_id == group.id,
+        ))).scalars()
+    }
+    stable_names = {
+        "categories": "product.list_categories",
+        "search": "product.search_products",
+        "detail": "product.get_product_detail",
+    }
+    for capability, operation in capability_operations.items():
+        definition = definitions[stable_names[capability]]
+        definition.imported_from = "openapi"
+        definition.input_schema_json = operation["input_schema_json"]
+        definition.output_schema_json = operation["output_schema_json"]
+        definition.field_mapping_json = capability_field_mapping(
+            operation,
+            capability=capability,
+            parameter_mapping=source.parameter_mapping_json or {},
+            response_mapping=source.response_mapping_json or {},
+            protected_price_mapping=source.protected_price_mapping_json or {},
+        )
+
+    capability_operation_ids = set(payload.capability_operation_ids.values())
+    extra_operations = [
+        operation for operation in operations
+        if operation["operation_id"] not in capability_operation_ids
+    ]
+    extra_stable_names = [operation["stable_tool_name"] for operation in extra_operations]
+    if len(set(extra_stable_names)) != len(extra_stable_names):
+        raise HTTPException(422, "openapi_tool_name_collision")
+    for operation in extra_operations:
+        session.add(AgentToolDefinition(
+            group_id=group.id,
+            stable_tool_name=operation["stable_tool_name"],
+            display_name=operation["display_name"],
+            description=operation["description"],
+            tool_kind="openapi_http_get_v1",
+            read_only=True,
+            method="GET",
+            path_template=operation["path_template"],
+            parameter_mapping_json=operation["parameter_mapping_json"],
+            response_mapping_json=operation["response_mapping_json"],
+            safe_output_schema_json={},
+            input_schema_json=operation["input_schema_json"],
+            output_schema_json=operation["output_schema_json"],
+            field_mapping_json=operation["field_mapping_json"],
+            imported_from="openapi",
+            timeout_seconds=source.timeout_seconds,
+            enabled=source.enabled,
+            version=source.version,
+        ))
+
+    permission = (await session.execute(select(AgentToolPermission).where(
+        AgentToolPermission.platform_user_id == current.id,
+        AgentToolPermission.group_id == group.id,
+    ))).scalar_one_or_none()
+    if permission is not None:
+        overrides = permission.tool_overrides_json if isinstance(permission.tool_overrides_json, dict) else {}
+        managed_names = {*PRODUCT_TOOL_META, *extra_stable_names}
+        permission.tool_overrides_json = {
+            name: bool(overrides.get(name, permission.allow_all))
+            for name in sorted(managed_names)
+        }
+        permission.version += 1
+    setting.allowed_tools_json = [
+        name for name in (setting.allowed_tools_json or [])
+        if not str(name).startswith("openapi.")
+    ]
+    setting.settings_version += 1
+    group.version = source.version
+    await session.commit()
+    await session.refresh(source)
+    return _product_source_response(source, active_id=setting.active_product_source_id)
 
 
 @product_sources_router.post("", response_model=ProductSourceResponse, status_code=201)
@@ -639,7 +796,7 @@ async def test_product_source(source_id: int, payload: ProductSourceTestRequest,
         else:
             protected = await router.protected_price(payload.product_id)
             result_count = 1
-            sample = [{"protected_price_mapping_configured": True, "cost_price_present": bool(protected.get("cost_price_fen")), "cost_price_valid": isinstance(protected.get("cost_price_fen"), int), "freshness_at": protected.get("freshness_at")}]
+            sample = [{"protected_price_mapping_configured": True, "price_basis_present": bool(protected.get("cost_basis_fen")), "price_basis_valid": isinstance(protected.get("cost_basis_fen"), int), "freshness_at": protected.get("freshness_at")}]
     except ProductSourceError as exc:
         status, error_code = "failed", exc.code
     except Exception:
@@ -678,9 +835,29 @@ async def _tool_group_response(session: AsyncSession, group: AgentToolGroup) -> 
 
 
 def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionResponse:
-    response = AgentToolDefinitionResponse.model_validate(tool, from_attributes=True)
+    response = AgentToolDefinitionResponse.model_validate(
+        {
+            column.name: getattr(tool, column.name)
+            for column in AgentToolDefinition.__table__.columns
+        }
+        | {
+            "input_schema_json": tool.input_schema_json or {},
+            "output_schema_json": tool.output_schema_json or {},
+            "field_mapping_json": tool.field_mapping_json or {},
+        }
+    )
     definition = ProductToolRegistry.default().definition(tool.stable_tool_name)
-    if definition is None:
+    if definition is None or tool.imported_from == "openapi":
+        mapped = tool.field_mapping_json if isinstance(tool.field_mapping_json, dict) else {}
+        model_visible = sorted({
+            str(item.get("internal_name") or "")
+            for item in (mapped.get("output", {}) if isinstance(mapped.get("output"), dict) else {}).values()
+            if isinstance(item, dict) and item.get("mapped") is True and item.get("internal_name")
+        })
+        response = response.model_copy(update={
+            "model_visible_fields": model_visible,
+            "debug_visible_fields": model_visible,
+        })
         return response
     return response.model_copy(update={
         "input_schema_json": definition.input_schema(),
@@ -716,6 +893,110 @@ async def get_agent_tool_group(group_id: int, current: User = Depends(deps.get_c
     return await _tool_group_response(session, group)
 
 
+def _walk_json(value: object, path: str) -> object:
+    parts = [segment for segment in path.split(".") if segment]
+    def walk(current: object, index: int) -> object:
+        if index >= len(parts):
+            return current
+        if isinstance(current, dict):
+            return walk(current.get(parts[index]), index + 1)
+        if isinstance(current, list):
+            return [walk(item, index) for item in current]
+        return None
+    return walk(value, 0)
+
+
+def _project_openapi_output(raw: object, tool: AgentToolDefinition) -> dict:
+    mappings = tool.field_mapping_json if isinstance(tool.field_mapping_json, dict) else {}
+    mappings = mappings.get("output", mappings) if isinstance(mappings.get("output", mappings), dict) else {}
+    output: dict[str, object] = {}
+    for node_path, config in mappings.items():
+        if not isinstance(config, dict) or not config.get("mapped", True):
+            continue
+        internal = str(config.get("internal_name") or node_path.split(".")[-1])
+        value = _walk_json(raw, node_path)
+        if value is None:
+            continue
+        output[internal] = value
+    return output
+
+
+@tool_groups_router.post("/{group_id}/tools/{tool_id}/debug")
+async def debug_agent_tool(
+    group_id: int,
+    tool_id: int,
+    payload: AgentToolDebugRequest,
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> dict:
+    """Run one owner-scoped, read-only managed product tool and return safe JSON."""
+    group = await _owned_tool_group(session, group_id, current.id)
+    tool = (await session.execute(select(AgentToolDefinition).where(
+        AgentToolDefinition.id == tool_id,
+        AgentToolDefinition.group_id == group.id,
+    ))).scalar_one_or_none()
+    if tool is None or (tool.stable_tool_name not in PRODUCT_TOOL_META and tool.tool_kind != "openapi_http_get_v1"):
+        raise HTTPException(404, "tool_definition_not_found")
+    if not tool.enabled or not group.enabled or not group.active:
+        raise HTTPException(409, "tool_not_active")
+    source = await _owned_product_source(session, int(group.provider_source_id or 0), current.id)
+    if not source.enabled:
+        raise HTTPException(409, "source_disabled")
+
+    if tool.tool_kind == "openapi_http_get_v1":
+        arguments = dict(payload.arguments)
+        schema = tool.input_schema_json if isinstance(tool.input_schema_json, dict) else {}
+        required = {str(item) for item in schema.get("required", [])} if isinstance(schema.get("required"), list) else set()
+        if not required.issubset(arguments):
+            return {"success": False, "status": "failed", "error_code": "tool_argument_invalid", "latency_ms": 0, "input": {}, "output": {"error_code": "tool_argument_invalid"}, "source_version": source.version, "source_hash": source_config_hash(source)}
+        outbound: dict[str, object] = {}
+        endpoint = tool.path_template
+        for key, upstream in (tool.parameter_mapping_json or {}).items():
+            if key not in arguments or arguments[key] is None:
+                continue
+            if "{" + str(key) + "}" in tool.path_template:
+                endpoint = endpoint.replace("{" + str(key) + "}", quote(str(arguments[key]), safe=""))
+            else:
+                outbound[str(upstream)] = arguments[key]
+        started = time.perf_counter()
+        try:
+            raw, _, _ = await SafeProductHttpClient(base_url=source.base_url, timeout_seconds=min(source.timeout_seconds, 30), credential_reference=source.credential_reference, authentication_type=source.authentication_type).get_json(endpoint, outbound)
+            output = _project_openapi_output(raw, tool)
+            return {"success": True, "status": "healthy", "error_code": None, "latency_ms": round((time.perf_counter() - started) * 1000), "input": arguments, "output": output, "source_version": source.version, "source_hash": source_config_hash(source)}
+        except ProductSourceError as exc:
+            return {"success": False, "status": "failed", "error_code": exc.code, "latency_ms": round((time.perf_counter() - started) * 1000), "input": arguments, "output": {"error_code": exc.code}, "source_version": source.version, "source_hash": source_config_hash(source)}
+
+    router = ProductSourceRouter(session, current.id)
+    router.source = source
+    arguments = dict(payload.arguments)
+    known_product_ids = {
+        str(arguments["product_id"])
+    } if isinstance(arguments.get("product_id"), str) and arguments["product_id"].strip() else set()
+    started = time.perf_counter()
+    outcome = await ProductToolRegistry.default().dispatch(
+        tool.stable_tool_name,
+        arguments,
+        allowed_tools={tool.stable_tool_name},
+        context=ProductToolContext(
+            product_service=router,
+            product_configured=True,
+            known_product_ids=known_product_ids,
+            timeout_seconds=source.timeout_seconds,
+            platform_user_id=current.id,
+        ),
+    )
+    return {
+        "success": outcome.success,
+        "status": "healthy" if outcome.success else "failed",
+        "error_code": outcome.error_code,
+        "latency_ms": round((time.perf_counter() - started) * 1000),
+        "input": outcome.arguments_summary,
+        "output": outcome.payload,
+        "source_version": source.version,
+        "source_hash": source_config_hash(source),
+    }
+
+
 @tool_groups_router.put("/{group_id}/permission", response_model=AgentToolGroupResponse)
 async def update_agent_tool_permission(group_id: int, payload: AgentToolPermissionUpdate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     group = await _owned_tool_group(session, group_id, current.id)
@@ -742,8 +1023,11 @@ async def update_agent_tool_permission(group_id: int, payload: AgentToolPermissi
         name for name in supported
         if bool(payload.tool_overrides.get(name, payload.allow_all))
     }
-    existing_non_product = [name for name in (setting.allowed_tools_json or []) if not str(name).startswith("product.")]
-    setting.allowed_tools_json = [*existing_non_product, *sorted(resolved)]
+    existing_unmanaged = [
+        name for name in (setting.allowed_tools_json or [])
+        if not str(name).startswith(("product.", "openapi."))
+    ]
+    setting.allowed_tools_json = [*existing_unmanaged, *sorted(resolved)]
     setting.settings_version += 1
     await session.commit()
     return await _tool_group_response(session, group)
@@ -787,6 +1071,191 @@ async def update_agent_tool_definition(group_id: int, tool_id: int, payload: Age
     await session.commit()
     await session.refresh(refreshed)
     return _tool_definition_response(refreshed)
+
+
+_OPENAPI_INTERNAL_FIELD = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+_PRODUCT_CAPABILITY_BY_TOOL = {
+    stable_name: capability
+    for stable_name, (_, capability, _) in PRODUCT_TOOL_META.items()
+}
+
+
+def _validate_openapi_field_mappings(
+    *,
+    input_schema: dict,
+    output_schema: dict,
+    mappings: dict,
+) -> dict:
+    sections = {
+        "input": mappings.get("input", {}),
+        "output": mappings.get("output", {}),
+    }
+    expected_paths = {
+        "input": {path for path, _ in schema_leaf_paths(input_schema)},
+        "output": {path for path, _ in schema_leaf_paths(output_schema)},
+    }
+    normalized: dict[str, dict[str, dict]] = {"input": {}, "output": {}}
+    for section_name, section in sections.items():
+        if not isinstance(section, dict) or set(section) - expected_paths[section_name]:
+            raise HTTPException(422, "openapi_field_mapping_invalid")
+        mapped_names: set[str] = set()
+        for source_path, value in section.items():
+            if not isinstance(value, dict):
+                raise HTTPException(422, "openapi_field_mapping_invalid")
+            mapped = value.get("mapped", False)
+            mappable = value.get("mappable", True)
+            internal_name = str(value.get("internal_name") or "").strip()
+            if not isinstance(mapped, bool) or not isinstance(mappable, bool):
+                raise HTTPException(422, "openapi_field_mapping_invalid")
+            if mapped and (not mappable or not _OPENAPI_INTERNAL_FIELD.fullmatch(internal_name)):
+                raise HTTPException(422, "openapi_field_mapping_not_allowed")
+            if mapped and internal_name in mapped_names:
+                raise HTTPException(422, "openapi_field_mapping_duplicate_target")
+            if mapped:
+                mapped_names.add(internal_name)
+            normalized[section_name][str(source_path)] = {
+                **value,
+                "internal_name": internal_name,
+                "mapped": mapped,
+                "mappable": mappable,
+            }
+    return normalized
+
+
+def _common_parent(paths: list[str]) -> str:
+    if not paths:
+        return ""
+    split = [path.split(".")[:-1] for path in paths]
+    prefix: list[str] = []
+    for parts in zip(*split):
+        if len(set(parts)) != 1:
+            break
+        prefix.append(parts[0])
+    return ".".join(prefix)
+
+
+def _relative_leaf(path: str, parent: str) -> str:
+    if not parent:
+        return path
+    prefix = parent + "."
+    return path[len(prefix):] if path.startswith(prefix) else path
+
+
+async def _sync_product_capability_from_tree(
+    *,
+    session: AsyncSession,
+    group: AgentToolGroup,
+    tool: AgentToolDefinition,
+    mappings: dict,
+    owner_id: int,
+) -> None:
+    capability = _PRODUCT_CAPABILITY_BY_TOOL.get(tool.stable_tool_name)
+    if capability is None:
+        return
+    source = await _owned_product_source(session, int(group.provider_source_id or 0), owner_id)
+    input_rows = mappings["input"]
+    output_rows = mappings["output"]
+    mapped_input = {
+        str(value["internal_name"]): source_path
+        for source_path, value in input_rows.items()
+        if value.get("mapped") is True and value.get("internal_name") in INPUT_KEYS
+    }
+    mapped_output = {
+        str(value["internal_name"]): source_path
+        for source_path, value in output_rows.items()
+        if value.get("mapped") is True
+    }
+    required_fields = {"category_id", "name"} if capability == "categories" else {"product_id", "title"}
+    if not required_fields.issubset(mapped_output):
+        raise HTTPException(422, "openapi_required_output_mapping_missing")
+    item_parent = _common_parent([mapped_output[name] for name in sorted(required_fields)])
+    permitted = SAFE_CATEGORY_FIELDS if capability == "categories" else SAFE_PRODUCT_FIELDS
+    response_fields = {
+        internal_name: _relative_leaf(source_path, item_parent)
+        for internal_name, source_path in mapped_output.items()
+        if internal_name in permitted
+        and (not item_parent or source_path.startswith(item_parent + "."))
+    }
+    if not required_fields.issubset(response_fields):
+        raise HTTPException(422, "openapi_required_output_mapping_must_share_item_root")
+
+    parameters = dict(source.parameter_mapping_json or {})
+    responses = dict(source.response_mapping_json or {})
+    previous_response = responses.get(capability, {}) if isinstance(responses.get(capability), dict) else {}
+    response_config: dict[str, object] = {
+        "items_path": item_parent,
+        "fields": response_fields,
+    }
+    meta_names = {
+        "total": "total_path",
+        "limit": "limit_path",
+        "offset": "offset_path",
+        "has_more": "has_more_path",
+    }
+    for internal_name, config_name in meta_names.items():
+        if internal_name in mapped_output:
+            response_config[config_name] = mapped_output[internal_name]
+        elif previous_response.get(config_name):
+            response_config[config_name] = previous_response[config_name]
+    if capability == "categories":
+        response_config["children_path"] = str(previous_response.get("children_path") or "children")
+    parameters[capability] = mapped_input
+    responses[capability] = response_config
+
+    protected = dict(source.protected_price_mapping_json or {})
+    if capability == "detail":
+        wholesale_path = mapped_output.get("wholesale_price_yuan")
+        if wholesale_path:
+            protected["preprice"] = _relative_leaf(wholesale_path, item_parent)
+        else:
+            protected.pop("preprice", None)
+    try:
+        validate_source_mapping(parameters, responses)
+        validate_protected_price_mapping(protected)
+    except ProductSourceError as exc:
+        raise HTTPException(422, exc.code) from exc
+    source.parameter_mapping_json = parameters
+    source.response_mapping_json = responses
+    source.protected_price_mapping_json = protected
+    source.version += 1
+    group.version = source.version
+
+
+@tool_groups_router.put("/{group_id}/tools/{tool_id}/fields", response_model=AgentToolDefinitionResponse)
+async def update_agent_tool_fields(group_id: int, tool_id: int, payload: AgentToolFieldUpdate, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    group = await _owned_tool_group(session, group_id, current.id)
+    tool = (await session.execute(select(AgentToolDefinition).where(AgentToolDefinition.id == tool_id, AgentToolDefinition.group_id == group.id))).scalar_one_or_none()
+    if tool is None or tool.imported_from != "openapi":
+        raise HTTPException(404, "openapi_tool_definition_not_found")
+    def shape(value: object) -> object:
+        if isinstance(value, dict):
+            return {key: shape(item) for key, item in value.items() if key not in {"description", "default", "examples", "example"}}
+        if isinstance(value, list):
+            return [shape(item) for item in value]
+        return value
+    if shape(payload.input_schema_json) != shape(tool.input_schema_json or {}) or shape(payload.output_schema_json) != shape(tool.output_schema_json or {}):
+        raise HTTPException(422, "openapi_schema_structure_immutable")
+    mappings = _validate_openapi_field_mappings(
+        input_schema=payload.input_schema_json,
+        output_schema=payload.output_schema_json,
+        mappings=payload.field_mapping_json if isinstance(payload.field_mapping_json, dict) else {},
+    )
+    tool.input_schema_json = payload.input_schema_json
+    tool.output_schema_json = payload.output_schema_json
+    tool.field_mapping_json = mappings
+    tool.version += 1
+    await _sync_product_capability_from_tree(
+        session=session,
+        group=group,
+        tool=tool,
+        mappings=mappings,
+        owner_id=current.id,
+    )
+    if tool.stable_tool_name not in _PRODUCT_CAPABILITY_BY_TOOL:
+        group.version += 1
+    await session.commit()
+    await session.refresh(tool)
+    return _tool_definition_response(tool)
 
 
 _TRACE_EXTRA_FIELDS = frozenset({
@@ -990,6 +1459,88 @@ async def _owned_debug_item(session: AsyncSession, owner_id: int, item_id: str |
     return row
 
 
+async def _owned_debug_source(
+    session: AsyncSession,
+    owner_id: int,
+    source_conversation_id: int | None,
+) -> CanonicalConversation | None:
+    if source_conversation_id is None:
+        return None
+    row = (await session.execute(select(CanonicalConversation).where(
+        CanonicalConversation.id == source_conversation_id,
+        CanonicalConversation.platform_user_id == owner_id,
+        CanonicalConversation.source_kind == "remote",
+    ))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, "debug_source_conversation_not_found")
+    return row
+
+
+async def _catalog_item_for_debug_source(
+    session: AsyncSession,
+    owner_id: int,
+    source: CanonicalConversation | None,
+) -> XYCatalogItem | None:
+    if source is None:
+        return None
+    if source.item_id:
+        row = (await session.execute(select(XYCatalogItem).where(
+            XYCatalogItem.owner_id == owner_id,
+            XYCatalogItem.item_id == source.item_id,
+        ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none()
+        if row is not None:
+            return row
+    if source.item_title:
+        return (await session.execute(select(XYCatalogItem).where(
+            XYCatalogItem.owner_id == owner_id,
+            XYCatalogItem.title == source.item_title,
+        ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none()
+    return None
+
+
+def _debug_source_view(
+    source: CanonicalConversation,
+    *,
+    account_name: str | None = None,
+    message_count: int = 0,
+    linked_item: XYCatalogItem | None = None,
+) -> dict:
+    return {
+        "id": source.id,
+        "buyer_name": source.counterparty_name or "未获取买家昵称",
+        "account_name": account_name or "未命名闲鱼账号",
+        "item_title": source.item_title or (linked_item.title if linked_item else None),
+        "last_message_preview": source.last_message_preview,
+        "last_message_at": source.last_message_at,
+        "message_count": int(message_count or 0),
+        "linked_item": _debug_linked_item(linked_item),
+    }
+
+
+async def _debug_source_details(
+    session: AsyncSession,
+    owner_id: int,
+    source_conversation_id: int | None,
+) -> dict | None:
+    source = await _owned_debug_source(session, owner_id, source_conversation_id)
+    if source is None:
+        return None
+    account = (await session.execute(select(XYAccount).where(
+        XYAccount.owner_id == owner_id,
+        XYAccount.account_id == source.account_id,
+    ).limit(1))).scalar_one_or_none()
+    message_count = (await session.execute(select(func.count()).select_from(
+        CanonicalConversationMessage,
+    ).where(CanonicalConversationMessage.conversation_id == source.id))).scalar_one()
+    linked = await _catalog_item_for_debug_source(session, owner_id, source)
+    return _debug_source_view(
+        source,
+        account_name=(account.display_name or account.username) if account else None,
+        message_count=message_count,
+        linked_item=linked,
+    )
+
+
 @debug_router.get("/items")
 async def search_debug_items(
     query: str | None = Query(None, max_length=100),
@@ -1005,6 +1556,65 @@ async def search_debug_items(
         XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc(),
     ).limit(limit))).scalars())
     return {"items": [_debug_linked_item(row) for row in rows]}
+
+
+@debug_router.get("/source-conversations")
+async def search_debug_source_conversations(
+    query: str | None = Query(None, max_length=100),
+    limit: int = Query(30, ge=1, le=50),
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    message_count = select(func.count()).select_from(CanonicalConversationMessage).where(
+        CanonicalConversationMessage.conversation_id == CanonicalConversation.id,
+    ).correlate(CanonicalConversation).scalar_subquery()
+    conditions = [
+        CanonicalConversation.platform_user_id == current.id,
+        CanonicalConversation.source_kind == "remote",
+        CanonicalConversation.status == "active",
+    ]
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        conditions.append(or_(
+            CanonicalConversation.counterparty_name.like(pattern),
+            CanonicalConversation.item_title.like(pattern),
+            CanonicalConversation.last_message_preview.like(pattern),
+            XYAccount.display_name.like(pattern),
+            XYAccount.username.like(pattern),
+        ))
+    rows = (await session.execute(
+        select(
+            CanonicalConversation,
+            XYAccount.display_name.label("account_display_name"),
+            XYAccount.username.label("account_username"),
+            message_count.label("message_count"),
+        )
+        .outerjoin(XYAccount, and_(
+            XYAccount.owner_id == current.id,
+            XYAccount.account_id == CanonicalConversation.account_id,
+        ))
+        .where(*conditions)
+        .order_by(
+            CanonicalConversation.last_message_at.desc(),
+            CanonicalConversation.remote_updated_at.desc(),
+            CanonicalConversation.id.desc(),
+        )
+        .limit(limit)
+    )).all()
+    linked_by_source: dict[int, XYCatalogItem | None] = {}
+    for row in rows:
+        linked_by_source[row.CanonicalConversation.id] = await _catalog_item_for_debug_source(
+            session, current.id, row.CanonicalConversation,
+        )
+    return {"items": [
+        _debug_source_view(
+            row.CanonicalConversation,
+            account_name=row.account_display_name or row.account_username,
+            message_count=row.message_count,
+            linked_item=linked_by_source.get(row.CanonicalConversation.id),
+        )
+        for row in rows
+    ]}
 
 
 @debug_router.get("/sessions")
@@ -1038,7 +1648,27 @@ async def list_debug_sessions(
     catalog_by_item = {}
     for catalog in catalog_rows:
         catalog_by_item.setdefault(catalog.item_id, catalog)
-    return {"items": [{"session_id": row.AgentConversation.chat_id, "title": row.renamed_title or _debug_title(row.first_user), "archived": row.AgentConversation.status == "archived", "item_id": row.AgentConversation.item_id or None, "linked_item": _debug_linked_item(catalog_by_item.get(row.AgentConversation.item_id)), "message_count": row.message_count, "run_count": row.run_count, "last_run_status": row.last_run_status, "last_message_preview": _debug_title(row.last_message), "last_active_at": row.last_active_at or row.AgentConversation.created_at, "created_at": row.AgentConversation.created_at} for row in rows], "page": page, "page_size": page_size, "total": total}
+    items = []
+    for row in rows:
+        items.append({
+            "session_id": row.AgentConversation.chat_id,
+            "title": row.renamed_title or _debug_title(row.first_user),
+            "archived": row.AgentConversation.status == "archived",
+            "item_id": row.AgentConversation.item_id or None,
+            "linked_item": _debug_linked_item(catalog_by_item.get(row.AgentConversation.item_id)),
+            "source_conversation": await _debug_source_details(
+                session,
+                current.id,
+                row.AgentConversation.source_canonical_conversation_id,
+            ),
+            "message_count": row.message_count,
+            "run_count": row.run_count,
+            "last_run_status": row.last_run_status,
+            "last_message_preview": _debug_title(row.last_message),
+            "last_active_at": row.last_active_at or row.AgentConversation.created_at,
+            "created_at": row.AgentConversation.created_at,
+        })
+    return {"items": items, "page": page, "page_size": page_size, "total": total}
 
 
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
@@ -1069,15 +1699,33 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
 async def run_debug(payload: DebugRunPayload, current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
     server_received_at = datetime.now(timezone.utc)
     session_id = str(payload.session_id or uuid.uuid4())
-    item = payload.item_id or ""
-    await _owned_debug_item(session, current.id, item)
     existing = await _debug_conversation(session, current.id, session_id)
+    if existing:
+        existing_source_id = existing.source_canonical_conversation_id
+        if payload.source_conversation_id is not None and payload.source_conversation_id != existing_source_id:
+            raise HTTPException(409, "同一调试会话不能切换历史会话来源")
+        source = await _owned_debug_source(session, current.id, existing_source_id)
+        item = payload.item_id if payload.item_id is not None else existing.item_id
+    else:
+        source = await _owned_debug_source(session, current.id, payload.source_conversation_id)
+        source_item = await _catalog_item_for_debug_source(session, current.id, source)
+        item = payload.item_id if payload.item_id is not None else (source_item.item_id if source_item else "")
+    await _owned_debug_item(session, current.id, item)
     if existing and existing.item_id != item:
         raise HTTPException(409, "同一调试会话不能混用不同商品")
     if existing and existing.status == "archived":
         raise HTTPException(409, "debug_session_archived")
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="debug")
-    result = await AgentRuntime(session).generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=None, item_id=item, source_message_id=f"debug:{payload.request_id.hex}", content=payload.message.strip(), force=False, debug=True, client_submitted_at=_validated_client_timestamp(payload.client_submitted_at, server_received_at), server_received_at=server_received_at)
+    runtime = AgentRuntime(session)
+    source_message_id = f"debug:{payload.request_id.hex}"
+    await runtime.record_incoming_message(
+        cookie_id=f"debug:{current.id}", chat_id=session_id,
+        buyer_id=source.counterparty_id if source else None, item_id=item,
+        source_message_id=source_message_id, content=payload.message.strip(),
+    )
+    # A concurrent Run must be able to observe and absorb this buyer turn.
+    await session.commit()
+    result = await runtime.generate(platform_user_id=current.id, resolved_config=config, cookie_id=f"debug:{current.id}", chat_id=session_id, buyer_id=source.counterparty_id if source else None, item_id=item, source_message_id=source_message_id, content=payload.message.strip(), force=False, debug=True, client_submitted_at=_validated_client_timestamp(payload.client_submitted_at, server_received_at), server_received_at=server_received_at, source_canonical_conversation_id=source.id if source else None)
     trace = await _build_debug_trace(session, result)
     await session.commit()
     return {"session_id":session_id,"run_id":result.run_id,"status":"in_progress" if result.status == "pending" else result.status,"duplicate":result.run_id is not None and not trace,"reply_text":result.reply_text,"usage":{"provider_calls":result.provider_call_count,"tool_calls":result.tool_call_count,"prompt_tokens":result.prompt_tokens,"completion_tokens":result.completion_tokens,"cached_prompt_tokens":result.cached_prompt_tokens,"total_tokens":result.total_tokens,"elapsed_ms":result.elapsed_ms},"trace":trace}
@@ -1104,7 +1752,7 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
         XYCatalogItem.owner_id == current.id,
         XYCatalogItem.item_id == conversation.item_id,
     ).order_by(XYCatalogItem.updated_at.desc(), XYCatalogItem.id.desc()).limit(1))).scalar_one_or_none() if conversation.item_id else None
-    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"linked_item":_debug_linked_item(catalog),"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"reply_group":({"reply_group_id":reply_groups[x.agent_run_id].reply_group_id,"canonical_text":safe_historical_debug_message_content("assistant",reply_groups[x.agent_run_id].canonical_text),"segments":reply_groups[x.agent_run_id].segments_json,"segment_count":reply_groups[x.agent_run_id].segment_count,"delimiter_version":reply_groups[x.agent_run_id].delimiter_version,"source_run_id":reply_groups[x.agent_run_id].source_run_id,"created_at":reply_groups[x.agent_run_id].created_at} if x.role == "assistant" and x.agent_run_id in reply_groups else None),"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
+    return {"session_id":session_id,"archived":conversation.status == "archived","item_id":conversation.item_id or None,"linked_item":_debug_linked_item(catalog),"source_conversation":await _debug_source_details(session, current.id, conversation.source_canonical_conversation_id),"messages":[{"id":x.id,"role":x.role,"content":safe_historical_debug_message_content(x.role, x.content),"agent_run_id":x.agent_run_id,"reply_group":({"reply_group_id":reply_groups[x.agent_run_id].reply_group_id,"canonical_text":safe_historical_debug_message_content("assistant",reply_groups[x.agent_run_id].canonical_text),"segments":reply_groups[x.agent_run_id].segments_json,"segment_count":reply_groups[x.agent_run_id].segment_count,"delimiter_version":reply_groups[x.agent_run_id].delimiter_version,"source_run_id":reply_groups[x.agent_run_id].source_run_id,"created_at":reply_groups[x.agent_run_id].created_at} if x.role == "assistant" and x.agent_run_id in reply_groups else None),"created_at":x.created_at} for x in reversed(rows)],"page":page,"page_size":page_size,"total_messages":total_messages,"runs":[{"id":run.id,"status":run.status,"run_source":run.run_source,"provider_call_count":run.provider_call_count,"tool_call_count":run.tool_call_count,"total_tokens":run.total_tokens,"created_at":run.created_at} for run in recent_runs]}
 
 
 @debug_router.get("/sessions/{session_id}/runs")
@@ -1234,6 +1882,7 @@ async def rerun_debug_run(run_id: int, payload: DebugRerunPayload, current: User
         debug=True,
         client_submitted_at=_validated_client_timestamp(payload.client_submitted_at, server_received_at),
         server_received_at=server_received_at,
+        source_canonical_conversation_id=conversation.source_canonical_conversation_id,
     )
     trace = await _build_debug_trace(session, result)
     await session.commit()
@@ -1596,6 +2245,10 @@ async def prompt_preview(current: User = Depends(deps.get_current_active_user), 
         dynamic_rules=safety_rule_prompt_projection(config.safety_rules),
         business_prompt=business_prompt,
         business_prompt_version=int(settings.prompt_version),
+        sales_policy_version=config.sales_policy_version,
+        sales_policy_hash=config.sales_policy_hash,
+        dynamic_sales_prompt=config.dynamic_sales_prompt,
+        public_sales_policy=config.public_sales_policy,
         effective_prompt=config.effective_prompt,
         effective_prompt_hash=config.effective_prompt_hash,
         settings_version=config.settings_version,

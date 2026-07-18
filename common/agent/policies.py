@@ -218,6 +218,25 @@ def public_sales_policy_snapshot(policy: dict[str, Any] | object) -> dict[str, A
     return snapshot
 
 
+def render_public_sales_policy_prompt(policy: dict[str, Any] | object) -> str:
+    """Render only customer-visible fulfilment policy into the model prompt."""
+    snapshot = public_sales_policy_snapshot(policy)
+    policy_text = snapshot.get("policy_text") if isinstance(snapshot.get("policy_text"), dict) else {}
+    labels = (
+        ("运费", policy_text.get("shipping_policy")),
+        ("运费承担", policy_text.get("shipping_bearer")),
+        ("发货时效", policy_text.get("dispatch_policy")),
+        ("售后", policy_text.get("after_sales_policy")),
+        ("退货", policy_text.get("return_policy")),
+    )
+    lines = [f"{name}：{value or '待人工确认'}" for name, value in labels]
+    return "\n".join([
+        "以下公开销售策略由服务端按当前用户已发布版本动态注入，可直接用于回答运费、发货、售后与退货问题。",
+        *lines,
+        "未确认的政策必须明确说明需要人工确认，不得自行补充承诺。公开销售策略不授予报价权限；任何金额仍必须通过服务端报价工具校验。",
+    ])
+
+
 class ReplyGroupError(ValueError):
     pass
 
@@ -249,13 +268,27 @@ def _sentence_segments(value: str, *, max_segment_length: int, max_segments: int
             continue
         comma_parts = tuple(
             part.strip()
-            for part in re.findall(r"[^，,]+[，,]?", sentence)
+            for part in re.findall(r"[^，,、]+[，,、]?", sentence)
             if part.strip()
         )
         if 1 < len(comma_parts) <= max_segments and all(len(part) <= max_segment_length for part in comma_parts):
             parts.extend(comma_parts)
             continue
         return (value,)
+    if len(parts) > max_segments:
+        packed: list[str] = []
+        current = ""
+        for part in parts:
+            if not current:
+                current = part
+            elif len(current) + len(part) <= max_segment_length:
+                current += part
+            else:
+                packed.append(current)
+                current = part
+        if current:
+            packed.append(current)
+        parts = packed
     if 1 < len(parts) <= max_segments and all(len(part) <= max_segment_length for part in parts):
         return tuple(parts)
     return (value,)

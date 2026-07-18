@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from common.agent.context_builder import load_canonical_history, refresh_conversation_summary
 from common.db.base_class import Base
-from common.models import CanonicalConversation, CanonicalConversationMessage, ConversationMessageProvenance, ConversationSyncCursor, ReplyPolicyCandidate, ReviewedReplyPolicy
+from common.models import CanonicalConversation, CanonicalConversationMessage, ConversationMessageProvenance, ConversationSyncCursor, ReplyPolicyCandidate, ReviewedReplyPolicy, XYAutoReplyMessageLog
 from common.services.conversation_sync import ConversationSyncError, ConversationSyncService, RemoteConversation, RemoteMessage, RemotePage, normalized_content_hash
 from common.services.reply_policy_mining import ExtractedCandidate, ReplyPolicyMiningService, select_runtime_policies
 
@@ -142,18 +142,28 @@ async def test_summary_window_policy_filter_review_and_owner_isolation(db):
             model_version = "v1"
 
             async def extract(self, selected):
-                return (ExtractedCandidate("reply_guideline", "inventory", {"intent": "inventory"}, {"account_id": "a-1", "intent": "inventory"}, "库存问题先核实工具事实", "调用商品工具确认后再回复，不承诺历史库存", ("不得虚构库存",), ("product.search_products",), ("工具与人工承诺冲突时人工复核",), tuple(row.message_id for row in selected)),)
+                return (ExtractedCandidate("reply_guideline", "inventory", {"intent": "inventory"}, {"account_id": "a-1"}, "库存问题先核实工具事实", "调用商品工具确认后再回复，不承诺历史库存", ("不得虚构库存",), ("product.search_products",), ("工具与人工承诺冲突时人工复核",), tuple(row.message_id for row in selected)),)
 
         created = await mining.generate_candidates(extractor=Extractor(), conversation_ids=(conversation.id,))
         assert len(created) == 1 and created[0].status == "pending"
         assert await select_runtime_policies(session, platform_user_id=91001, account_id="a-1", intent="inventory", product_id=None, trigger_mode="manual") == []
         policy = await mining.approve(candidate_id=created[0].id, actor_user_id=91001)
+        assert policy.scope_json == {"account_id": "a-1", "intent": "inventory"}
         await session.commit()
         selected = await select_runtime_policies(session, platform_user_id=91001, account_id="a-1", intent="inventory", product_id=None, trigger_mode="manual")
         assert [(row.id, row.version, row.status) for row in selected] == [(policy.id, 1, "published")]
+        revised = await mining.revise_policy(
+            policy_id=policy.id,
+            actor_user_id=91001,
+            instructions="库存问题必须调用商品工具核实；工具不可用时只说明需要进一步确认。",
+        )
+        await session.commit()
+        selected = await select_runtime_policies(session, platform_user_id=91001, account_id="a-1", intent="inventory", product_id=None, trigger_mode="manual")
+        assert [(row.id, row.version, row.status) for row in selected] == [(revised.id, 2, "published")]
+        assert policy.effective_until is not None
         assert await select_runtime_policies(session, platform_user_id=91002, account_id="a-1", intent="inventory", product_id=None, trigger_mode="manual") == []
         assert (await session.execute(select(func.count()).select_from(ReplyPolicyCandidate))).scalar_one() == 1
-        assert (await session.execute(select(func.count()).select_from(ReviewedReplyPolicy))).scalar_one() == 1
+        assert (await session.execute(select(func.count()).select_from(ReviewedReplyPolicy))).scalar_one() == 2
 
 
 @pytest.mark.asyncio
@@ -242,3 +252,54 @@ async def test_automatic_dispatch_provenance_and_ambiguity_are_conservative(db):
         assert rows[2].reconciliation_status == "ambiguous"
         assert rows[2].content_origin == "imported_unknown"
         assert result.ambiguous_count == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_auto_reply_log_matches_exact_text_only_within_ten_seconds(db):
+    provider = FakeProvider()
+    provider.messages = [
+        RemoteMessage(
+            platform_conversation_id="c-1", platform_message_id="m-boundary", client_message_id=None,
+            sender_platform_id="seller-1", sender_role="seller", direction="outbound", message_type="text",
+            content="  自动回复内容  ", created_at=datetime(2026, 7, 16, 10, 0, 0),
+        ),
+        RemoteMessage(
+            platform_conversation_id="c-1", platform_message_id="m-late", client_message_id=None,
+            sender_platform_id="seller-1", sender_role="seller", direction="outbound", message_type="text",
+            content="超时同文", created_at=datetime(2026, 7, 16, 10, 1, 0),
+        ),
+        RemoteMessage(
+            platform_conversation_id="c-1", platform_message_id="m-different", client_message_id=None,
+            sender_platform_id="seller-1", sender_role="seller", direction="outbound", message_type="text",
+            content="实际消息", created_at=datetime(2026, 7, 16, 10, 2, 0),
+        ),
+    ]
+    async with db() as session:
+        session.add_all([
+            XYAutoReplyMessageLog(
+                owner_id=91001, account_id="a-1", chat_id="c-1", sender_user_id="buyer-1",
+                process_status="success", decision_reason="keyword", reply_strategy="keyword", reply_mode="text",
+                reply_text="自动回复内容", send_status="success", created_at=datetime(2026, 7, 16, 10, 0, 10),
+            ),
+            XYAutoReplyMessageLog(
+                owner_id=91001, account_id="a-1", chat_id="c-1", sender_user_id="buyer-1",
+                process_status="success", decision_reason="keyword", reply_strategy="keyword", reply_mode="text",
+                reply_text="超时同文", send_status="success", created_at=datetime(2026, 7, 16, 10, 1, 11),
+            ),
+            XYAutoReplyMessageLog(
+                owner_id=91001, account_id="a-1", chat_id="c-1", sender_user_id="buyer-1",
+                process_status="success", decision_reason="keyword", reply_strategy="keyword", reply_mode="text",
+                reply_text="不同文本", send_status="success", created_at=datetime(2026, 7, 16, 10, 2, 5),
+            ),
+        ])
+        await session.commit()
+        service = ConversationSyncService(session, platform_user_id=91001, account_id="a-1", provider=provider)
+        await service.sync_conversations()
+        await service.sync_messages(platform_conversation_id="c-1")
+        rows = list((await session.execute(select(CanonicalConversationMessage).order_by(CanonicalConversationMessage.remote_created_at))).scalars())
+        assert (rows[0].content_origin, rows[0].dispatch_origin, rows[0].reply_type) == ("rule_template", "automatic", "rule_automatic")
+        assert rows[0].origin_evidence_json["match_method"] == "composite"
+        assert rows[1].content_origin == "imported_unknown"
+        assert rows[1].reconciliation_status == "unmatched"
+        assert rows[2].content_origin == "imported_unknown"
+        assert rows[2].reconciliation_status == "unmatched"

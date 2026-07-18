@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 
+from app.services.chat_new.avatar_service import AVATAR_CACHE_PREFIX
 from app.services.chat_new.im_session_manager import get_im_session_manager
+from common.db.redis_client import get_redis_client
 from common.utils.xianyu_message_parser import interpret_content, load_content_json
 from common.services.conversation_sync import (
     ConversationSyncError,
@@ -44,13 +47,41 @@ def _conversation_facts(raw: dict, myid: str) -> dict | None:
     counterparty = second if first == myid else first
     if not counterparty or counterparty == "0":
         return None
-    return {"cid": cid, "counterparty_id": counterparty, "changed_at": raw.get("modifyTime")}
+    extension = _json_object(single.get("extension"))
+    last_message = _json_object(_json_object(raw.get("lastMessage")).get("message"))
+    last_extension = _json_object(last_message.get("extension"))
+    sender_id = str(last_extension.get("senderUserId") or "").split("@")[0]
+    counterparty_name = (
+        str(last_extension.get("reminderTitle") or "").strip()
+        if sender_id == counterparty
+        else ""
+    )
+    content = _json_object(last_message.get("content"))
+    custom = _json_object(content.get("custom"))
+    decoded = load_content_json(custom.get("data") or "")
+    preview = ""
+    if decoded is not None:
+        preview, _images, _kind = interpret_content(decoded)
+    if not preview:
+        preview = str(custom.get("summary") or "").strip()
+    return {
+        "cid": cid,
+        "counterparty_id": counterparty,
+        "counterparty_name": counterparty_name[:160] or None,
+        "item_id": str(extension.get("itemId") or extension.get("item_id") or "").strip()[:160] or None,
+        "item_title": str(extension.get("itemTitle") or "").strip()[:500] or None,
+        "last_message_preview": preview.strip()[:500] or None,
+        "changed_at": raw.get("modifyTime"),
+    }
 
 
 def _message_facts(raw: dict, myid: str) -> dict | None:
     message = _json_object(raw.get("message"))
     extension = _json_object(message.get("extension"))
     sender_id = str(extension.get("senderUserId") or "").split("@")[0]
+    sender_name = str(
+        extension.get("senderNick") or extension.get("reminderTitle") or ""
+    ).strip()
     content = _json_object(message.get("content"))
     custom = _json_object(content.get("custom"))
     decoded = load_content_json(custom.get("data") or "")
@@ -68,6 +99,7 @@ def _message_facts(raw: dict, myid: str) -> dict | None:
         "message_id": str(message.get("messageId") or "") or None,
         "client_message_id": str(message.get("uuid") or extension.get("clientMessageId") or "") or None,
         "sender_id": sender_id or None,
+        "sender_name": sender_name[:160] or None,
         "is_self": sender_id == myid,
         "type": message_type,
         "text": text,
@@ -108,8 +140,35 @@ class GoofishConversationSyncProvider:
                     counterparty_id=parsed.get("counterparty_id"),
                     remote_updated_at=changed,
                     last_message_at=changed,
+                    counterparty_name=parsed.get("counterparty_name"),
+                    item_id=parsed.get("item_id"),
+                    item_title=parsed.get("item_title"),
+                    last_message_preview=parsed.get("last_message_preview"),
                 )
             )
+        # 会话最后一条消息来自卖家时，远端列表不会携带买家昵称。在线聊天
+        # 已将经过展示校验的昵称按会话缓存；同步只读复用该缓存，避免管理页
+        # 退化为要求运营人员识别会话 ID。缓存不可用时保持空值，不阻断同步。
+        if items:
+            try:
+                redis = await get_redis_client()
+                pipe = redis.pipeline()
+                for item in items:
+                    pipe.get(f"{AVATAR_CACHE_PREFIX}{item.platform_conversation_id}")
+                cached_rows = await pipe.execute()
+                hydrated: list[RemoteConversation] = []
+                for item, cached_raw in zip(items, cached_rows):
+                    if item.counterparty_name or not cached_raw:
+                        hydrated.append(item)
+                        continue
+                    cached = _json_object(cached_raw)
+                    nickname = str(cached.get("nick") or "").strip()
+                    hydrated.append(
+                        replace(item, counterparty_name=nickname[:160] or None)
+                    )
+                items = hydrated
+            except Exception:
+                pass
         next_cursor = body.get("nextCursor")
         return RemotePage(tuple(items), str(next_cursor) if next_cursor else None, bool(body.get("hasMore")))
 
@@ -145,6 +204,7 @@ class GoofishConversationSyncProvider:
                     message_type=parsed.get("type") or "unknown",
                     content=parsed.get("text") or ("[图片]" if images else "[非文本消息]"),
                     created_at=_timestamp(parsed.get("time")),
+                    sender_name=parsed.get("sender_name") if not parsed.get("is_self") else None,
                     attachment_count=len(images),
                     attachment_fingerprints=fingerprints,
                 )

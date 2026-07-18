@@ -585,13 +585,10 @@ class AgentObservabilityService:
                 result_count += value
         prompt_tokens = sum(log.prompt_tokens or 0 for log in logs)
         cached_tokens = sum(log.cached_prompt_tokens or 0 for log in logs)
-        completed_values = [
-            value for value in (
-                *(_as_utc(run.completed_at or run.finished_at) for run in runs),
-                *(_as_utc(log.finished_at) for log in logs),
-                *(_as_utc(tool.created_at) for tool in tools),
-            ) if value is not None
-        ]
+        agent_completed_values = [value for run in runs if (value := _as_utc(run.completed_at or run.finished_at)) is not None]
+        provider_completed_values = [value for log in logs if (value := _as_utc(log.finished_at)) is not None]
+        tool_completed_values = [value for tool in tools if (value := _as_utc(tool.created_at)) is not None]
+        completed_values = agent_completed_values + provider_completed_values + tool_completed_values
         return MetricsBucket(
             start_at=start_at,
             end_at=end_at,
@@ -619,6 +616,11 @@ class AgentObservabilityService:
             tool_average_latency_ms=sum(tool_latencies) / len(tool_latencies) if tool_latencies else None,
             agent_average_latency_ms=sum(run_latencies) / len(run_latencies) if run_latencies else None,
             agent_p95_latency_ms=cls._percentile_95(run_latencies),
+            provider_p95_latency_ms=cls._percentile_95(provider_latencies),
+            tool_p95_latency_ms=cls._percentile_95(tool_latencies),
+            agent_last_completed_at=max(agent_completed_values) if agent_completed_values else None,
+            provider_last_completed_at=max(provider_completed_values) if provider_completed_values else None,
+            tool_last_completed_at=max(tool_completed_values) if tool_completed_values else None,
             last_completed_at=max(completed_values) if completed_values else None,
         )
 

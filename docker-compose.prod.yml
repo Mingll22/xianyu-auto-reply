@@ -30,6 +30,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
       WEBSOCKET_SERVICE_URL: http://websocket:8090
       SCHEDULER_SERVICE_URL: http://scheduler:8091
+      CONVERSATION_SYNC_SERVICE_TOKEN: ${CONVERSATION_SYNC_SERVICE_TOKEN:-}
       STATIC_DIR: /app/static
       BACKUP_DIR: /app/backups
       BACKEND_WEB_PUBLIC_URL: ${BACKEND_WEB_PUBLIC_URL:-}
@@ -159,6 +160,7 @@ services:
       RATE_INTERVAL: ${RATE_INTERVAL:-20}
       WEBSOCKET_SERVICE_URL: http://websocket:8090
       BACKEND_WEB_SERVICE_URL: http://backend-web:8089
+      CONVERSATION_SYNC_SERVICE_TOKEN: ${CONVERSATION_SYNC_SERVICE_TOKEN:-}
       STATIC_DIR: /app/static
       BACKUP_DIR: /app/backups
       SCHEDULER_DEV_HEALTH_ONLY: ${SCHEDULER_DEV_HEALTH_ONLY:-false}

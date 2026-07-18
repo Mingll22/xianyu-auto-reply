@@ -83,6 +83,11 @@ export interface MetricsBucket {
   tool_average_latency_ms:number|null
   agent_average_latency_ms:number|null
   agent_p95_latency_ms:number|null
+  provider_p95_latency_ms:number|null
+  tool_p95_latency_ms:number|null
+  agent_last_completed_at:string|null
+  provider_last_completed_at:string|null
+  tool_last_completed_at:string|null
   last_completed_at:string|null
 }
 
@@ -199,6 +204,7 @@ export interface AgentErrorInfo {
 export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
 export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unknown'
 export interface DebugLinkedItem { catalog_id:number; item_id:string; title:string; status:string; image_url?:string|null; category?:string|null; linked_product_id?:string|null; detail_path:string; snapshot_hash:string }
+export interface DebugSourceConversation { id:number; buyer_name:string; account_name:string; item_title:string|null; last_message_preview:string|null; last_message_at:string|null; message_count:number; linked_item:DebugLinkedItem|null }
 export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
   latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; cached_prompt_tokens?:number|null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
@@ -212,6 +218,7 @@ export interface DebugStepDetail {
   validation?: string; context_hash?: string; event_sequence_start?: number; event_sequence_end?: number; raw_event_sequences?: number[]
   why?: string; data_flow?: {input?:string;process?:string;output?:string}; linked_item?:DebugLinkedItem|null; linked_item_snapshot_hash?:string|null; session_id?:string|null; request_id?:string|null; run_id?:number|null; received_at?:string|null
   business_prompt?:string; prompt_version?:number; platform_prompt_version?:string; credential_health?:string; max_tool_rounds?:number; pricing_status?:string
+  sales_policy_public?:Record<string,unknown>; selected_reply_policies?:Array<{policy_id:number;version:number;instructions:string;safety_constraints:string[]}>
   history_messages?:Array<{role:string;content:string;created_at?:string|null}>; role_counts?:Record<string,number>; intent_details?:Record<string, string|number|boolean|null>; decision_type?:'CALL_TOOL'|'ANSWER'|'CONTINUE'|'CORRECT_ANSWER'
   validation_checks?:Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';check_object?:string;grounded_evidence?:string[];failure_fragment?:string|null;error_code?:string|null;allow_correction?:boolean}>; failure_fragment?:string|null; failure_evidence?:string|null; allow_correction?:boolean
   correction_instruction?:string|null; previous_candidate?:string|null; corrected_candidate?:string|null; operation_kind?:string; operation_index?:number; span_id?:string; parent_span_id?:string
@@ -259,7 +266,7 @@ export interface DebugTraceEvent {
   item_attached?: boolean
   allowed_tool_count?: number
 }
-export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; linked_item?:DebugLinkedItem|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
+export interface DebugSessionListItem { session_id:string; title:string; archived:boolean; item_id:string|null; linked_item?:DebugLinkedItem|null; source_conversation?:DebugSourceConversation|null; message_count:number; run_count:number; last_run_status:string|null; last_message_preview:string; last_active_at:string; created_at:string }
 export interface DebugSessionList { items:DebugSessionListItem[]; page:number; page_size:number; total:number }
 export interface DebugRunHistory { run_id:number; status:string; source_message_id:string; source_run_id:number|null; model:string; credential_id:number|null; credential_name:string|null; credential_version:number; provider_call_count:number; tool_call_count:number; prompt_tokens:number; completion_tokens:number; cached_prompt_tokens:number; total_tokens:number; elapsed_ms:number|null; total_duration_ms:number|null; retry_count:number; failure_phase:string|null; final_reply:string|null; error_code:string|null; error:AgentErrorInfo|null; error_message_summary:string|null; started_at:string|null; finished_at:string|null; created_at:string }
 export interface DebugRunHistoryPage { items:DebugRunHistory[]; page:number; page_size:number; total:number }
@@ -278,6 +285,7 @@ export interface DebugSession {
   archived: boolean
   item_id: string | null
   linked_item?: DebugLinkedItem | null
+  source_conversation?: DebugSourceConversation | null
   messages: Array<{ id:number; role:'user'|'assistant'|'tool'|'system'; content:string; agent_run_id:number|null; created_at:string; reply_group?:{reply_group_id:string;segments:string[];segment_count:number;delimiter_version:string}|null }>
   page:number
   page_size:number
@@ -296,15 +304,17 @@ export interface DebugFixtureStatus {
 export interface PromptComposition {
   platform_prompt_version:string; platform_prompt:string; safety_registry_version:string; safety_policy_version:number; safety_policy_hash:string
   dynamic_safety_prompt:string; dynamic_rules:Array<{code:string;name:string;hard_rule:boolean;enabled:boolean;instruction:string}>
-  business_prompt:string; business_prompt_version:number; effective_prompt:string; effective_prompt_hash:string; settings_version:number
+  business_prompt:string; business_prompt_version:number; sales_policy_version:number; sales_policy_hash:string; dynamic_sales_prompt:string; public_sales_policy:Record<string,unknown>; effective_prompt:string; effective_prompt_hash:string; settings_version:number
   duplicate_markers:Array<{rule_code:string;rule_name:string;matched_text:string;message:string}>
   duplicate_warnings:Array<{rule_code:string;rule_name:string;matched_text:string;message:string}>
 }
 export interface ProductSource { id:number; name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; active:boolean; version:number; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_configured:boolean; timeout_seconds:number; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null; created_at:string; updated_at:string }
 export interface ProductSourceInput { name:string; source_type:'http_product_v1'; base_url:string; enabled:boolean; categories_endpoint:string; search_endpoint:string; detail_endpoint:string; parameter_mapping_json:Record<string, Record<string,string>>; response_mapping_json:Record<string, unknown>; protected_price_mapping_json:Record<string,string>; authentication_type:'none'|'bearer_token_reference'|'api_key_header_reference'; credential_reference?:string|null; timeout_seconds:number }
 export interface ProductSourceTestResult { success:boolean; status:string; error_code:string|null; latency_ms:number; result_count:number; sample:Array<Record<string, unknown>>; source_version:number; source_hash:string }
-export interface AgentToolDefinition { id:number;group_id:number;stable_tool_name:string;display_name:string;description:string;tool_kind:string;read_only:boolean;method:'GET';path_template:string;parameter_mapping_json:Record<string,string>;response_mapping_json:Record<string,unknown>;safe_output_schema_json:Record<string,unknown>;input_schema_json:Record<string,unknown>;output_schema_json:Record<string,unknown>;model_visible_fields:string[];debug_visible_fields:string[];timeout_seconds:number;enabled:boolean;version:number;last_test_status:string|null;last_tested_at:string|null }
+export interface AgentToolFieldMapping { internal_name:string;mapped:boolean;mappable?:boolean;description?:string }
+export interface AgentToolDefinition { id:number;group_id:number;stable_tool_name:string;display_name:string;description:string;tool_kind:string;read_only:boolean;method:'GET';path_template:string;parameter_mapping_json:Record<string,string>;response_mapping_json:Record<string,unknown>;safe_output_schema_json:Record<string,unknown>;input_schema_json:Record<string,any>;output_schema_json:Record<string,any>;model_visible_fields:string[];debug_visible_fields:string[];field_mapping_json:{input?:Record<string,AgentToolFieldMapping>;output?:Record<string,AgentToolFieldMapping>};imported_from:string|null;timeout_seconds:number;enabled:boolean;version:number;last_test_status:string|null;last_tested_at:string|null }
 export interface AgentToolGroup { id:number;name:string;group_type:string;provider_source_id:number|null;enabled:boolean;active:boolean;version:number;runtime_mode:string;safety_class:string;allow_all:boolean;tool_overrides:Record<string,boolean>;tools:AgentToolDefinition[] }
+export interface AgentToolDebugResult { success:boolean; status:string; error_code:string|null; latency_ms:number; input:Record<string, unknown>; output:Record<string, unknown>; source_version:number; source_hash:string }
 export interface ProductCatalogSourceHealth { id:number; name:string; version:number; config_hash:string; last_test_status:string|null; last_test_error_code:string|null; last_tested_at:string|null }
 export interface ProductCatalogHealth { status:'healthy'; source:ProductCatalogSourceHealth }
 export interface ProductCatalogCategory { category_id:string; category_name:string; parent_id:string|null; path:string|null; level:number|null; child_count:number; direct_product_count:number; subtree_product_count:number; children:ProductCatalogCategory[] }
@@ -339,6 +349,10 @@ export const getAgentToolGroups = () => get<AgentToolGroup[]>('/api/v1/admin/age
 export const updateAgentToolPermission = (groupId:number, payload:{allow_all:boolean;tool_overrides:Record<string,boolean>}) => put<AgentToolGroup>(`/api/v1/admin/agent-tool-groups/${groupId}/permission`, payload)
 export type AgentToolDefinitionUpdate = Pick<AgentToolDefinition,'display_name'|'description'|'read_only'|'method'|'path_template'|'parameter_mapping_json'|'response_mapping_json'|'safe_output_schema_json'|'timeout_seconds'|'enabled'>
 export const updateAgentToolDefinition = (groupId:number, toolId:number, payload:AgentToolDefinitionUpdate) => put<AgentToolDefinition>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}`, payload)
+export const updateAgentToolFields = (groupId:number, toolId:number, payload:Pick<AgentToolDefinition,'input_schema_json'|'output_schema_json'|'field_mapping_json'>) => put<AgentToolDefinition>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}/fields`, payload)
+export const debugAgentTool = (groupId:number, toolId:number, argumentsJson:Record<string, unknown>) => post<AgentToolDebugResult>(`/api/v1/admin/agent-tool-groups/${groupId}/tools/${toolId}/debug`, { arguments: argumentsJson })
+export const previewOpenAPI = (document:Record<string,unknown>) => post<{operations:Array<{operation_id:string;display_name:string;description:string;method:string;path_template:string;input_schema_json:Record<string,any>;output_schema_json:Record<string,any>}>}>('/api/v1/admin/agent-product-sources/openapi/preview', document)
+export const importOpenAPI = (payload:{name:string;base_url:string;mode:'new'|'append';source_id?:number|null;selected_operation_ids:string[];capability_operation_ids:{categories:string;search:string;detail:string};document:Record<string,unknown>}) => post<ProductSource>('/api/v1/admin/agent-product-sources/openapi/import', payload)
 const PRODUCT_CATALOG_PREFIX = '/api/v1/admin/agent-product-sources/catalog'
 const catalogQuery = (filters:ProductCatalogFilters) => new URLSearchParams(Object.entries(filters).filter(([,value]) => value !== undefined && value !== null && value !== '').map(([key,value]) => [key, String(value)])).toString()
 export const getProductCatalogHealth = () => get<ProductCatalogHealth>(`${PRODUCT_CATALOG_PREFIX}/health`)
@@ -381,7 +395,7 @@ export const getAgentPromptPreview = () => get<PromptComposition>(`${ADMIN_SETTI
 export const getBusinessPromptTemplate = () => get<{template:string;template_version:string}>(`${ADMIN_SETTINGS_PREFIX}/business-prompt-template`)
 export const getLegacyConfigSummary = () => get<LegacyConfigSummary>(`${ADMIN_SETTINGS_PREFIX}/legacy-config`)
 export const claimLegacyConfig = () => post<{ settings_id:number; settings_version:number; credential_id:number; enabled:boolean; trigger_mode:string }>(`${ADMIN_SETTINGS_PREFIX}/legacy-config/claim`, { confirm: true })
-export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; request_id:string;client_submitted_at?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', { client_submitted_at:new Date().toISOString(), ...payload })
+export const runAgentDebug = (payload:{ session_id?:string; message:string; item_id?:string; source_conversation_id?:number; request_id:string;client_submitted_at?:string }) => post<DebugRunResult>('/api/v1/admin/agent-debug/run', { client_submitted_at:new Date().toISOString(), ...payload })
 export const getAgentDebugSession = (sessionId:string, page = 1, pageSize = 30) => get<DebugSession>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}?page=${page}&page_size=${pageSize}`)
 export const deleteAgentDebugSession = (sessionId:string) => import('@/utils/request').then(({ del }) => del<void>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}`))
 export const cleanupOrphanedAgentDebugTraces = () => import('@/utils/request').then(({ del }) => del<{ runs:number; events:number; provider_calls:number; tool_calls:number }>('/api/v1/admin/agent-debug/orphaned-traces'))
@@ -389,6 +403,7 @@ export const listAgentDebugSessions = (params:{page?:number;page_size?:number;qu
 export const getAgentDebugRuns = (sessionId:string, params:{page?:number;page_size?:number;status?:string}={}) => get<DebugRunHistoryPage>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/runs?${new URLSearchParams(Object.entries(params).filter(([,v]) => v != null && v !== '').map(([k,v]) => [k,String(v)]))}`)
 export const getAgentDebugTrace = (runId:number) => get<DebugHistoricalTrace>(`/api/v1/admin/agent-debug/runs/${runId}/trace`)
 export const searchAgentDebugItems = (query = '', limit = 20) => get<{items:DebugLinkedItem[]}>(`/api/v1/admin/agent-debug/items?${new URLSearchParams({query,limit:String(limit)})}`)
+export const searchAgentDebugSourceConversations = (query = '', limit = 30) => get<{items:DebugSourceConversation[]}>(`/api/v1/admin/agent-debug/source-conversations?${new URLSearchParams({query,limit:String(limit)})}`)
 export const updateAgentDebugSessionLinkedItem = (sessionId:string, itemId:string|null) => put<{session_id:string;item_id:string|null;linked_item:DebugLinkedItem|null}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/linked-item`, { item_id:itemId })
 export const renameAgentDebugSession = (sessionId:string, title:string) => put<{session_id:string;title:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/name`, { title })
 export const archiveAgentDebugSession = (sessionId:string) => post<{session_id:string;archived:boolean}>(`/api/v1/admin/agent-debug/sessions/${encodeURIComponent(sessionId)}/archive`, {})

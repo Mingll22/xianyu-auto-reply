@@ -1,0 +1,155 @@
+{% set display_name = product.fullname or product.name or product.usercode or product.id %}
+{% set brand_name = product.brandname or "未标记品牌" %}
+{% set unit_name = product.unit1 or product.ptypeunit or "-" %}
+{% set qty_value = product.qty if product.qty is not none else 0 %}
+{% set grossprofit_value = product.get("grossprofit") | percent %}
+{% set category_path = product.matched_category_path_display | join(" / ") if product.matched_category_path_display else "-" %}
+<section class="drawer-section product-detail">
+  <header class="product-detail-header">
+    <div class="product-title-block">
+      <h3 class="product-title">{{ display_name }}</h3>
+      <p class="product-subtitle">{{ product.usercode or "-" }} · {{ brand_name }} · {{ unit_name }}</p>
+    </div>
+    <div class="product-header-badges">
+      <span class="status-badge product-badge" data-state="{{ 'success' if qty_value > 0 else 'queued' }}">库存 {{ qty_value }}</span>
+      <span class="status-badge product-badge product-badge-accent" data-state="{{ 'success' if grossprofit_value != '-' else 'queued' }}">毛利率 {{ grossprofit_value }}</span>
+    </div>
+  </header>
+
+  <section class="product-summary-strip" aria-label="商品概览">
+    <div class="summary-metric">
+      <span class="metric-label">数量</span>
+      <strong class="metric-value">{{ qty_value }}</strong>
+    </div>
+    <div class="summary-metric">
+      <span class="metric-label">批发价格</span>
+      <strong class="metric-value">{{ product.get("preprice") if product.get("preprice") is not none else "-" }}</strong>
+    </div>
+    <div class="summary-metric">
+      <span class="metric-label">成本</span>
+      <strong class="metric-value">{{ product.get("costprice") if product.get("costprice") is not none else "-" }}</strong>
+    </div>
+    <div class="summary-metric">
+      <span class="metric-label">最低卖价</span>
+      <strong class="metric-value">{{ product.get("preprice2") if product.get("preprice2") is not none else "-" }}</strong>
+    </div>
+    <div class="summary-metric">
+      <span class="metric-label">毛利率</span>
+      <strong class="metric-value">{{ grossprofit_value }}</strong>
+    </div>
+    <div class="summary-metric summary-metric-wide">
+      <span class="metric-label">更新时间</span>
+      <strong class="metric-value">{{ product.updated_at_display or "-" }}</strong>
+    </div>
+  </section>
+
+  <div class="product-detail-body">
+    <aside class="detail-panel detail-panel-meta">
+      <section class="detail-block">
+        <h4 class="detail-panel-title">基础信息</h4>
+        <dl class="detail-kv-list">
+          <dt>商品编号</dt><dd title="{{ product.usercode or '-' }}">{{ product.usercode or "-" }}</dd>
+          <dt>商品名称</dt><dd title="{{ display_name }}">{{ display_name }}</dd>
+          <dt>规格</dt><dd title="{{ product.standard or '-' }}">{{ product.standard or "-" }}</dd>
+          <dt>型号</dt><dd title="{{ product.type or '-' }}">{{ product.type or "-" }}</dd>
+          <dt>单位</dt><dd>{{ unit_name }}</dd>
+          <dt>品牌</dt><dd title="{{ brand_name }}">{{ brand_name }}</dd>
+          <dt>条码</dt><dd title="{{ product.barcode or '-' }}">{{ product.barcode or "-" }}</dd>
+          <dt>完整条码</dt><dd title="{{ product.fullbarcode or '-' }}">{{ product.fullbarcode or "-" }}</dd>
+        </dl>
+      </section>
+
+      <section class="detail-block">
+        <h4 class="detail-panel-title">分类信息</h4>
+        <dl class="detail-kv-list">
+          <dt>分类路径</dt><dd title="{{ category_path }}">{{ category_path }}</dd>
+          <dt>typeid</dt><dd class="mono" title="{{ product.typeid or '-' }}">{{ product.typeid or "-" }}</dd>
+          <dt>partypeid</dt><dd class="mono" title="{{ product.partypeid or '-' }}">{{ product.partypeid or "-" }}</dd>
+        </dl>
+      </section>
+    </aside>
+
+    <section class="detail-panel detail-panel-main">
+      <section class="detail-block price-matrix">
+        <div class="price-matrix-head">
+          <h4 class="detail-panel-title">价格矩阵</h4>
+          <span class="price-matrix-kicker">主价格与成本</span>
+        </div>
+
+        <div class="price-primary-grid">
+          {% for key, label, tone in [
+            ("preprice", "批发价格", "primary"),
+            ("preprice2", "最低卖价", "muted"),
+            ("preprice4", "代理价格", "muted"),
+            ("costprice", "商品成本", "primary"),
+            ("recprice", "参考成本", "muted"),
+            ("dprecprice", "最近折后进价", "muted"),
+            ("grossprofit", "毛利率", "accent")
+          ] %}
+          {% set raw_value = product.get(key) %}
+          {% set display_value = raw_value | percent if key == "grossprofit" else (raw_value if raw_value is not none else "-") %}
+          {% set is_zero = display_value in [0, 0.0, "0", "0.0", "0.00", "0.00%"] %}
+          <div class="price-item {% if is_zero %}is-zero{% endif %} {% if tone == 'primary' %}is-primary{% elif tone == 'accent' %}is-accent{% endif %}">
+            <span class="price-label">{{ label }}</span>
+            <strong class="price-value">{{ display_value }}</strong>
+          </div>
+          {% endfor %}
+        </div>
+
+        <div class="price-secondary-block">
+          <div class="price-secondary-head">
+            <h5>预设售价</h5>
+            <span>次要价格</span>
+          </div>
+          <div class="price-secondary-grid">
+            {% for key, label in [
+              ("preprice3", "预设售价3"),
+              ("preprice5", "预设售价4"),
+              ("preprice6", "预设售价5"),
+              ("preprice_6", "预设售价6"),
+              ("preprice_7", "预设售价7"),
+              ("preprice_8", "预设售价8"),
+              ("preprice_9", "预设售价9"),
+              ("preprice_10", "预设售价10")
+            ] %}
+            {% set raw_value = product.get(key) %}
+            {% set display_value = raw_value if raw_value is not none else "-" %}
+            {% set is_zero = display_value in [0, 0.0, "0", "0.0", "0.00"] %}
+            <div class="price-item compact {% if is_zero %}is-zero{% endif %}">
+              <span class="price-label">{{ label }}</span>
+              <strong class="price-value">{{ display_value }}</strong>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+      </section>
+
+      <div class="detail-side-grid">
+        <section class="detail-block">
+          <h4 class="detail-panel-title">库存</h4>
+          <dl class="detail-kv-list compact">
+            <dt>数量</dt><dd>{{ qty_value }}</dd>
+            <dt>锁定</dt><dd>{{ product.lockqty if product.lockqty is not none else 0 }}</dd>
+            <dt>剩余</dt><dd>{{ product.surpqty if product.surpqty is not none else 0 }}</dd>
+            <dt>销量</dt><dd>{{ product.saleqty if product.saleqty is not none else 0 }}</dd>
+          </dl>
+        </section>
+
+        <section class="detail-block">
+          <h4 class="detail-panel-title">时间</h4>
+          <dl class="detail-kv-list compact">
+            <dt>首次采集</dt><dd>{{ product.first_seen_at_display or "-" }}</dd>
+            <dt>最近看到</dt><dd>{{ product.last_seen_at_display or "-" }}</dd>
+            <dt>本地更新时间</dt><dd>{{ product.updated_at_display or "-" }}</dd>
+            <dt>业务修改时间</dt><dd>{{ product.source_modifiedtime_display or "-" }}</dd>
+          </dl>
+        </section>
+      </div>
+    </section>
+  </div>
+
+  <details class="raw-json-panel">
+    <summary>原始字段</summary>
+    <pre class="code-preview">{{ product.raw_json or "{}" }}</pre>
+  </details>
+</section>

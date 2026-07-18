@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Run Detail{% endblock %}
+{% block topbar_title %}采集详情 #{{ run.id }}{% endblock %}
+{% block content %}
+<section class="screen-layout detail-layout">
+  <article class="panel run-summary-panel">
+    <div class="panel-head">
+      <div>
+        <h3>Run 摘要</h3>
+        <p>{{ run.started_at_display or "-" }}</p>
+      </div>
+      <span class="status-badge" data-state="{{ run.status }}">{{ run.status }}</span>
+    </div>
+    <div class="summary-grid">
+      <div><dt>阶段</dt><dd>{{ run.stage or "-" }}</dd></div>
+      <div><dt>耗时</dt><dd>{{ run.duration_seconds or "-" }}</dd></div>
+      <div><dt>节点</dt><dd>{{ run.completed_node_count or 0 }}/{{ run.matched_node_count or 0 }}</dd></div>
+      <div><dt>分页</dt><dd>{{ run.success_page_count or 0 }}/{{ run.failed_page_count or 0 }}/{{ run.requested_page_count or 0 }}</dd></div>
+      <div><dt>商品</dt><dd>{{ run.total_product_count or 0 }}</dd></div>
+      <div><dt>错误</dt><dd>{{ run.error_message or "-" }}</dd></div>
+    </div>
+  </article>
+
+  <section class="detail-columns">
+    <article class="panel detail-panel">
+      <div class="panel-head">
+        <div>
+          <h3>节点进度</h3>
+          <p>{{ run.nodes | length }} 个节点</p>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table dense">
+          <thead>
+            <tr>
+              <th>节点</th>
+              <th>状态</th>
+              <th>页数</th>
+              <th>成功 / 失败</th>
+              <th>商品数</th>
+              <th>错误</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for node in run.nodes %}
+            <tr>
+              <td>{{ node.text }}</td>
+              <td><span class="status-badge" data-state="{{ node.status }}">{{ node.status }}</span></td>
+              <td>{{ node.page_count or 0 }}</td>
+              <td>{{ node.success_page_count or 0 }} / {{ node.failed_page_count or 0 }}</td>
+              <td>{{ node.product_count or 0 }}</td>
+              <td class="truncate-cell">{{ node.error_message or "-" }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6"><div class="empty-inline">暂无节点记录</div></td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="panel detail-panel">
+      <div class="panel-head">
+        <div>
+          <h3>分页请求</h3>
+          <p>{{ run.pages | length }} 条记录</p>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table dense">
+          <thead>
+            <tr>
+              <th>节点</th>
+              <th>first</th>
+              <th>count</th>
+              <th>状态</th>
+              <th>http</th>
+              <th>条数</th>
+              <th>错误</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for page in run.pages %}
+            <tr>
+              <td>{{ page.node_text or page.node_key }}</td>
+              <td>{{ page.first_offset }}</td>
+              <td>{{ page.count or page.page_size or "-" }}</td>
+              <td><span class="status-badge" data-state="{{ page.status }}">{{ page.status }}</span></td>
+              <td>{{ page.http_status or "-" }}</td>
+              <td>{{ page.item_count if page.item_count is not none else (page.returned_count or "-") }}</td>
+              <td class="truncate-cell">{{ page.error_message or "-" }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7"><div class="empty-inline">暂无分页记录</div></td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </section>
+</section>
+{% endblock %}

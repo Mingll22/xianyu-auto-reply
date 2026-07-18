@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, grounded_comparison_fallback, grounded_product_list_fallback, normalize_chat_plain_text, price_confirmation_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
 from common.agent.policies import normalize_reply_group
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
@@ -38,6 +38,7 @@ def test_plain_text_normalization_bounds_length_without_breaking_unicode():
     "这是 Agent 的 API 调用结果。",
     "reasoning_content: hidden",
     "保证有货，最低价给你。",
+    "目前最低能给到504元。",
 ])
 def test_final_reply_rejects_unrecoverable_internal_or_unsafe_content(text):
     with pytest.raises(ChatReplyValidationError):
@@ -49,6 +50,28 @@ def test_weak_entity_zero_result_only_allows_clarification_without_guessing_clas
     assert validate_final_chat_reply(reply, confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[_summary()]) == reply
     with pytest.raises(ChatReplyValidationError, match="UNGROUNDED"):
         validate_final_chat_reply("你指的是 Wilson Clash V3 吗？", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[_summary()])
+
+
+def test_current_buyer_model_is_grounding_for_conservative_zero_result_reply():
+    reply = "本次按你提供的 V98 Pro 暂未查到对应记录，方便发一下商品链接吗？"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
+        tool_summaries=[_summary(query="V98 Pro")],
+    ) == reply
+    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_AVAILABILITY"):
+        validate_final_chat_reply(
+            "查了一下，目前店里没有 V98 Pro 这个商品。请补充完整型号。",
+            confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
+            tool_summaries=[_summary(query="V98 Pro")],
+        )
+    linked_reply = "标题是 vgn v98pro 冰淇淋轴 换了键帽，其他配置目前没有查到详细信息，需要确认。"
+    assert validate_final_chat_reply(
+        linked_reply,
+        confirmed_user_messages=["这把键盘的配置呢？"],
+        grounded_context_texts=["vgn v98pro 冰淇淋轴 换了键帽"],
+        tool_summaries=[_summary(query="vgn v98pro")],
+    ) == linked_reply
 
 
 def test_multiple_brands_require_narrowing_and_explicit_user_context_is_grounded():
@@ -78,6 +101,25 @@ def test_owner_scoped_linked_item_title_is_safe_grounding_context():
         grounded_context_texts=["Python软件开发服务"],
         tool_summaries=[],
     ) == reply
+
+
+def test_linked_item_fallback_contains_only_safe_title_and_uncertainty():
+    fallback = linked_item_fact_fallback(
+        {"title": "vgn v98pro 冰淇淋轴 换了键帽", "item_id": "opaque"},
+        "配置和成色怎么样？",
+    )
+    assert fallback == "这件商品标题是vgn v98pro 冰淇淋轴 换了键帽；具体配置和成色暂未查到，需要进一步确认。"
+    assert "opaque" not in fallback
+
+
+@pytest.mark.parametrize("fragment", ["系统里", "系统中", "联系卖家", "需要卖家", "问问卖家", "帮您问卖家", "无法给出具体金额"])
+def test_customer_reply_rejects_internal_or_third_person_seller_voice(fragment):
+    with pytest.raises(ChatReplyValidationError, match="INTERNAL_CONTENT"):
+        validate_final_chat_reply(
+            f"目前{fragment}还没有更多信息，需要进一步确认。",
+            confirmed_user_messages=["配置能确认吗？"],
+            tool_summaries=[],
+        )
 
 
 @pytest.mark.parametrize("claim", ["轻量版", "轻量款", "潮流限定配色"])
@@ -136,9 +178,7 @@ def test_grounded_product_list_fallback_uses_only_current_safe_titles():
     fallback = grounded_product_list_fallback("有 V3 的拍子吗？", [summary])
 
     assert fallback is not None
-    assert fallback.startswith("本次查到的相关商品有：")
     assert "Wilson V3 CLASH 100UL 265g" in fallback
-    assert "具体库存和详细规格需要人工确认" in fallback
     assert "价格" not in fallback
     assert "**" not in fallback and "- " not in fallback
     assert validate_final_chat_reply(
@@ -160,6 +200,17 @@ def test_reply_group_splits_a_long_complete_sentence_only_at_comma_boundaries():
     assert group.canonical_text.count("；") == 2
 
 
+def test_reply_group_packs_a_three_item_list_and_follow_up_question():
+    group = normalize_reply_group(
+        "店里最近有这几款：New Pure Drive Junior 25寸儿童拍、wilson BURN PINK 113 和 nordicdots model 99二代 300g。"
+        "你是想买给自己用，还是给孩子选？",
+        source_run_id=1,
+    )
+
+    assert 1 <= group.segment_count <= 3
+    assert all(len(segment) <= 60 for segment in group.segments)
+
+
 def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
     fallback = price_confirmation_fallback()
 
@@ -171,6 +222,81 @@ def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
     ) == fallback
     group = normalize_reply_group(fallback, source_run_id=1)
     assert group.segments == ("价格需要进一步确认", "库存情况也需要人工确认", "请告诉我具体想看的款式。")
+
+
+def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refusal():
+    fallback = price_confirmation_fallback(
+        "这款还能便宜点吗？",
+        reviewed_bargain_policy=True,
+    )
+
+    assert fallback == "当前价格暂不支持直接降低；如需明确还价，价格需要进一步确认"
+    assert "无法给出" not in fallback
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["这款还能便宜点吗？"],
+        tool_summaries=[],
+        price_intent=True,
+        allow_reviewed_price_policy=True,
+    ) == fallback
+
+
+def test_grounded_product_list_fallback_preserves_requested_stock_without_inventing_specs():
+    summary = _summary({
+        "product_id": "p1",
+        "title": "wilson BURN PINK 113 TNS RKT 1#网球拍",
+        "stock_quantity": 39,
+        "unit": "支",
+        "specification": None,
+    })
+
+    fallback = grounded_product_list_fallback("这款还有多少支，具体是什么规格？", [summary])
+
+    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍，当前查到库存39支；详细规格暂未提供，需要进一步确认"
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["这款还有多少支，具体是什么规格？"],
+        tool_summaries=[summary],
+    ) == fallback
+
+
+@pytest.mark.parametrize("claim", [
+    "这是1号拍整支装，库存39支。",
+    "这是完整拍，库存39支。",
+    "这款库存39支，现货充足。",
+])
+def test_variant_labels_cannot_be_inferred_from_hash_style_sku(claim):
+    summary = _summary({
+        "product_id": "p1",
+        "title": "wilson BURN PINK 113 TNS RKT 1#网球拍",
+        "model_or_sku": "WR087910U1",
+        "stock_quantity": 39,
+        "unit": "支",
+    })
+    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+        validate_final_chat_reply(
+            claim,
+            confirmed_user_messages=["这款还有多少支？"],
+            tool_summaries=[summary],
+        )
+
+
+def test_customer_reply_cannot_attribute_quote_to_internal_system():
+    with pytest.raises(ChatReplyValidationError, match="INTERNAL_CONTENT"):
+        validate_final_chat_reply(
+            "两支一共273元，这是系统给出的价格。",
+            confirmed_user_messages=["两支多少钱？"],
+            tool_summaries=[],
+            price_intent=True,
+            pricing_quote={
+                "quote_id": "q_test",
+                "approved_price_fen": 27300,
+                "currency": "CNY",
+                "decision": "counter",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "public_reason_code": "counter_offer",
+            },
+        )
 
 
 def test_grounded_model_or_sku_is_allowed_in_customer_reply():
@@ -195,6 +321,27 @@ def test_safe_detail_specification_and_description_ground_final_reply():
     assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
 
 
+def test_grounded_inventory_count_and_unit_may_be_answered_to_buyer():
+    grounded = _summary({
+        "product_id": "stock-1",
+        "title": "Wilson Clash 100",
+        "brand": "Wilson",
+        "availability_state": "in_stock",
+        "stock_quantity": 31,
+        "unit": "支",
+    })
+    reply = "Wilson Clash 100 当前查到库存 31 支。"
+
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["这款还有多少库存？"],
+        tool_summaries=[grounded],
+    ) == reply
+    instruction = final_reply_instruction([grounded])
+    assert "可以用自然中文准确回答库存数量与单位" in instruction
+    assert "未经当前商品工具确认的库存数字" in instruction
+
+
 def test_category_names_are_grounded_by_safe_category_tool_summary():
     summary = {
         "result_count": 2,
@@ -214,6 +361,9 @@ def test_category_names_are_grounded_by_safe_category_tool_summary():
     "这款轻量好上手。",
     "这款适合打旋转。",
     "目前确认有库存的就是这三款。",
+    "这款拍面大、容错高，比较适合新手。",
+    "这款手感偏全面型。",
+    "这款适合青少年初学，另外两款适合成人入门。",
 ])
 def test_search_results_cannot_be_extended_into_unsupported_sales_claims(unsafe_reply):
     with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM"):
@@ -319,6 +469,43 @@ def test_unconfirmed_shipping_policy_may_be_stated_without_making_a_promise():
         confirmed_user_messages=["多久发货？"],
         tool_summaries=[],
     ) == reply
+
+
+def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
+    policy = {
+        "policy_text": {
+            "shipping_policy": "运费由买家承担",
+            "dispatch_policy": "24小时内发货",
+            "after_sales_policy": "支持质保售后",
+            "return_policy": "仅质量问题支持退货",
+        }
+    }
+    question = "运费怎么算，多久发货，质量有问题能退吗？"
+    fallback = public_sales_policy_fallback(question, policy)
+    assert fallback == "运费由买家承担；24小时内发货；仅质量问题支持退货"
+    assert validate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=[question],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    ) == fallback
+    with pytest.raises(ChatReplyValidationError, match="MISSING_POLICY_FACT"):
+        validate_final_chat_reply(
+            "运费由买家承担；24小时内发货",
+            confirmed_user_messages=[question],
+            tool_summaries=[],
+            public_sales_policy=policy,
+        )
+
+
+def test_price_is_rejected_when_latest_buyer_message_did_not_ask_for_it():
+    with pytest.raises(ChatReplyValidationError, match="UNREQUESTED_PRICE"):
+        validate_final_chat_reply(
+            "这款还有46支，目前报价2080元。",
+            confirmed_user_messages=["质量问题能退吗？"],
+            tool_summaries=[_summary({"stock_quantity": 46, "unit": "支"})],
+            price_intent=False,
+        )
 
 
 def test_future_contact_is_not_promised_without_a_send_path():

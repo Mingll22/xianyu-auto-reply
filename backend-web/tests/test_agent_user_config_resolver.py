@@ -36,6 +36,15 @@ class _ResolverSession:
             settings_version=5,
             prompt_version=2,
         )
+        self.sales_policy = SimpleNamespace(
+            platform_user_id=user_id,
+            version=user_id,
+            shipping_policy="free_shipping" if user_id == 10 else "buyer_paid",
+            shipping_bearer="seller" if user_id == 10 else "buyer",
+            dispatch_policy="within_24h",
+            after_sales_policy="standard_support",
+            return_policy="quality_issue_only",
+        )
 
     async def get(self, model, value):
         assert model is User
@@ -44,9 +53,8 @@ class _ResolverSession:
         return SimpleNamespace(id=value, status="ACTIVE")
 
     async def execute(self, statement):
-        # The resolver has exactly two SELECTs after user lookup: settings and
-        # the active credential.  This fake makes any accidental global lookup
-        # fail rather than silently returning user A's data.
+        # Every owner-scoped lookup is explicit. This fake makes any accidental
+        # global lookup fail rather than silently returning user A's data.
         if "xy_agent_user_settings" in str(statement):
             return _Result(self.settings)
         if "xy_agent_provider_credentials" in str(statement):
@@ -57,6 +65,8 @@ class _ResolverSession:
             ))
         if "xy_agent_safety_policies" in str(statement):
             return _Result(None)
+        if "pricing_policy_settings" in str(statement):
+            return _Result(self.sales_policy)
         raise AssertionError(f"unexpected statement: {statement}")
 
     def add(self, value):
@@ -78,6 +88,13 @@ async def test_resolver_returns_only_requested_platform_user_configuration():
     assert "secret-key" not in repr(a)
     assert "Safety Policy 动态注入" in a.effective_prompt
     assert a.safety_policy_version == 0
+    assert "销售策略动态注入" in a.effective_prompt
+    assert a.sales_policy_version == 10
+    assert b.sales_policy_version == 20
+    assert a.public_sales_policy["shipping_policy"] == "free_shipping"
+    assert b.public_sales_policy["shipping_policy"] == "buyer_paid"
+    assert "包邮" in a.dynamic_sales_prompt
+    assert "运费由买家承担" in b.dynamic_sales_prompt
 
 
 @pytest.mark.asyncio

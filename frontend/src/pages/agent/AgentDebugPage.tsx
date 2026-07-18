@@ -16,6 +16,7 @@ import {
   Clipboard,
   Link2,
   Loader2,
+  MessageSquareText,
   MoreHorizontal,
   PackageSearch,
   PanelLeftClose,
@@ -39,12 +40,14 @@ import {
   rerunAgentDebugRun,
   runAgentDebug,
   searchAgentDebugItems,
+  searchAgentDebugSourceConversations,
   type AgentCredential,
   type AgentSettings,
   type DebugHistoricalTrace,
   type DebugRunHistory,
   type DebugSession,
   type DebugLinkedItem,
+  type DebugSourceConversation,
   type DebugSessionListItem,
   type DebugTraceEvent,
   updateAgentDebugSessionLinkedItem,
@@ -369,6 +372,11 @@ export function AgentDebugPage() {
     useState<DebugLinkedItem | null>(null);
   const [itemBusy, setItemBusy] = useState(false);
   const [itemPopoverOpen, setItemPopoverOpen] = useState(false);
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [sourceOptions, setSourceOptions] = useState<DebugSourceConversation[]>([]);
+  const [selectedSource, setSelectedSource] = useState<DebugSourceConversation | null>(null);
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
   const [quickQuestionsOpen, setQuickQuestionsOpen] = useState(false);
   const [openSessionMenu, setOpenSessionMenu] = useState<string | null>(null);
   const [input, setInput] = useState(() =>
@@ -420,6 +428,7 @@ export function AgentDebugPage() {
   useEffect(() => {
     setOpenSessionMenu(null);
     setItemPopoverOpen(false);
+    setSourcePopoverOpen(false);
   }, [selectedSession]);
   useEffect(() => {
     if (!openSessionMenu) return;
@@ -463,6 +472,22 @@ export function AgentDebugPage() {
       document.removeEventListener("keydown", key);
     };
   }, [itemPopoverOpen]);
+  useEffect(() => {
+    if (!sourcePopoverOpen) return;
+    const close = (event: Event) => {
+      if (!(event.target as Element | null)?.closest("[data-source-popover-root]"))
+        setSourcePopoverOpen(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSourcePopoverOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", key);
+    };
+  }, [sourcePopoverOpen]);
   useEffect(() => {
     if (!quickQuestionsOpen) return;
     const timer = window.setTimeout(() => setQuickQuestionsOpen(false), 6_000);
@@ -512,6 +537,9 @@ export function AgentDebugPage() {
     setSelectedLinkedItem(null);
     setItemQuery("");
     setItemOptions([]);
+    setSelectedSource(null);
+    setSourceQuery("");
+    setSourceOptions([]);
     window.history.replaceState(null, "", "/admin/agent/debug");
   }, []);
 
@@ -530,6 +558,7 @@ export function AgentDebugPage() {
         setHistory(null);
         setRuns([]);
         setTrace(null);
+        setSelectedSource(null);
         setHistoryState("loading");
         setTraceState("initial");
       });
@@ -620,6 +649,7 @@ export function AgentDebugPage() {
         setRuns(nextRuns.items);
         setRunTotal(nextRuns.total);
         setSelectedLinkedItem(nextHistory.linked_item || null);
+        setSelectedSource(nextHistory.source_conversation || null);
         setHistoryState(
           nextHistory.messages.length || nextRuns.items.length
             ? "ready"
@@ -790,6 +820,7 @@ export function AgentDebugPage() {
         session_id: selectedSession || undefined,
         message: content,
         item_id: selectedLinkedItem?.item_id,
+        source_conversation_id: selectedSource?.id,
         request_id: crypto.randomUUID(),
       });
       if (!result.run_id)
@@ -827,6 +858,7 @@ export function AgentDebugPage() {
     running,
     selectSession,
     selectedLinkedItem?.item_id,
+    selectedSource?.id,
     selectedSession,
   ]);
 
@@ -918,6 +950,28 @@ export function AgentDebugPage() {
     } finally {
       setItemBusy(false);
     }
+  };
+
+  const searchSourceConversations = async () => {
+    if (sourceBusy) return;
+    setSourceBusy(true);
+    setError(null);
+    try {
+      const result = await searchAgentDebugSourceConversations(sourceQuery.trim(), 30);
+      setSourceOptions(result.items);
+    } catch (cause) {
+      setError(getApiErrorMessage(cause, "历史会话搜索失败"));
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const chooseSourceConversation = (source: DebugSourceConversation | null) => {
+    if (selectedSession) return;
+    setSourcePopoverOpen(false);
+    setSelectedSource(source);
+    if (source?.linked_item) setSelectedLinkedItem(source.linked_item);
+    setNotice(source ? `已导入“${source.buyer_name}”的真实历史，会在上下文中与本 Session 消息合并。` : "新 Session 将不导入历史会话。");
   };
 
   const chooseLinkedItem = async (item: DebugLinkedItem | null) => {
@@ -1448,6 +1502,75 @@ export function AgentDebugPage() {
                       </div>
                     )}
                   </div>
+                  <div className="relative" data-source-popover-root>
+                    <button
+                      type="button"
+                      className={`inline-flex h-8 w-44 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${selectedSource ? "bg-sky-100 text-sky-800 hover:bg-sky-200" : "bg-slate-100 text-slate-700 hover:bg-slate-200"}`}
+                      aria-expanded={sourcePopoverOpen}
+                      onClick={() => {
+                        setSourcePopoverOpen((value) => !value);
+                        if (!sourceOptions.length && !selectedSession) void searchSourceConversations();
+                      }}
+                      title={selectedSource ? `已导入 ${selectedSource.buyer_name} 的真实历史` : "为新 Session 导入已同步的真实聊天历史"}
+                    >
+                      <MessageSquareText size={14} />
+                      <span className="block max-w-[12em] truncate">
+                        {selectedSource?.buyer_name || "导入真实会话"}
+                      </span>
+                    </button>
+                    {sourcePopoverOpen && (
+                      <div className="absolute bottom-10 left-0 z-30 w-[420px] rounded-[10px] border border-slate-200 bg-white p-3 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <p className="text-xs font-semibold">真实聊天上下文</p>
+                            <p className="mt-1 text-[11px] leading-5 text-slate-500">按买家、商品或聊天内容选择；系统会合并历史与本 Session 消息，不会发送任何内容。</p>
+                          </div>
+                          {selectedSession && <span className="shrink-0 rounded bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-500">创建后锁定</span>}
+                        </div>
+                        {!selectedSession && (
+                          <div className="mt-3 flex gap-2">
+                            <label className="sr-only" htmlFor="agent-debug-source-search">搜索真实聊天</label>
+                            <input
+                              id="agent-debug-source-search"
+                              className={`${agentFieldClass} mt-0 py-2 text-xs`}
+                              value={sourceQuery}
+                              placeholder="买家昵称、商品或消息内容"
+                              onChange={(event) => setSourceQuery(event.target.value)}
+                              onKeyDown={(event) => { if (event.key === "Enter") void searchSourceConversations(); }}
+                            />
+                            <button type="button" className={agentSecondaryButtonClass} disabled={sourceBusy} onClick={() => void searchSourceConversations()}>
+                              {sourceBusy ? <Loader2 className="animate-spin" size={14} /> : <Search size={14} />}
+                              搜索
+                            </button>
+                          </div>
+                        )}
+                        <div className="mt-2 max-h-72 space-y-1 overflow-y-auto">
+                          {!selectedSession && (
+                            <button type="button" className="w-full rounded-md px-2 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800" onClick={() => chooseSourceConversation(null)}>
+                              不导入历史，创建空白 Session
+                            </button>
+                          )}
+                          {(selectedSession && selectedSource ? [selectedSource] : sourceOptions).map((source) => (
+                            <button
+                              type="button"
+                              key={source.id}
+                              disabled={Boolean(selectedSession)}
+                              className={`w-full rounded-lg border px-3 py-2.5 text-left transition ${selectedSource?.id === source.id ? "border-sky-300 bg-sky-50 dark:border-sky-800 dark:bg-sky-950/20" : "border-transparent hover:border-slate-200 hover:bg-slate-50 dark:hover:border-slate-700 dark:hover:bg-slate-800"}`}
+                              onClick={() => chooseSourceConversation(source)}
+                            >
+                              <span className="flex items-center justify-between gap-3">
+                                <strong className="truncate text-xs text-slate-900 dark:text-slate-100">{source.buyer_name}</strong>
+                                <span className="shrink-0 text-[10px] text-slate-400">{source.message_count} 条消息</span>
+                              </span>
+                              <span className="mt-1 block truncate text-[11px] text-slate-600 dark:text-slate-300">{source.item_title || "未关联商品"} · {source.account_name}</span>
+                              <span className="mt-1 block truncate text-[11px] text-slate-400">{source.last_message_preview || "暂无消息摘要"}</span>
+                            </button>
+                          ))}
+                          {!sourceBusy && !selectedSession && sourceOptions.length === 0 && <p className="px-2 py-4 text-center text-xs text-slate-400">暂无已同步会话，可先到“会话与策略”执行同步。</p>}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <div className="relative" data-item-popover-root>
                     <button
                       type="button"
@@ -1477,13 +1600,13 @@ export function AgentDebugPage() {
                             className="sr-only"
                             htmlFor="agent-debug-item-search"
                           >
-                            按标题或 Item ID 搜索
+                            按商品标题搜索
                           </label>
                           <input
                             id="agent-debug-item-search"
                             className={`${agentFieldClass} mt-0 py-2 text-xs`}
                             value={itemQuery}
-                            placeholder="标题或 Item ID"
+                            placeholder="商品标题关键词"
                             onChange={(event) =>
                               setItemQuery(event.target.value)
                             }
@@ -1538,7 +1661,7 @@ export function AgentDebugPage() {
                                   {item.title}
                                 </strong>
                                 <span className="mt-0.5 block truncate text-slate-500">
-                                  {item.item_id} ·{" "}
+                                  {item.category ? `${item.category} · ` : ""}
                                   {item.status === "cataloged"
                                     ? "商品管理中"
                                     : item.status}

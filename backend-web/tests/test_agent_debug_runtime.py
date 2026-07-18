@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent import runtime as runtime_module
-from common.agent.runtime import AgentRunResult, AgentRuntime, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
+from common.agent.runtime import AgentRunResult, AgentRuntime, _policy_safety_constraints, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
 from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
@@ -76,6 +76,15 @@ def test_search_query_must_be_grounded_in_latest_user_message():
     linked_context = linked_item_search_grounding("这款适合谁？", {"title": "VGN V98 Pro 冰淇淋轴", "item_id": "1053784492565"})
     assert search_query_is_grounded("VGN V98 Pro", linked_context)
     assert not search_query_is_grounded("Wilson Clash", linked_context)
+
+
+def test_legacy_policy_constraints_json_string_is_not_split_into_characters():
+    assert _policy_safety_constraints('["不得虚构库存","不得泄漏成本"]') == [
+        "不得虚构库存",
+        "不得泄漏成本",
+    ]
+    assert _policy_safety_constraints("单条人工约束") == ["单条人工约束"]
+    assert _policy_safety_constraints(list("直接给出未经核实的价格")) == ["直接给出未经核实的价格"]
 
 
 class _Result:
@@ -177,7 +186,69 @@ async def test_debug_tool_loop_uses_active_credential_and_never_creates_draft(mo
     assert [value.phase for value in session.added if isinstance(value, AgentProviderCallLog)] == ["decision", "decision"]
     assert [value.attempt for value in session.added if isinstance(value, AgentProviderCallLog)] == [1, 1]
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
-    assert session.commit_calls == 1
+    # Debug persists the accepted Run before the Provider request, then its
+    # terminal state before releasing the conversation lock.
+    assert session.commit_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_tool_choice_correction_does_not_consume_executed_tool_budget(monkeypatch):
+    session = _Session()
+    runtime = AgentRuntime(session)
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=12,
+        system_prompt="",
+        allowed_tools_json=["product.list_categories", "product.search_products"],
+        max_tool_rounds=2,
+    )
+    responses = [
+        ({"tool_calls": [{"id": "wrong-1", "function": {"name": "product.list_categories", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "wrong-2", "function": {"name": "product.list_categories", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "店里有网球拍分类，你想看哪个品牌？"}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "search-1", "function": {"name": "product.search_products", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "本次先列出 Wilson 网球拍，当前有货。"}, {}, 200, None, utc_now(), 1),
+    ]
+    executed = []
+
+    async def get_settings(_self):
+        return settings
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=109)
+
+    async def provider(*_args, **_kwargs):
+        return responses.pop(0)
+
+    async def tool(_run, _sequence, name, _args, _allowed):
+        executed.append(name)
+        if name == "product.list_categories":
+            return {"items": [{"category_id": "tennis", "category_name": "网球拍"}]}, True, None
+        return {"items": [{"product_id": "wilson-1", "title": "Wilson 网球拍", "brand": "Wilson", "availability_state": "in_stock"}]}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(
+        cookie_id="debug:9",
+        chat_id="tool-choice-correction",
+        buyer_id=None,
+        item_id="",
+        source_message_id="debug:tool-choice-correction",
+        content="店里最近有哪些网球拍可以看看？",
+        force=True,
+        debug=True,
+    )
+
+    assert result.status == "generated"
+    assert result.provider_call_count == 5
+    assert result.tool_call_count == 2
+    assert executed == ["product.list_categories", "product.search_products"]
 
 
 @pytest.mark.asyncio
