@@ -13,6 +13,7 @@ PROJECT_NAME="xianyu-auto-reply"
 APP_SERVICES=(backend-web frontend websocket scheduler)
 CORE_SERVICES=(backend-web frontend)
 FULL_SERVICES=(backend-web frontend websocket scheduler)
+. "$WORK_DIR/scripts/lib/frontend-network.sh"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -30,6 +31,7 @@ usage() {
   ./docker-start.sh status
   ./docker-start.sh config [dev|prod]
   ./docker-start.sh doctor [dev|prod] [core|full]
+  ./docker-start.sh allow-lan [前端端口]
 
 服务分组:
   core = mysql, redis, backend-web, frontend
@@ -44,6 +46,7 @@ usage() {
   prod 使用镜像内源码、Nginx 与无 reload 的 Python 进程。
   status/doctor 根据标签、环境、进程、Mount 与端口验证实际模式；
   请求参数本身不等于验证结果。禁止使用 down -v。
+  allow-lan 仅用于 WSL mirrored 网络，按 LocalSubnet 放行指定前端 TCP 端口。
 EOF
 }
 
@@ -213,14 +216,46 @@ processes_for() {
     docker top "$1" -eo pid,ppid,args 2>/dev/null || docker inspect --format 'PID 1 {{.Path}} {{join .Args " "}}' "$1"
 }
 
+wildcard_published_port() {
+    local container="$1"
+    local container_port="$2"
+    local binding host_ip host_port
+    while IFS='|' read -r host_ip host_port; do
+        case "$host_ip" in
+            ""|0.0.0.0|::)
+                [ -n "$host_port" ] || continue
+                printf '%s\n' "$host_port"
+                return 0
+                ;;
+        esac
+    done < <(docker inspect --format "{{range (index .HostConfig.PortBindings \"$container_port/tcp\")}}{{printf \"%s|%s\\n\" .HostIp .HostPort}}{{end}}" "$container")
+    return 1
+}
+
 port_is_published() {
     local container="$1"
     local container_port="$2"
     local host_port="$3"
     local published_port
-    published_port="$(docker inspect --format "{{with index .HostConfig.PortBindings \"$container_port/tcp\"}}{{(index . 0).HostPort}}{{end}}" "$container")"
+    published_port="$(wildcard_published_port "$container" "$container_port")" || return 1
     [ "$published_port" = "$host_port" ] || return 1
     curl --silent --output /dev/null --max-time 5 "http://127.0.0.1:$host_port/"
+}
+
+frontend_runtime_port() {
+    local mode="$1"
+    local container container_port
+    container="$(container_for frontend)"
+    [ -n "$container" ] || return 1
+    container_port=$([ "$mode" = dev ] && printf 9000 || printf 80)
+    wildcard_published_port "$container" "$container_port"
+}
+
+print_frontend_access() {
+    local mode="$1"
+    local port
+    port="$(frontend_runtime_port "$mode")" || return 1
+    frontend_print_access_urls "$port"
 }
 
 check_service() {
@@ -257,8 +292,11 @@ check_service() {
         scheduler) source_dir=/app/scheduler; host_port=8091; container_port=8091 ;;
         frontend)
             source_dir=/app
-            host_port=9000
             container_port=$([ "$mode" = dev ] && printf 9000 || printf 80)
+            host_port="$(wildcard_published_port "$container" "$container_port")" || {
+                echo "错误：frontend 未发布到 0.0.0.0，局域网无法访问。" >&2
+                return 1
+            }
             ;;
         *) fail "内部错误：未知服务 $service" ;;
     esac
@@ -312,7 +350,7 @@ check_service() {
 doctor() {
     local mode="$1"
     local group="$2"
-    local failed=0 service
+    local failed=0 service frontend_port lan_ip
     print_platform
     echo "请求模式：$mode"
     echo "生效 Compose：${ACTIVE_COMPOSE_FILES[*]}"
@@ -321,12 +359,33 @@ doctor() {
     while IFS= read -r service; do
         check_service "$mode" "$service" || failed=1
     done < <(services_for_group "$group")
+    frontend_port="$(frontend_runtime_port "$mode" 2>/dev/null || true)"
     if [ "$mode" = dev ] && [ "$group" != "core" ]; then
-        if ! curl --fail --silent --show-error --max-time 5 http://localhost:9000/ | grep -q '/@vite'; then
+        if ! curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$frontend_port/" | grep -q '/@vite'; then
             echo "错误：frontend 未检测到 Vite HMR client。" >&2
             failed=1
         else
             echo "PASS：frontend 页面包含 Vite HMR client。"
+        fi
+    fi
+    if [ -n "$frontend_port" ]; then
+        frontend_print_access_urls "$frontend_port"
+        lan_ip="$(frontend_detect_lan_ipv4 2>/dev/null || true)"
+        if [ -n "$lan_ip" ]; then
+            if frontend_lan_self_probe_supported; then
+                if frontend_lan_http_ready "$frontend_port"; then
+                    echo "PASS：frontend 局域网入口 http://$lan_ip:$frontend_port/ 可访问。"
+                else
+                    echo "错误：frontend 局域网入口 http://$lan_ip:$frontend_port/ 不可访问。" >&2
+                    failed=1
+                fi
+            elif frontend_wsl_firewall_rule_ready "$frontend_port"; then
+                echo "PASS：frontend 已监听全网卡，WSL Hyper-V 防火墙已按 LocalSubnet 放行 TCP $frontend_port。"
+                echo "NOT RUN：WSL mirrored 的本机局域网 IP 自访问不等价于外部 LAN 请求；请使用同一局域网的另一台设备访问 http://$lan_ip:$frontend_port/。"
+            else
+                echo "错误：未检测到 frontend 的 WSL Hyper-V 局域网放行规则。" >&2
+                failed=1
+            fi
         fi
     fi
     if [ "$failed" -ne 0 ]; then
@@ -407,6 +466,40 @@ status() {
         echo "  mounts=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{printf "%s->%s " .Source .Destination}}{{end}}{{end}}' "$container")"
     done
     echo "数据卷：$(docker volume inspect --format '{{.Name}}' xianyu-auto-reply_mysql_data 2>/dev/null || printf missing)"
+    print_frontend_access "$selected_mode" || true
+}
+
+validate_port() {
+    case "$1" in
+        ""|*[!0-9]*) fail "端口必须是 1-65535 的整数" ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || fail "端口必须是 1-65535 的整数"
+}
+
+allow_lan() {
+    local port="${1:-}"
+    local selected_mode windows_script
+    selected_mode="$(last_mode)"
+    if [ -z "$port" ]; then
+        port="$(frontend_runtime_port "$selected_mode" 2>/dev/null || printf 9000)"
+    fi
+    validate_port "$port"
+    [ "$(frontend_wsl_networking_mode)" = mirrored ] || fail "allow-lan 仅适用于 WSL mirrored 网络；当前环境请直接配置宿主机防火墙。"
+    command -v powershell.exe >/dev/null 2>&1 || fail "未找到 powershell.exe，无法配置 WSL Hyper-V 防火墙。"
+    command -v wslpath >/dev/null 2>&1 || fail "未找到 wslpath，无法转换 Windows 脚本路径。"
+    if frontend_wsl_firewall_rule_ready "$port"; then
+        info "已检测到有效的 WSL Hyper-V 防火墙规则，无需重复请求管理员权限。"
+    else
+        windows_script="$(wslpath -w "$WORK_DIR/scripts/windows/enable-wsl-frontend-lan.ps1")"
+        info "即将请求 Windows 管理员权限，仅放行 LocalSubnet 到 WSL TCP $port。"
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$windows_script" -Port "$port"
+    fi
+    frontend_wsl_firewall_rule_ready "$port" || fail "未检测到有效的 WSL Hyper-V 防火墙规则。"
+    echo -e "${GREEN}WSL 前端局域网端口已放行。${NC}"
+    frontend_print_access_urls "$port"
+    curl --fail --silent --show-error --output /dev/null --max-time 5 "http://127.0.0.1:$port/" || fail "防火墙规则已就绪，但 frontend 本机入口不可访问。"
+    echo "PASS：frontend 本机入口、全网卡发布和 WSL Hyper-V 防火墙规则均已就绪。"
+    echo "NOT RUN：请使用同一局域网的另一台设备验证上方局域网地址。"
 }
 
 config() {
@@ -451,6 +544,10 @@ main() {
             load_compose "$mode"
             doctor "$mode" "$group"
             ;;
+        allow-lan)
+            [ "$#" -le 2 ] || fail "参数过多"
+            allow_lan "${2:-}"
+            ;;
         config)
             mode="$(normalize_mode "${2:-prod}")"
             [ "$#" -le 2 ] || fail "参数过多"
@@ -472,6 +569,9 @@ main() {
             fi
             wait_for_healthy "$target"
             check_service "$mode" "$target"
+            if [ "$target" = frontend ]; then
+                print_frontend_access "$mode" || true
+            fi
             ;;
         stop)
             selected_mode="$(last_mode)"

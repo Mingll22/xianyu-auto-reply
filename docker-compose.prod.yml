@@ -208,7 +208,7 @@ services:
       ENVIRONMENT: production
       TZ: Asia/Shanghai
     ports:
-      - "${FRONTEND_PORT:-9000}:80"
+      - "0.0.0.0:${FRONTEND_PORT:-9000}:80"
     networks:
       - xianyu-network
     depends_on:

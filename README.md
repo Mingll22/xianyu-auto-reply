@@ -238,10 +238,13 @@ bash build.sh rebuild
 ./docker-start.sh doctor dev full      # 按实际容器验证模式
 ./docker-start.sh status
 ./docker-start.sh rebuild dev frontend # 依赖变化后显式重建
+./docker-start.sh allow-lan 9000       # WSL mirrored 模式按端口放行局域网访问
 ```
 
-- 开发模式：frontend 运行 Vite（端口 9000）并支持 HMR；三个 Python 服务挂载自身源码和 `common`，使用 Uvicorn reload。普通源码修改不需要 rebuild。
+- 开发模式：frontend 运行 Vite（端口 9000）、监听 `0.0.0.0` 并支持 HMR；启动脚本同时显示本机与局域网访问地址。三个 Python 服务挂载自身源码和 `common`，使用 Uvicorn reload。普通源码修改不需要 rebuild。
 - 生产模式：frontend 为 Nginx 静态产物；Python 使用镜像内源码、无 reload、无业务源码 bind mount。
+- WSL mirrored 网络默认可能由 Hyper-V 防火墙阻止局域网入站；`allow-lan` 只为指定前端 TCP 端口和 `LocalSubnet` 创建/更新规则，不会开放全部 WSL 入站流量。
+- WSL mirrored 默认不启用 `hostAddressLoopback`，因此本机通过自己的局域网 IP 访问可能超时；这不是外部 LAN 等价探针，最终应使用同一局域网的另一台设备访问脚本显示的地址。
 - `package-lock.json`、`pyproject.toml` 或 Dockerfile 变动后，使用 `rebuild`；普通 `.ts/.tsx/.py` 修改无需重建。
 - MySQL 固定使用 `xianyu-auto-reply_mysql_data`；禁止执行 `docker compose down -v`，模式切换只重建应用容器，不删除 MySQL/Redis 数据卷。
 
