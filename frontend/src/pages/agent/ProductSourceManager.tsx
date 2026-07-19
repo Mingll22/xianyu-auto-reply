@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Database,
   FileJson2,
+  ListChecks,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   Power,
   Save,
   Search,
   Settings2,
+  SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
@@ -51,6 +56,12 @@ const capabilityMeta: Record<Capability, {title:string;description:string;stable
   search: {title:"搜索商品",description:"按关键词与分类查询候选商品，返回安全商品摘要。",stableName:"product.search_products"},
   detail: {title:"商品详情",description:"根据已知商品 ID 获取单个商品的安全详情。",stableName:"product.get_product_detail"},
 };
+const sourceTabs = [
+  {key:"overview",label:"数据源介绍",icon:Database},
+  {key:"tools",label:"工具列表",icon:ListChecks},
+  {key:"settings",label:"设置",icon:SlidersHorizontal},
+  {key:"health",label:"健康测试",icon:Activity},
+] as const;
 type ParameterMapping = Record<Capability, Record<string, string>>;
 type ResponseMapping = Record<
   Capability,
@@ -310,6 +321,9 @@ export function ProductSourceManager() {
   const [openApiError, setOpenApiError] = useState<string | null>(null);
   const [sourceQuery, setSourceQuery] = useState("");
   const [toolQuery, setToolQuery] = useState("");
+  const [sourceListCollapsed, setSourceListCollapsed] = useState(() =>
+    typeof window !== "undefined" && window.localStorage.getItem("agent-product-source-list-collapsed") === "1",
+  );
   const [sourceAction, setSourceAction] = useState<{ id: number; kind: "toggle" | "delete" } | null>(null);
   const openApiFileRef = useRef<HTMLInputElement | null>(null);
   const load = useCallback(async () => {
@@ -335,6 +349,9 @@ export function ProductSourceManager() {
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    window.localStorage.setItem("agent-product-source-list-collapsed", sourceListCollapsed ? "1" : "0");
+  }, [sourceListCollapsed]);
 
   const open = (item?: ProductSource) => {
     const next = item
@@ -555,17 +572,18 @@ export function ProductSourceManager() {
       />
       {error && <div className="shrink-0"><SafeErrorPanel title="商品数据源操作未完成" detail={error} code="product_source_request_failed"/></div>}
       {notice && <p className="shrink-0 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100">{notice}</p>}
-      <div className="agent-workspace-grid grid min-h-0 flex-1 grid-rows-[220px_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1" data-testid="product-source-workspace">
-        <aside className="agent-panel flex min-h-0 flex-col border-b border-slate-200 md:border-b-0 md:border-r dark:border-slate-700" data-testid="product-source-list-panel">
-          <div className="agent-panel-header grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-3 px-4">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">数据源</h2>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-600">{items.length} 个</span>
-          </div>
-          <div className="shrink-0 border-b border-slate-100 p-3 dark:border-slate-800">
-            <label className="relative block">
+      <div className={`grid min-h-0 flex-1 gap-3 ${sourceListCollapsed ? "grid-rows-[52px_minmax(0,1fr)] md:grid-cols-[52px_minmax(0,1fr)] md:grid-rows-1" : "grid-rows-[220px_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1"}`} data-testid="product-source-workspace">
+        <aside className="agent-panel flex min-h-0 flex-col rounded-[9px] border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900" data-testid="product-source-list-panel">
+          {sourceListCollapsed ? <div className="flex h-full items-start justify-center p-2">
+            <button type="button" className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 shadow-sm transition hover:border-emerald-300 hover:text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-slate-700 dark:bg-slate-900" onClick={()=>setSourceListCollapsed(false)} aria-label="展开数据源列表" aria-expanded="false" title="展开数据源列表"><PanelLeftOpen size={16}/></button>
+          </div> : <>
+          <div className="flex shrink-0 items-center gap-2 border-b border-slate-100 p-3 dark:border-slate-800">
+            <label className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={15}/>
               <input aria-label="搜索数据源" className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-sm outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 dark:border-slate-700 dark:bg-slate-900" placeholder="搜索数据源" value={sourceQuery} onChange={(event)=>setSourceQuery(event.target.value)}/>
             </label>
+            <span className="ml-auto shrink-0 rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300">{items.length} 个</span>
+            <button type="button" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 shadow-sm transition hover:border-emerald-300 hover:text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-slate-700 dark:bg-slate-900" onClick={()=>setSourceListCollapsed(true)} aria-label="收起数据源列表" aria-expanded="true" title="收起数据源列表"><PanelLeftClose size={16}/></button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
             {visibleSources.map(source=>{const group=groups.find(item=>item.provider_source_id===source.id);const selected=source.id===selectedSourceId;return <button type="button" key={source.id} onClick={()=>{setSelectedSourceId(source.id);setSourceTab("overview");setToolQuery("");}} className={`mb-1.5 w-full rounded-lg border px-3 py-3 text-left transition ${selected?"border-emerald-300 bg-emerald-50 shadow-sm dark:border-emerald-800 dark:bg-emerald-950/30":"border-transparent hover:border-slate-200 hover:bg-slate-50 dark:hover:border-slate-700 dark:hover:bg-slate-800"}`}>
@@ -574,15 +592,16 @@ export function ProductSourceManager() {
             </button>})}
             {!visibleSources.length&&<div className="px-4 py-10 text-center"><Database className="mx-auto text-slate-300" size={26}/><p className="mt-2 text-sm font-medium text-slate-600">{items.length?"没有匹配的数据源":"还没有数据源"}</p></div>}
           </div>
+          </>}
         </aside>
-        <section className="agent-panel flex min-h-0 flex-col" data-testid="product-source-detail-panel">
+        <section className="agent-panel flex min-h-0 flex-col rounded-[9px] border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900" data-testid="product-source-detail-panel">
           {selectedSource ? <>
-            <header className="shrink-0 border-b border-slate-200 bg-white px-5 pt-4 dark:border-slate-700 dark:bg-slate-900">
+            <header className="shrink-0 border-b border-emerald-100 bg-[linear-gradient(110deg,#ecfdf5_0%,#f8fafc_58%,#ffffff_100%)] px-5 pt-4 dark:border-slate-700 dark:bg-none dark:bg-slate-900">
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                <h3 className="min-w-0 truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-white">{selectedSource.name}</h3>
-                <div className="flex shrink-0 items-center gap-2"><AgentStatusTag value={selectedSource.enabled?"enabled":"disabled"}/><button type="button" disabled={sourceAction !== null} className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm font-semibold transition disabled:cursor-wait disabled:opacity-55 ${selectedSource.enabled?"border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100":"border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800"}`} onClick={()=>void action("toggle",selectedSource)}><Power size={15}/>{sourceAction?.id===selectedSource.id&&sourceAction.kind==="toggle"?(selectedSource.enabled?"正在停用…":"正在启动…"):(selectedSource.enabled?"停用":"启动")}</button></div>
+                <div className="flex min-w-0 items-center gap-3"><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-white shadow-sm"><Database size={18}/></span><div className="min-w-0"><h3 className="truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-white">{selectedSource.name}</h3><p className="mt-0.5 text-xs text-slate-500">只读商品能力 · 版本 v{selectedSource.version}</p></div></div>
+                <div className="flex shrink-0 items-center gap-2"><AgentStatusTag value={selectedSource.enabled?"enabled":"disabled"}/><button type="button" disabled={sourceAction !== null} className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm font-semibold transition disabled:cursor-wait disabled:opacity-55 ${selectedSource.enabled?"border-rose-200 bg-white text-rose-700 hover:bg-rose-50":"border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800"}`} onClick={()=>void action("toggle",selectedSource)}><Power size={15}/>{sourceAction?.id===selectedSource.id&&sourceAction.kind==="toggle"?(selectedSource.enabled?"正在停用…":"正在启动…"):(selectedSource.enabled?"停用":"启动")}</button></div>
               </div>
-              <nav className="mt-4 flex gap-6 overflow-x-auto" role="tablist" aria-label="数据源详情标签">{([['overview','数据源介绍'],['tools','工具列表'],['settings','设置'],['health','健康测试']] as const).map(([key,label])=><button type="button" key={key} role="tab" aria-selected={sourceTab===key} className={`shrink-0 border-b-2 pb-3 text-sm font-semibold transition ${sourceTab===key?"border-emerald-600 text-emerald-800":"border-transparent text-slate-500 hover:text-slate-800"}`} onClick={()=>setSourceTab(key)}>{label}</button>)}</nav>
+              <nav className="mt-4 flex gap-1 overflow-x-auto rounded-t-xl bg-white/70 p-1 ring-1 ring-inset ring-emerald-100/80 dark:bg-slate-950/30 dark:ring-slate-700" role="tablist" aria-label="数据源详情标签">{sourceTabs.map(({key,label,icon:Icon})=><button type="button" key={key} role="tab" aria-selected={sourceTab===key} className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${sourceTab===key?"bg-emerald-700 text-white shadow-sm":"text-slate-600 hover:bg-emerald-50 hover:text-emerald-800 dark:text-slate-300 dark:hover:bg-slate-800"}`} onClick={()=>setSourceTab(key)}><Icon size={15}/>{label}</button>)}</nav>
             </header>
             <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 dark:bg-slate-950/20">
               {sourceTab === "overview" && <div className="w-full p-6"><h4 className="text-base font-semibold text-slate-950 dark:text-white">数据源介绍</h4><p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">该数据源通过当前工具的字段树映射向 Agent 提供只读商品能力；业务字段由管理员逐项决定是否映射，凭据和原始响应仍留在服务端边界内。</p><dl className="mt-6 divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-700 dark:border-slate-700">{[
@@ -616,13 +635,13 @@ export function ProductSourceManager() {
       </div>
       {selectedTool && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-slate-950/45"
+          className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-end bg-slate-950/45"
           role="dialog"
           aria-modal="true"
           aria-label="工具定义详情"
           onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedTool(null); }}
         >
-          <aside className="flex h-full w-[min(1180px,calc(100vw-48px))] max-w-none flex-col bg-white shadow-2xl dark:bg-slate-950">
+          <aside className="agent-drawer-panel-right flex h-full w-[min(1180px,calc(100vw-48px))] max-w-none flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5">
               <div>
                 <p className="text-xs font-semibold text-emerald-700">
@@ -797,12 +816,12 @@ export function ProductSourceManager() {
       )}
       {editing && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-slate-950/45"
+          className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-end bg-slate-950/45"
           role="dialog"
           aria-modal="true"
           onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null); }}
         >
-          <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
+          <aside className="agent-drawer-panel-right flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">

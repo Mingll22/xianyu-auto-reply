@@ -60,6 +60,38 @@
 .agent-panel-header { min-height: 48px; border-bottom: 1px solid rgb(226 232 240 / .9); background: var(--agent-raised); }
 .dark .agent-panel-header { border-color: rgb(51 65 85 / .8); }
 
+@keyframes agent-drawer-backdrop-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes agent-drawer-enter-right {
+  from { opacity: .72; transform: translate3d(28px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes agent-drawer-enter-left {
+  from { opacity: .72; transform: translate3d(-28px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.agent-drawer-backdrop {
+  animation: agent-drawer-backdrop-enter 180ms cubic-bezier(.22, 1, .36, 1) both;
+}
+
+.agent-drawer-panel-right,
+.agent-drawer-panel-left {
+  will-change: transform, opacity;
+}
+
+.agent-drawer-panel-right {
+  animation: agent-drawer-enter-right 220ms cubic-bezier(.22, 1, .36, 1) both;
+}
+
+.agent-drawer-panel-left {
+  animation: agent-drawer-enter-left 220ms cubic-bezier(.22, 1, .36, 1) both;
+}
+
 .agent-separator {
   position: relative;
   width: 7px;

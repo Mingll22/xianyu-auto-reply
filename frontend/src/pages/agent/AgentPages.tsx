@@ -778,12 +778,12 @@ function PromptPolicyEditor({
       </div>
       {drawer && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-slate-950/40"
+          className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-end bg-slate-950/40"
           role="dialog"
           aria-modal="true"
           onMouseDown={(event) => { if (event.target === event.currentTarget) setDrawer(null); }}
         >
-          <aside className="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl dark:bg-slate-950">
+          <aside className="agent-drawer-panel-right flex h-full w-full max-w-xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
               <div>
                 <p className="text-xs font-semibold tracking-[.16em] text-emerald-700 uppercase dark:text-emerald-300">
@@ -1266,13 +1266,13 @@ export function AgentRunsPage() {
       </AgentSectionCard>
       {selected && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-slate-950/40"
+          className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-end bg-slate-950/40"
           role="dialog"
           aria-modal="true"
           aria-label="Run 详情"
           onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}
         >
-          <aside className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
+          <aside className="agent-drawer-panel-right flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5 dark:border-slate-800">
               <div>
                 <p className="text-xs font-semibold tracking-[.16em] text-emerald-700 uppercase dark:text-emerald-300">

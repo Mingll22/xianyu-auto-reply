@@ -1139,7 +1139,7 @@ export function AgentExecutionStepDrawer({
   const hasMetrics = [detail.prompt_tokens, detail.completion_tokens, detail.cached_prompt_tokens, detail.total_tokens, detail.result_count, step.duration_ms].some((value) => value != null);
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end"
+      className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-end"
       role="dialog"
       aria-modal="true"
       aria-labelledby="agent-step-detail-title"
@@ -1151,7 +1151,7 @@ export function AgentExecutionStepDrawer({
         aria-label="关闭步骤详情遮罩"
         tabIndex={-1}
       />
-      <aside ref={drawerRef} className="relative flex h-full w-full max-w-[1040px] flex-col bg-white shadow-2xl dark:bg-slate-950 sm:w-[min(94vw,1040px)]">
+      <aside ref={drawerRef} className="agent-drawer-panel-right relative flex h-full w-full max-w-[1040px] flex-col bg-white shadow-2xl dark:bg-slate-950 sm:w-[min(94vw,1040px)]">
         <header className="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">

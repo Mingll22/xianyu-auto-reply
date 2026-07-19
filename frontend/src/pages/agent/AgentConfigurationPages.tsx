@@ -877,8 +877,8 @@ export function AgentSafetyPage() {
         </article>})}</div>
       </div>
     </AgentSectionCard>
-    {selectedRule&&selectedDraft&&<div className="fixed inset-0 z-50 flex justify-start bg-[#102a2c]/45 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label={`${selectedRule.name}详情`} onMouseDown={(event)=>{if(event.target===event.currentTarget)setSelectedCode(null)}}>
-      <aside className="flex h-full w-full max-w-[760px] flex-col overflow-hidden border-r border-teal-950/10 bg-[#f7f8f5] shadow-[24px_0_80px_rgba(15,45,48,0.24)] dark:border-slate-700 dark:bg-slate-900">
+    {selectedRule&&selectedDraft&&<div className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-start bg-[#102a2c]/45 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label={`${selectedRule.name}详情`} onMouseDown={(event)=>{if(event.target===event.currentTarget)setSelectedCode(null)}}>
+      <aside className="agent-drawer-panel-left flex h-full w-full max-w-[760px] flex-col overflow-hidden border-r border-teal-950/10 bg-[#f7f8f5] shadow-[24px_0_80px_rgba(15,45,48,0.24)] dark:border-slate-700 dark:bg-slate-900">
         <header className="relative shrink-0 overflow-hidden bg-white px-7 pt-6 dark:bg-slate-900">
           <div className="pointer-events-none absolute -right-20 -top-24 h-52 w-52 rounded-full bg-teal-100/70 blur-3xl"/>
           <div className="relative flex items-start gap-4">
