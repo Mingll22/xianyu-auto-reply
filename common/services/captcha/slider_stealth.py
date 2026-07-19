@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from loguru import logger
 
 from common.services.captcha.concurrency import concurrency_manager, account_browser_lock_manager
+from common.services.captcha.cookie_evidence import changed_x5sec_cookies, is_verification_url
 from common.services.captcha.strategy_stats import strategy_stats
 from common.services.captcha.browser_features import get_random_browser_features, get_stealth_script
 from common.services.captcha.trajectory import TrajectoryGenerator
@@ -522,6 +523,7 @@ class PlaywrightSliderService:
         browser_timeout: int = 20,
         url_provider: Optional[Callable[[], Optional[str]]] = None,
         existing_cookies_str: str = "",
+        manual_takeover_seconds: float = 0.0,
     ) -> Tuple[bool, Optional[Dict[str, str]]]:
         """
         运行滑块验证流程
@@ -546,6 +548,10 @@ class PlaywrightSliderService:
             # 初始化浏览器
             self.init_browser()
             self._inject_cookies_from_string(existing_cookies_str)
+            # Freeze the caller/profile state before navigation.  Both manual
+            # and automatic completion must prove that this attempt changed
+            # x5sec; a value already present in the profile is not evidence.
+            attempt_cookies_before = self._read_all_cookies_dict()
             browser_start_time = time.time()
             logger.info(
                 f"【{self.pure_user_id}】浏览器已启动，单引擎预算 {browser_timeout} 秒；"
@@ -647,6 +653,19 @@ class PlaywrightSliderService:
             if any(keyword in page_content for keyword in ["验证码", "captcha", "滑块", "slider"]):
                 logger.info(f"【{self.pure_user_id}】页面内容包含验证码相关关键词")
 
+                manual_cookies = self._wait_for_manual_takeover(
+                    browser_start_time,
+                    browser_timeout,
+                    manual_takeover_seconds,
+                    attempt_cookies_before,
+                )
+                if manual_cookies:
+                    logger.info(
+                        f"【{self.pure_user_id}】人工观察窗口内检测到风控真通过，"
+                        "采用本轮新 x5sec（值已脱敏）"
+                    )
+                    return True, manual_cookies
+
                 # 处理滑块验证（带超时检查）
                 success = self._solve_slider_with_timeout(browser_start_time, browser_timeout)
 
@@ -665,16 +684,24 @@ class PlaywrightSliderService:
                             f"【{self.pure_user_id}】等待页面响应时出错: {type(e).__name__}"
                         )
 
-                    # 获取cookie
+                    current_cookies = self._read_all_cookies_dict()
+                    changed = changed_x5sec_cookies(
+                        attempt_cookies_before, current_cookies
+                    )
                     try:
-                        cookies = self._get_cookies_after_success()
-                        logger.info(f"【{self.pure_user_id}】已获取cookie，准备关闭浏览器")
-                    except Exception as e:
+                        current_url = self.page.url or ""
+                    except Exception:
+                        current_url = ""
+                    if not changed or is_verification_url(current_url):
                         logger.warning(
-                            f"【{self.pure_user_id}】获取cookie时出错: {type(e).__name__}"
+                            f"【{self.pure_user_id}】视觉动作完成但未取得本轮新 x5sec，"
+                            "按失败处理"
                         )
-
-                    return success, cookies
+                        return False, None
+                    logger.info(
+                        f"【{self.pure_user_id}】风控真通过，仅返回本轮变化的 x5sec"
+                    )
+                    return True, changed
                 else:
                     logger.warning(f"【{self.pure_user_id}】滑块验证失败")
                     return False, None
@@ -690,6 +717,52 @@ class PlaywrightSliderService:
 
         finally:
             self.close()
+
+    def _wait_for_manual_takeover(
+        self,
+        browser_start_time: float,
+        browser_timeout: int,
+        requested_seconds: float,
+        before_cookies: Optional[Dict[str, str]] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Keep a visible challenge open briefly for observation/manual input.
+
+        The window is enabled only for a genuinely headful browser.  It never
+        weakens the success contract: the page must leave the verification URL
+        and this attempt must receive a changed ``x5sec`` value.
+        """
+        if self.headless or requested_seconds <= 0 or not self.context or not self.page:
+            return None
+
+        # Preserve enough of the caller's browser budget for one automatic
+        # attempt if no human interaction occurs.
+        remaining = max(0.0, float(browser_timeout) - (time.time() - browser_start_time))
+        wait_seconds = min(float(requested_seconds), max(0.0, remaining - 10.0))
+        if wait_seconds <= 0:
+            return None
+
+        before = (
+            before_cookies
+            if before_cookies is not None
+            else self._read_all_cookies_dict()
+        )
+        logger.info(
+            f"【{self.pure_user_id}】可见浏览器已打开，预留 {wait_seconds:.0f} 秒"
+            "用于观察或人工接管滑块；未通过后继续自动尝试"
+        )
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            current = self._read_all_cookies_dict()
+            changed = changed_x5sec_cookies(before, current)
+            try:
+                current_url = self.page.url or ""
+            except Exception:
+                current_url = ""
+            if changed and not is_verification_url(current_url):
+                return changed
+            time.sleep(0.25)
+        logger.info(f"【{self.pure_user_id}】人工观察窗口结束，继续自动滑块")
+        return None
     
     def _check_browser_timeout(self, start_time: float, timeout: int) -> bool:
         """检查浏览器是否超时
@@ -1350,6 +1423,7 @@ def run_slider_verification(
     browser_timeout: int = 20,
     url_provider: Optional[Callable[[], Optional[str]]] = None,
     existing_cookies_str: str = "",
+    manual_takeover_seconds: float = 0.0,
 ) -> Tuple[bool, Optional[Dict[str, str]]]:
     """在独立进程中运行滑块验证（模块级别函数，支持ProcessPoolExecutor）
     
@@ -1377,6 +1451,7 @@ def run_slider_verification(
             browser_timeout=browser_timeout,
             url_provider=url_provider,
             existing_cookies_str=existing_cookies_str,
+            manual_takeover_seconds=manual_takeover_seconds,
         )
     except Exception as e:
         logger.error(f"【{user_id}】滑块验证进程执行失败: {type(e).__name__}")

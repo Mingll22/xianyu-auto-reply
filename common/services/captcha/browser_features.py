@@ -9,6 +9,8 @@ from __future__ import annotations
 import random
 from typing import Any, Dict
 
+from common.utils.goofish_browser_identity import browser_user_agent
+
 
 def get_random_browser_features() -> Dict[str, Any]:
     """获取随机浏览器特征"""
@@ -24,18 +26,11 @@ def get_random_browser_features() -> Dict[str, Any]:
         ("zh-CN", "zh-CN,zh;q=0.8,en;q=0.6")
     ]
 
-    # 随机选择用户代理
-    user_agents = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
-    ]
-
     window_size = random.choice(window_sizes)
     lang, accept_lang = random.choice(languages)
-    user_agent = random.choice(user_agents)
+    # HTTP token、IM 注册和浏览器上下文必须保持同一个 Chrome 主版本；
+    # 随机伪造多个陈旧版本会形成自相矛盾的风控指纹。
+    user_agent = browser_user_agent()
 
     # 解析窗口大小
     width, height = map(int, window_size.split(','))

@@ -10,12 +10,16 @@ IM会话管理器
 """
 import asyncio
 import json
+import time
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from loguru import logger
 from starlette.websockets import WebSocket
 
 from .im_client import GoofishImClient
+
+
+CONNECT_FAILURE_COOLDOWN_SECONDS = 60.0
 
 
 class ImSessionManager:
@@ -27,6 +31,10 @@ class ImSessionManager:
         # account_id -> GoofishImClient
         self.clients: Dict[str, GoofishImClient] = {}
         self._lock = asyncio.Lock()
+        # A failed connect can hold the lock for the whole captcha budget.  Keep
+        # queued clicks/page instances from immediately starting the same
+        # expensive verification again after the first attempt fails.
+        self._connect_failures: Dict[str, float] = {}
         # 前端 WebSocket 客户端: account_id -> Set[WebSocket]
         self._ws_clients: Dict[str, Set[WebSocket]] = {}
 
@@ -61,6 +69,17 @@ class ImSessionManager:
                 await client.disconnect()
                 del self.clients[account_id]
 
+            failed_at = self._connect_failures.get(account_id)
+            if failed_at is not None:
+                remaining = CONNECT_FAILURE_COOLDOWN_SECONDS - (
+                    time.monotonic() - failed_at
+                )
+                if remaining > 0:
+                    raise RuntimeError(
+                        f"连接验证刚失败，请 {max(1, int(remaining + 0.999))} 秒后重试"
+                    )
+                self._connect_failures.pop(account_id, None)
+
             # 从数据库获取Cookie
             cookies_str = await self._get_account_cookie(account_id)
             if not cookies_str:
@@ -70,8 +89,10 @@ class ImSessionManager:
             client = GoofishImClient(account_id, cookies_str)
             success = await client.connect()
             if not success:
+                self._connect_failures[account_id] = time.monotonic()
                 raise Exception(f"IM连接失败: {account_id}")
 
+            self._connect_failures.pop(account_id, None)
             self.clients[account_id] = client
             # 连接成功后，如果有前端WS客户端在等待，挂载推送回调
             await self._setup_push_callback_after_connect(account_id, client)
@@ -86,6 +107,7 @@ class ImSessionManager:
         """
         async with self._lock:
             client = self.clients.pop(account_id, None)
+            self._connect_failures.pop(account_id, None)
             if client:
                 await client.disconnect()
                 logger.info(f"【{account_id}】IM会话已断开并移除")

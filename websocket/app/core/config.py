@@ -49,6 +49,10 @@ class WebSocketConfig(BaseConfig):
     captcha_drissionpage_headless: bool = Field(
         default=True, alias="CAPTCHA_DRISSIONPAGE_HEADLESS"
     )
+    # 有头浏览器打开验证页后，先保留一段人工观察/接管窗口；无头模式忽略。
+    captcha_manual_takeover_seconds: float = Field(
+        default=0.0, ge=0.0, le=120.0, alias="CAPTCHA_MANUAL_TAKEOVER_SECONDS"
+    )
     risk_recovery_base_delay_seconds: float = Field(
         default=30.0, alias="RISK_RECOVERY_BASE_DELAY_SECONDS"
     )

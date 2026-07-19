@@ -3,14 +3,75 @@ from __future__ import annotations
 import inspect
 import pickle
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.api.routes.internal import _run_remote_captcha_solve_worker
 from common.services.captcha import orchestrator
+from common.services.captcha.cookie_evidence import changed_x5sec_cookies
+from common.services.captcha.drissionpage_slider import DrissionPageSliderService
 from common.services.captcha.slider_stealth import PlaywrightSliderService
 
 
 class CaptchaProcessContractTest(unittest.TestCase):
+    def test_changed_x5sec_requires_this_attempt_to_issue_a_new_value(self):
+        self.assertEqual(
+            changed_x5sec_cookies(
+                {"x5sec": "old"},
+                {"x5sec": "old", "x5secdata": "new-challenge"},
+            ),
+            {},
+        )
+        self.assertEqual(
+            changed_x5sec_cookies(
+                {"x5sec": "old"},
+                {"x5sec": "new", "unb": "must-not-cross-boundary"},
+            ),
+            {"x5sec": "new"},
+        )
+
+    def test_drissionpage_treats_punish_url_as_blocked_even_if_title_changed(self):
+        service = DrissionPageSliderService.__new__(DrissionPageSliderService)
+        service.page = SimpleNamespace(
+            title="",
+            url="https://h5api.m.goofish.com/punish?x5step=2",
+        )
+        self.assertTrue(service._detect_blocked())
+
+    def test_drissionpage_baseline_comes_from_injected_cookie_snapshot(self):
+        service = DrissionPageSliderService.__new__(DrissionPageSliderService)
+        service.cookies = {"x5sec": "old"}
+        self.assertEqual(
+            changed_x5sec_cookies(dict(service.cookies), {"x5sec": "old"}),
+            {},
+        )
+
+    def test_visible_manual_takeover_uses_only_changed_x5sec(self):
+        service = PlaywrightSliderService.__new__(PlaywrightSliderService)
+        service.headless = False
+        service.context = object()
+        service.page = SimpleNamespace(url="https://www.goofish.com/")
+        service.pure_user_id = "account-1"
+        cookie_reads = iter(
+            [
+                {"x5sec": "new", "unb": "account-1"},
+            ]
+        )
+        service._read_all_cookies_dict = lambda: next(cookie_reads)
+
+        with (
+            patch("common.services.captcha.slider_stealth.time.time", return_value=0.0),
+            patch("common.services.captcha.slider_stealth.time.monotonic", side_effect=[0.0, 0.0]),
+        ):
+            result = service._wait_for_manual_takeover(
+                0.0,
+                40,
+                20,
+                {"x5sec": "old", "unb": "account-1"},
+            )
+
+        self.assertEqual(result, {"x5sec": "new"})
+
     def test_remote_worker_entry_is_spawn_serializable(self):
         self.assertIsInstance(pickle.dumps(_run_remote_captcha_solve_worker), bytes)
 
@@ -127,6 +188,22 @@ class CaptchaProcessContractTest(unittest.TestCase):
         ):
             result = orchestrator.run_slider_verification_with_fallback(
                 "fallback-failure", "https://example.invalid/punish"
+            )
+
+        self.assertEqual(result, (False, None, None))
+
+    def test_challenge_only_cookie_never_counts_as_success(self):
+        with (
+            patch.object(orchestrator, "_real_mouse_enabled", return_value=False),
+            patch.object(
+                orchestrator,
+                "run_slider_verification",
+                return_value=(True, {"x5secdata": "challenge-only"}),
+            ),
+            patch.object(orchestrator, "DRISSIONPAGE_AVAILABLE", False),
+        ):
+            result = orchestrator.run_slider_verification_with_fallback(
+                "challenge-only", "https://example.invalid/punish"
             )
 
         self.assertEqual(result, (False, None, None))

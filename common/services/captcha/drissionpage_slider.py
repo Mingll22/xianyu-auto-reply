@@ -26,6 +26,7 @@ from common.services.captcha.concurrency import (
     concurrency_manager,
     register_browser_process,
 )
+from common.services.captcha.cookie_evidence import changed_x5sec_cookies, is_verification_url
 from common.services.captcha.drissionpage_tracks import generate_tracks
 from common.services.captcha.drissionpage_motion import calculate_slide_distance, execute_tracks
 from common.utils.browser_utils import ensure_playwright_browser_path, get_chromium_executable_path
@@ -61,7 +62,7 @@ class DrissionPageSliderService:
 
         Args:
             user_id: 用户/账号 ID
-            headless: 是否无头（Docker 必须 True）
+            headless: 是否无头；具备 DISPLAY/WSLg 的开发容器可使用有头模式
             browser_timeout: 单次验证超时（秒）
             user_data_dir: 持久化用户数据目录；默认复用 Playwright 的 browser_data/user_{id}
         """
@@ -75,7 +76,8 @@ class DrissionPageSliderService:
         self.cookies: Dict[str, str] = {}
         self.refresh_next = False
 
-        # Docker 环境强制无头
+        # BROWSER_HEADLESS=true 是部署侧的最终保护开关。开发环境可显式设为
+        # false，并把 DISPLAY/X11 socket 传进容器以观察或人工接管验证过程。
         if not headless and os.environ.get("BROWSER_HEADLESS", "").lower() == "true":
             logger.info(f"【{user_id}】检测到 BROWSER_HEADLESS=true，强制无头模式")
             headless = True
@@ -151,7 +153,9 @@ class DrissionPageSliderService:
         # 自动分配调试端口，避免冲突
         co.set_argument("--remote-debugging-port=0")
         co.headless(on_off=self.headless)
-        co.no_imgs(True)
+        # 可见模式保留图片和完整页面，便于现场观察风控页面；无头模式继续
+        # 禁图以降低常规后台任务开销。
+        co.no_imgs(self.headless)
 
         for arg in (
             "--no-sandbox",
@@ -239,25 +243,13 @@ class DrissionPageSliderService:
     def _detect_blocked(self) -> bool:
         """检测页面是否仍处于验证拦截状态。"""
         try:
-            return self.page.title == self.BLOCKED_TITLE
+            return (
+                self.page.title == self.BLOCKED_TITLE
+                or is_verification_url(getattr(self.page, "url", ""))
+            )
         except Exception:
-            return False
-
-    @staticmethod
-    def _has_x5sec(cookies: Optional[Dict[str, str]]) -> bool:
-        """判断 cookie 字典中是否包含 x5sec（真正放行的标志，与上层放行判定一致）。
-
-        滑块通过的唯一可靠标志是阿里 baxia 下发的 x5sec cookie；仅凭页面标题
-        判断会误判（链接过期页 / punish 页 / 空白页 / 网络错误页标题都不等于
-        "验证码拦截"，却并未真正通过）。
-        """
-        if not cookies:
-            return False
-        for name in cookies:
-            name_lower = str(name).lower()
-            if name_lower.startswith("x5") or "x5sec" in name_lower:
-                return True
-        return False
+            # 读不到页面状态时 fail closed，不能把未知状态当作通过。
+            return True
 
     def _calculate_slide_distance(self) -> int:
         """动态计算滑动距离（委托 drissionpage_motion）。"""
@@ -332,6 +324,17 @@ class DrissionPageSliderService:
             if existing_cookies_str:
                 self.set_cookies_from_string(existing_cookies_str)
 
+            # 进入验证页前冻结旧凭据。成功必须由本轮新下发/变更的 x5sec
+            # 证明，不能复用 profile 中早已存在的旧值。
+            # 空白页的 cookie API 不会返回 .goofish.com 作用域 Cookie，因此
+            # 基线必须来自刚注入的调用方快照；否则旧 x5sec 首次在验证页可见时
+            # 会被误认为是本轮新下发。
+            before_cookies = dict(self.cookies)
+            logger.info(
+                f"【{self.pure_user_id}】DrissionPage 滑动前 x5sec 快照："
+                f"{'<存在，值已脱敏>' if any(str(k).lower() == 'x5sec' for k in before_cookies) else '<不存在>'}"
+            )
+
             for attempt in range(self.max_retries):
                 if time.time() - start_time > self.browser_timeout:
                     logger.warning(f"【{self.pure_user_id}】DrissionPage 兜底超时，停止重试")
@@ -353,23 +356,26 @@ class DrissionPageSliderService:
 
                     self._slide()
 
-                    if not self._detect_blocked():
-                        cookies = self.get_cookies_dict()
-                        if self._has_x5sec(cookies):
-                            duration = time.time() - start_time
-                            logger.info(
-                                f"【{self.pure_user_id}】DrissionPage 兜底成功，耗时 {duration:.2f}s，"
-                                f"滑动 {self.slide_attempt} 次"
-                            )
-                            return True, cookies
-                        # 标题已非拦截页但仍未拿到 x5sec：尚未真正通过，继续重试
+                    blocked = self._detect_blocked()
+                    cookies = self.get_cookies_dict()
+                    changed = changed_x5sec_cookies(before_cookies, cookies)
+                    if not blocked and changed:
+                        duration = time.time() - start_time
+                        logger.info(
+                            f"【{self.pure_user_id}】DrissionPage 真通过，耗时 {duration:.2f}s，"
+                            f"滑动 {self.slide_attempt} 次，x5sec 已更新（值已脱敏）"
+                        )
+                        # 只把本轮变化的 x5sec 交回调用方，避免持久化 profile
+                        # 中的其他旧 Cookie 覆盖 backend 当前凭据。
+                        return True, changed
+                    if not blocked:
                         logger.warning(
-                            f"【{self.pure_user_id}】第 {attempt + 1} 次滑动后未检测到 x5sec，"
-                            f"判定为未通过，继续重试"
+                            f"【{self.pure_user_id}】第 {attempt + 1} 次滑动后已离开验证页，"
+                            "但 x5sec 未新增或变化，判定为未通过"
                         )
                     else:
                         logger.warning(
-                            f"【{self.pure_user_id}】第 {attempt + 1} 次滑动未通过（标题: {self.page.title}）"
+                            f"【{self.pure_user_id}】第 {attempt + 1} 次滑动后仍在验证页"
                         )
                 except Exception as e:
                     logger.error(f"【{self.pure_user_id}】DrissionPage 第 {attempt + 1} 次异常: {e}")

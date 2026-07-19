@@ -22,14 +22,11 @@ from common.services.captcha.drissionpage_slider import (
 
 
 def _has_x5sec(cookies: Optional[Dict[str, str]]) -> bool:
-    """判断 cookie 字典中是否包含 x5/x5sec 相关 cookie（与上层放行判定一致）。"""
-    if not cookies:
-        return False
-    for name in cookies:
-        name_lower = str(name).lower()
-        if name_lower.startswith("x5") or "x5sec" in name_lower:
-            return True
-    return False
+    """Only an actual non-empty x5sec value proves captcha completion."""
+    return any(
+        str(name).lower() == "x5sec" and bool(value)
+        for name, value in (cookies or {}).items()
+    )
 
 
 def _load_fallback_config() -> Tuple[bool, bool, int]:
@@ -70,6 +67,24 @@ def _real_mouse_enabled() -> bool:
     if settings is None:
         return False
     return bool(getattr(settings, "captcha_real_mouse_enabled", False))
+
+
+def _manual_takeover_seconds() -> float:
+    """Visible-browser observation/manual takeover window in seconds."""
+    settings = None
+    try:
+        from app.core.config import get_settings
+        settings = get_settings()
+    except Exception:
+        try:
+            from common.core.config import get_settings
+            settings = get_settings()
+        except Exception:
+            settings = None
+    try:
+        return max(0.0, min(120.0, float(getattr(settings, "captcha_manual_takeover_seconds", 0))))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _call_remote_solve(
@@ -215,7 +230,7 @@ def run_slider_verification_with_fallback(
                 if status == "ok" and _has_x5sec(r_cookies_out):
                     logger.info(f"【{user_id}】远程过滑块成功（刷新链接后），采用远程结果")
                     return True, r_cookies_out, "remote"
-            if status in ("fail", "url_expired"):
+            if status in ("ok", "fail", "url_expired"):
                 logger.info(f"【{user_id}】远程过滑块未通过（非超时），按配置不回退本机，返回失败")
                 return False, None, "remote"
             # status == 'fallback' → 落到下面的本机逻辑
@@ -271,6 +286,7 @@ def run_slider_verification_with_fallback(
         user_id, url, enable_learning, headless, browser_timeout,
         url_provider=url_provider,
         existing_cookies_str=existing_cookies_str,
+        manual_takeover_seconds=_manual_takeover_seconds(),
     )
     if ok and _has_x5sec(cookies):
         return True, cookies, "playwright"
@@ -286,7 +302,7 @@ def run_slider_verification_with_fallback(
     if not fallback_enabled or not DRISSIONPAGE_AVAILABLE:
         if not fallback_enabled:
             logger.info(f"【{user_id}】DrissionPage 兜底未启用，返回主引擎结果")
-        return ok, cookies, ("playwright" if (ok and cookies) else None)
+        return False, None, None
 
     # 3. DrissionPage 兜底
     # 兜底前同样尝试刷新链接，避免主引擎耗时后链接再次过期
@@ -312,8 +328,6 @@ def run_slider_verification_with_fallback(
     if ok2 and _has_x5sec(cookies2):
         return True, cookies2, "drissionpage"
 
-    # 4. 兜底也未取得 x5sec：优先保留主引擎"成功但无 x5sec"的结果，
-    #    以维持上层原有的"无 x5sec 不计入禁用"语义。
-    if ok and cookies:
-        return ok, cookies, "playwright"
-    return ok2, cookies2, None
+    # 4. 两个引擎都没有取得本轮有效 x5sec：统一 fail closed。视觉成功、
+    #    x5secdata/x5sectag 或 profile 中的旧值都不能作为通过结果返回。
+    return False, None, None

@@ -46,6 +46,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       WATCHFILES_FORCE_POLLING: "true"
       BROWSER_HEADLESS: "true"
+      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-150}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TZ: Asia/Shanghai
     command: [uvicorn, main:app, --app-dir, /app/backend-web, --host, 0.0.0.0, --port, "8089", --reload, --reload-dir, /app/backend-web, --reload-dir, /app/common, --log-level, info]
@@ -106,7 +107,13 @@ services:
       PRODUCT_INTELLIGENCE_API_KEY: ""
       PYTHONDONTWRITEBYTECODE: "1"
       WATCHFILES_FORCE_POLLING: "true"
-      BROWSER_HEADLESS: "true"
+      # WSLg/Linux desktop development defaults to a visible captcha browser.
+      # Set BROWSER_HEADLESS=true on a headless development host.
+      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
+      CAPTCHA_DRISSIONPAGE_HEADLESS: ${CAPTCHA_DRISSIONPAGE_HEADLESS:-false}
+      CAPTCHA_MANUAL_TAKEOVER_SECONDS: ${CAPTCHA_MANUAL_TAKEOVER_SECONDS:-30}
+      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-150}
+      DISPLAY: ${DISPLAY:-:0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TZ: Asia/Shanghai
     command: [uvicorn, main:app, --app-dir, /app/websocket, --host, 0.0.0.0, --port, "8090", --reload, --reload-dir, /app/websocket, --reload-dir, /app/common, --log-level, info]
@@ -116,6 +123,9 @@ services:
       - browser_data:/app/browser_data
       - ./websocket:/app/websocket
       - ./common:/app/common:ro
+      # Forward the host X11 socket (WSLg exposes it here) so Chromium can be
+      # observed and manually controlled during captcha diagnosis.
+      - /tmp/.X11-unix:/tmp/.X11-unix
     ports:
       - "${WEBSOCKET_PORT:-8090}:8090"
     networks:

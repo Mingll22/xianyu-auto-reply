@@ -27,6 +27,7 @@ from common.utils.cookie_refresh import (
     merge_cookies,
     update_account_cookies_in_db,
 )
+from common.utils.goofish_browser_identity import browser_user_agent, dingtalk_user_agent
 from common.utils.time_utils import get_beijing_now_naive, random_token_cache_expiry
 from common.utils.xianyu_utils import (
     generate_device_id,
@@ -59,6 +60,13 @@ CAPTCHA_KEYWORDS = (
 )
 # 过滑块重试上限（防止无限递归）
 CAPTCHA_MAX_RETRY = 1
+# 在线聊天连接的有头浏览器需要给现场观察/人工接管留出时间；WebSocket
+# 服务仍会在独立 worker/process group 中执行并按总预算回收浏览器进程树。
+CAPTCHA_BROWSER_TIMEOUT = 60
+
+
+class ImTokenRejectedError(RuntimeError):
+    """The IM server explicitly rejected the token during registration."""
 
 
 class GoofishImClient:
@@ -78,6 +86,7 @@ class GoofishImClient:
         self.myid: str = self.cookies.get("unb", "")
         self.device_id: str = generate_device_id(self.myid)
         self.token: str = ""
+        self._token_source: str = ""
 
         # WebSocket相关
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -96,7 +105,7 @@ class GoofishImClient:
 
     # ==================== 连接管理 ====================
 
-    async def connect(self) -> bool:
+    async def connect(self, _allow_cache_recovery: bool = True) -> bool:
         """
         建立连接：获取Token -> 连接WebSocket -> 注册
 
@@ -118,11 +127,7 @@ class GoofishImClient:
                 "Connection": "Upgrade",
                 "Pragma": "no-cache",
                 "Cache-Control": "no-cache",
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/146.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": browser_user_agent(),
                 "Origin": "https://www.goofish.com",
                 "Accept-Encoding": "gzip, deflate, br, zstd",
                 "Accept-Language": "zh-CN,zh;q=0.9",
@@ -156,6 +161,12 @@ class GoofishImClient:
             self._registered = True
             logger.info(f"【{self.account_id}】IM注册成功")
 
+            # A locally expired cache entry may still be valid at the IM
+            # server.  Only renew its local TTL after registration proves it.
+            if self._token_source == "cache_stale":
+                await self._set_cached_token(self.token, self.device_id)
+                self._token_source = "cache"
+
             # 5. 注册后冷却（防止立即请求触发IM流控 400600001）
             await asyncio.sleep(3)
 
@@ -164,6 +175,16 @@ class GoofishImClient:
 
             return True
 
+        except ImTokenRejectedError as e:
+            source = self._token_source
+            logger.warning(f"【{self.account_id}】IM Token被服务端拒绝: {e}")
+            await self.disconnect()
+            if _allow_cache_recovery and source in {"cache", "cache_stale"}:
+                logger.info(f"【{self.account_id}】缓存Token失效，清除后仅刷新一次")
+                await self._delete_cached_token()
+                self._token_source = ""
+                return await self.connect(_allow_cache_recovery=False)
+            return False
         except Exception as e:
             logger.error(f"【{self.account_id}】IM连接失败: {e}")
             await self.disconnect()
@@ -486,7 +507,9 @@ class GoofishImClient:
         """Token缓存键，加chat_前缀与自动回复隔离"""
         return f"chat_{self.myid}"
 
-    async def _get_cached_token(self) -> Optional[Dict[str, str]]:
+    async def _get_cached_token(
+        self, *, allow_stale: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """从数据库xy_token_cache获取缓存的token和device_id
 
         Returns:
@@ -517,13 +540,26 @@ class GoofishImClient:
                             f"user_id={self.myid}, "
                             f"剩余有效时间={hours}小时{minutes}分钟"
                         )
-                        return {"token": token_val, "device_id": device_id_val}
+                        return {
+                            "token": token_val,
+                            "device_id": device_id_val,
+                            "stale": False,
+                        }
                     else:
                         logger.info(
                             f"【{self.account_id}】Token缓存已过期: "
                             f"user_id={self.myid}, 过期时间={expire_at}"
                         )
-                        await self._delete_cached_token()
+                        if allow_stale:
+                            logger.info(
+                                f"【{self.account_id}】先尝试服务端校验旧Token，"
+                                "仅在明确拒绝后刷新"
+                            )
+                            return {
+                                "token": token_val,
+                                "device_id": device_id_val,
+                                "stale": True,
+                            }
                 else:
                     logger.info(
                         f"【{self.account_id}】Token缓存未命中: "
@@ -538,14 +574,14 @@ class GoofishImClient:
 
         使用 INSERT ... ON DUPLICATE KEY UPDATE 实现插入或更新
         过期时间由环境变量 TOKEN_CACHE_TTL_MIN_HOURS / TOKEN_CACHE_TTL_MAX_HOURS 控制，
-        未配置时默认 4~7 小时随机
+        未配置时默认 5~10 小时随机
 
         Args:
             token_val: IM Token
             device_id_val: 设备ID
         """
         try:
-            # 过期时间在配置区间内随机取值（默认 4~7 小时）
+            # 过期时间在配置区间内随机取值（默认 5~10 小时）
             expire_at, ttl_hours = random_token_cache_expiry()
 
             async with async_session_maker() as session:
@@ -600,18 +636,18 @@ class GoofishImClient:
     async def _get_im_token(self) -> str:
         """获取IM Token，优先从数据库缓存获取，缓存未命中再调mtop API"""
         # 1. 先从数据库缓存获取
-        cached = await self._get_cached_token()
+        cached = await self._get_cached_token(allow_stale=True)
         if cached:
             # 恢复缓存中的device_id，保持一致
             self.device_id = cached["device_id"]
-            logger.info(
-                f"【{self.account_id}】使用数据库缓存的Token和Device ID"
-            )
+            self._token_source = "cache_stale" if cached.get("stale") else "cache"
+            logger.info(f"【{self.account_id}】使用数据库缓存的Token和Device ID")
             return cached["token"]
 
         # 2. 缓存未命中，调API获取
         token = await self._fetch_im_token_from_api()
         if token:
+            self._token_source = "api"
             # 存入数据库缓存
             await self._set_cached_token(token, self.device_id)
         return token
@@ -668,11 +704,7 @@ class GoofishImClient:
                 "cookie": self.cookies_str,
                 "referer": "https://www.goofish.com/",
                 "origin": "https://www.goofish.com",
-                "user-agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/146.0.0.0 Safari/537.36"
-                ),
+                "user-agent": browser_user_agent(),
             }
 
             async with aiohttp.ClientSession() as session:
@@ -791,6 +823,7 @@ class GoofishImClient:
         resp = await websocket_client.solve_captcha(
             account_id=self.account_id,
             url=verification_url,
+            browser_timeout=CAPTCHA_BROWSER_TIMEOUT,
             call_type="local",
             cookies=self.cookies_str,
             device_id=self.device_id,
@@ -825,14 +858,7 @@ class GoofishImClient:
                 "cache-header": "app-key token ua wv",
                 "app-key": "444e9908a51d1cb236a27862abc769c9",
                 "token": self.token,
-                "ua": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/146.0.0.0 Safari/537.36 "
-                    "DingTalk(2.1.5) OS(Windows/10) "
-                    "Browser(Chrome/146.0.0.0) DingWeb/2.1.5 "
-                    "IMPaaS DingWeb/2.1.5"
-                ),
+                "ua": dingtalk_user_agent(),
                 "dt": "j",
                 "wv": "im:3,au:3,sy:6",
                 "sync": "0,0;0;0;",
@@ -849,9 +875,15 @@ class GoofishImClient:
                 f"body={json.dumps(reg_response.get('body', {}), ensure_ascii=False)[:200]}"
             )
             if reg_code != 200:
-                logger.warning(f"【{self.account_id}】注册返回非200: {reg_code}")
+                body = reg_response.get("body", {})
+                reason = body.get("reason", "registration rejected") if isinstance(body, dict) else "registration rejected"
+                if reg_code == 401:
+                    raise ImTokenRejectedError(f"code={reg_code}, reason={reason}")
+                raise RuntimeError(f"IM注册失败: code={reg_code}, reason={reason}")
+        except ImTokenRejectedError:
+            raise
         except Exception as e:
-            logger.warning(f"【{self.account_id}】等待注册响应异常: {e}，继续尝试")
+            raise RuntimeError(f"等待IM注册响应失败: {e}") from e
 
         # 发送 ackDiff
         current_time = int(time.time() * 1000)

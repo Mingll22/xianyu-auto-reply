@@ -375,6 +375,9 @@ npm run dev
 | `BACKEND_WEB_PUBLIC_URL` | 对外访问地址，用于生成文件 URL |
 | `CORS_ORIGINS` | CORS 白名单 |
 | `BROWSER_HEADLESS` | Playwright 是否无头运行 |
+| `CAPTCHA_DRISSIONPAGE_HEADLESS` | DrissionPage 滑块兜底是否无头运行 |
+| `CAPTCHA_MANUAL_TAKEOVER_SECONDS` | 有头滑块浏览器为人工观察/接管预留的秒数；无头模式忽略 |
+| `GOOFISH_CHROME_MAJOR` | Token、IM 注册与验证请求共用的 Chrome 主版本；应与账号日常 Windows Chrome 一致 |
 
 ### 数据库与初始化
 
