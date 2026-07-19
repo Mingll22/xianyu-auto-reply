@@ -1,8 +1,12 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ProductSourceManager } from './ProductSourceManager'
 
 describe('ProductSourceManager security surface', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('renders dynamic source management without fixed tool-count copy', () => {
     const markup = renderToStaticMarkup(<ProductSourceManager/>)
     expect(markup).toContain('数据源')
@@ -22,5 +26,20 @@ describe('ProductSourceManager security surface', () => {
     expect(markup).not.toContain('验证当前数据源')
     expect(markup).not.toContain('value="comment"')
     expect(markup).not.toContain('任意 Header')
+  })
+
+  it('removes the source column and keeps the expand control in the detail panel when collapsed', () => {
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: () => '1',
+        setItem: vi.fn(),
+      },
+    })
+
+    const markup = renderToStaticMarkup(<ProductSourceManager/>)
+
+    expect(markup).not.toContain('data-testid="product-source-list-panel"')
+    expect(markup).toContain('data-testid="product-source-detail-panel"')
+    expect(markup).toContain('aria-label="展开数据源列表"')
   })
 })
