@@ -515,7 +515,12 @@ class ProductToolRegistry:
             timeout_seconds = min(max(int(context.timeout_seconds), 1), 120)
             async with asyncio.timeout(timeout_seconds):
                 payload = await definition.handler(context, data)
-                payload = definition.output_model.model_validate(payload).model_dump(mode="json") if definition.output_model else payload
+                if definition.output_model:
+                    validated = definition.output_model.model_validate(payload)
+                    payload = validated.model_dump(
+                        mode="json",
+                        exclude_none=name.startswith("product."),
+                    )
             if not name.startswith("pricing."):
                 assert_safe_product_payload(payload)
             summary = ({key: payload.get(key) for key in ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")} if name.startswith("pricing.") else _result_summary(payload))

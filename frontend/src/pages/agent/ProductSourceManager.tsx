@@ -131,6 +131,39 @@ function schemaAtPath(schema: Record<string, unknown>, path: string): JsonSchema
   return node;
 }
 
+function schemaNodeHasMappedLeaf(
+  node: JsonSchemaField,
+  path: string,
+  mapping: Record<string, AgentToolFieldMapping>,
+): boolean {
+  const childNode = node?.type === "array" && node.items?.properties ? node.items : node;
+  if (childNode?.properties) {
+    return Object.entries(childNode.properties).some(([name, child]) =>
+      schemaNodeHasMappedLeaf(child, path ? `${path}.${name}` : name, mapping),
+    );
+  }
+  return mapping[path]?.mapped === true;
+}
+
+export function sortMappedSchemaEntries(
+  properties: Record<string, JsonSchemaField>,
+  mapping: Record<string, AgentToolFieldMapping>,
+  prefix = "",
+): Array<[string, JsonSchemaField]> {
+  return Object.entries(properties)
+    .map((entry, index) => ({
+      entry,
+      index,
+      mapped: schemaNodeHasMappedLeaf(
+        entry[1],
+        prefix ? `${prefix}.${entry[0]}` : entry[0],
+        mapping,
+      ),
+    }))
+    .sort((left, right) => Number(right.mapped) - Number(left.mapped) || left.index - right.index)
+    .map(({ entry }) => entry);
+}
+
 export function getToolDebugSchema(tool: AgentToolDefinition): Record<string, unknown> {
   if (tool.debug_input_schema_json && Object.keys(tool.debug_input_schema_json).length) {
     return tool.debug_input_schema_json;
@@ -272,7 +305,7 @@ function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, roo
     const properties = node.properties;
     if (!properties) return [];
     const required = new Set((node.required || []).map(String));
-    return Object.entries(properties).flatMap(([name, child]) => {
+    return sortMappedSchemaEntries(properties, mapping, prefix).flatMap(([name, child]) => {
       const path = prefix ? `${prefix}.${name}` : name;
       const childNode = child?.type === "array" && child.items?.properties ? child.items : child;
       const isBranch = Boolean(childNode?.properties);
@@ -295,7 +328,7 @@ function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, roo
       </div>];
     });
   };
-  return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"><div role="row" className="sticky top-0 z-[1] hidden min-h-10 grid-cols-[minmax(180px,.8fr)_minmax(220px,1.2fr)_minmax(280px,1fr)] items-center gap-4 border-b border-slate-200 bg-slate-100 px-4 text-xs font-semibold text-slate-600 md:grid dark:border-slate-700 dark:bg-slate-800"><span>{rootLabel}字段</span><span>字段含义</span><span>受限映射</span></div>{rows(schema as JsonSchemaField,"")}</div>;
+  return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"><div role="row" className="sticky top-0 z-[1] hidden min-h-10 grid-cols-[minmax(180px,.8fr)_minmax(220px,1.2fr)_minmax(280px,1fr)] items-center gap-4 border-b border-slate-200 bg-slate-100 px-4 text-xs font-semibold text-slate-600 md:grid dark:border-slate-700 dark:bg-slate-800"><span className="flex items-center gap-2">{rootLabel}字段<span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">已启用优先</span></span><span>字段含义</span><span>受限映射</span></div>{rows(schema as JsonSchemaField,"")}</div>;
 }
 
 const defaultParameters: ParameterMapping = {

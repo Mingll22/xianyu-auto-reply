@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from common.agent.product_tools import ProductToolContext, ProductToolRegistry
 from common.agent.context_builder import ContextBuilder
 from common.schemas.agent_tool_group import OpenAPIImportRequest
 from common.services.agent_execution_events import safe_event_summary
@@ -400,6 +401,49 @@ async def test_live_inventory_mapping_exposes_stock_to_model_but_keeps_wholesale
     assert model_rows[0].stock_quantity == 3
     assert model_rows[0].unit == "支"
     assert "wholesale_price_yuan" not in model_rows[0].model_dump()
+
+
+@pytest.mark.asyncio
+async def test_stable_product_tool_does_not_copy_model_or_sku_into_unmapped_sku(monkeypatch):
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    source = _live_source()
+    source.response_mapping_json["search"]["fields"] = {
+        "product_id": "id",
+        "title": "fullname",
+        "model_or_sku": "usercode",
+    }
+    router.source = source
+
+    async def request(capability, values):
+        assert capability == "search"
+        return {
+            "items": [{
+                "id": "p-1",
+                "fullname": "Clash 100L V3限定白玫瑰网球拍",
+                "usercode": "W211211U1",
+                "matched_category_path_compact": ["球拍", "网球拍"],
+            }],
+        }, 200, 1
+
+    monkeypatch.setattr(router, "_request", request)
+    outcome = await ProductToolRegistry.default().dispatch(
+        "product.search_products",
+        {"query": "Clash 100L V3", "limit": 3},
+        allowed_tools={"product.search_products"},
+        context=ProductToolContext(
+            product_service=router,
+            product_configured=True,
+            known_product_ids=set(),
+        ),
+    )
+
+    assert outcome.success is True
+    item = outcome.payload["items"][0]
+    assert item["model_or_sku"] == "W211211U1"
+    assert "sku" not in item
+    assert "category_path" not in item
+    assert "primary_category" not in item
+    assert "secondary_category" not in item
 
 
 @pytest.mark.asyncio

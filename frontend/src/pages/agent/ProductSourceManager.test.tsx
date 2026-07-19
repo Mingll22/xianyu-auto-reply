@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentToolDefinition } from '@/api/agent'
-import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, ProductSourceManager } from './ProductSourceManager'
+import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, ProductSourceManager, sortMappedSchemaEntries } from './ProductSourceManager'
 
 describe('ProductSourceManager security surface', () => {
   afterEach(() => {
@@ -116,5 +116,49 @@ describe('ProductSourceManager security surface', () => {
       argumentsJson: { limit: 3 },
       errors: {},
     })
+  })
+
+  it('sorts enabled field mappings first and reorders immediately after a toggle', () => {
+    const properties = {
+      query: { type: 'string' },
+      category_id: { type: 'string' },
+      limit: { type: 'integer' },
+    }
+    const mapping = {
+      query: { internal_name: 'query', mapped: false, mappable: true },
+      category_id: { internal_name: 'category_id', mapped: true, mappable: true },
+      limit: { internal_name: 'limit', mapped: false, mappable: true },
+    }
+
+    expect(sortMappedSchemaEntries(properties, mapping).map(([name]) => name)).toEqual([
+      'category_id',
+      'query',
+      'limit',
+    ])
+    expect(sortMappedSchemaEntries(properties, {
+      ...mapping,
+      query: { ...mapping.query, mapped: true },
+      category_id: { ...mapping.category_id, mapped: false },
+    }).map(([name]) => name)).toEqual(['query', 'category_id', 'limit'])
+  })
+
+  it('promotes a schema branch when any nested output field is mapped', () => {
+    const properties = {
+      total: { type: 'integer' },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'string' }, usercode: { type: 'string' } },
+        },
+      },
+    }
+
+    expect(sortMappedSchemaEntries(properties, {
+      'items.usercode': { internal_name: 'model_or_sku', mapped: true, mappable: true },
+    }).map(([name]) => name)).toEqual(['items', 'total'])
+    expect(sortMappedSchemaEntries(properties, {
+      'items.usercode': { internal_name: 'model_or_sku', mapped: false, mappable: true },
+    }).map(([name]) => name)).toEqual(['total', 'items'])
   })
 })

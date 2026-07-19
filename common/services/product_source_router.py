@@ -547,11 +547,8 @@ class ProductSourceRouter:
                 return None
             seen += 1
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
-            # Count fields were added after the first source mapping version.
-            # Reading the canonical upstream names keeps existing owner-scoped
-            # sources compatible while explicit mappings still take priority.
-            direct_count = data.get("direct_product_count", entry.get("direct_product_count"))
-            subtree_count = data.get("subtree_product_count", entry.get("subtree_product_count"))
+            direct_count = data.get("direct_product_count")
+            subtree_count = data.get("subtree_product_count")
             category_id = _safe_text(data.get("category_id"), limit=64)
             name = _safe_text(data.get("name"), limit=200)
             if not category_id or not name:
@@ -651,8 +648,7 @@ class ProductSourceRouter:
             fields = mapping["fields"]
             product_id_path = fields.get("product_id", "")
             quantity_path = fields.get("stock_quantity") or fields.get("availability_state", "")
-            # Existing live-source rows predate the explicit unit mapping.
-            unit_path = fields.get("unit") or "ptypeunit"
+            unit_path = fields.get("unit", "")
             wholesale_path = protected_mapping.get("preprice", "")
             for entry in raw_entries:
                 if not isinstance(entry, dict):
@@ -850,16 +846,12 @@ class ProductSourceRouter:
             data = {target: _walk_path(entry, path) for target, path in fields.items()}
             data["title"] = _safe_text(data.get("title"), limit=500)
             semantics = derive_category_semantics(
-                display_name=data["title"] or _safe_text(entry.get("fullname"), limit=500) or "",
-                matched_category_path_compact=entry.get("matched_category_path_compact") or data.get("category_path"),
+                display_name=data["title"] or "",
+                matched_category_path_compact=data.get("category_path"),
             )
             data["display_name"] = semantics.display_name
             for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("unit", 40), ("updated_at", 100)):
                 data[key] = _safe_text(data.get(key), limit=size)
-            if not data.get("sku") and data.get("model_or_sku"):
-                data["sku"] = data["model_or_sku"]
-            if not data.get("model_or_sku") and data.get("sku"):
-                data["model_or_sku"] = data["sku"]
             if not data.get("category_name") and data.get("category_path"):
                 data["category_name"] = str(data["category_path"]).split(" / ")[-1]
             if semantics.category_path:
