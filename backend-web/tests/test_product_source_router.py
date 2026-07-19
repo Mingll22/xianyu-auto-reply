@@ -8,11 +8,17 @@ import pytest
 from common.agent.context_builder import ContextBuilder
 from common.schemas.agent_tool_group import OpenAPIImportRequest
 from common.services.agent_execution_events import safe_event_summary
-from common.services.product_source_router import ProductSourceError, SafeProductHttpClient, validate_endpoint_path, validate_source_mapping
+from common.services.product_source_router import (
+    ProductSourceError,
+    SafeProductHttpClient,
+    agent_openapi_output_mapping_allowed,
+    validate_endpoint_path,
+    validate_source_mapping,
+)
 from common.schemas.product_intelligence import InternalProductFacts, ProductSearchInput
 from common.services.product_source_router import ProductSourceRouter
 from common.services.openapi_import import capability_field_mapping, parse_openapi
-from common.services.openapi_runtime import mapped_input_schema
+from common.services.openapi_runtime import dispatch as dispatch_openapi_tool, mapped_input_schema
 
 
 def test_openapi_import_preserves_extra_selected_tools_and_requires_core_capabilities():
@@ -235,6 +241,52 @@ def test_mapping_rejects_price_and_unknown_targets_fail_closed():
     responses["search"]["fields"]["retailprice"] = "retailprice"
     with pytest.raises(ProductSourceError, match="source_mapping_invalid"):
         validate_source_mapping(parameters, responses)
+
+
+def test_mapping_rejects_protected_source_leaf_renamed_to_model_safe_field():
+    parameters, responses = _mapping()
+    responses["search"]["fields"]["title"] = "costprice"
+    with pytest.raises(ProductSourceError, match="source_mapping_invalid"):
+        validate_source_mapping(parameters, responses)
+
+
+def test_dynamic_openapi_output_requires_safe_name_and_non_protected_source_leaf():
+    assert agent_openapi_output_mapping_allowed("items.fullname", "title") is True
+    assert agent_openapi_output_mapping_allowed("items.costprice", "title") is False
+    assert agent_openapi_output_mapping_allowed("items.fullname", "arbitrary_raw_field") is False
+
+
+@pytest.mark.asyncio
+async def test_dynamic_openapi_dispatch_rejects_unsafe_mapping_before_network(monkeypatch):
+    called = False
+
+    async def fake_get_json(*args, **kwargs):
+        nonlocal called
+        called = True
+        return {"items": [{"costprice": 88}]}, 200, 1
+
+    monkeypatch.setattr(SafeProductHttpClient, "get_json", fake_get_json)
+    tool = SimpleNamespace(
+        input_schema_json={"type": "object", "properties": {}},
+        field_mapping_json={
+            "input": {},
+            "output": {"items.costprice": {"mapped": True, "mappable": True, "internal_name": "title"}},
+        },
+        path_template="/products",
+        parameter_mapping_json={},
+        timeout_seconds=3,
+    )
+    source = SimpleNamespace(
+        base_url="https://products.example.test",
+        credential_reference=None,
+        authentication_type="none",
+    )
+
+    outcome = await dispatch_openapi_tool(tool, source, {})
+
+    assert outcome.success is False
+    assert outcome.error_code == "product_schema_invalid"
+    assert called is False
 
 
 @pytest.mark.asyncio

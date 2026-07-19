@@ -7,7 +7,11 @@ from urllib.parse import quote
 
 from common.agent.product_tools import ToolDispatchResult
 from common.models import AgentProductSource, AgentToolDefinition
-from common.services.product_source_router import ProductSourceError, SafeProductHttpClient
+from common.services.product_source_router import (
+    ProductSourceError,
+    SafeProductHttpClient,
+    agent_openapi_output_mapping_allowed,
+)
 
 
 def _schema_at_path(schema: dict[str, Any], path: str) -> dict[str, Any]:
@@ -71,6 +75,19 @@ async def dispatch(tool: AgentToolDefinition, source: AgentProductSource, argume
     endpoint = tool.path_template
     outbound: dict[str, Any] = {}
     mappings = tool.field_mapping_json if isinstance(tool.field_mapping_json, dict) else {}
+    output_mappings = mappings.get("output", mappings) if isinstance(mappings, dict) else {}
+    unsafe_output = next((
+        (source_path, config)
+        for source_path, config in output_mappings.items()
+        if isinstance(config, dict)
+        and config.get("mapped", True) is True
+        and not agent_openapi_output_mapping_allowed(source_path, config.get("internal_name"))
+    ), None)
+    if unsafe_output is not None:
+        return ToolDispatchResult(
+            {"error_code": "product_schema_invalid"}, False, "product_schema_invalid", summary,
+            {"result_count": 0, "error_code": "product_schema_invalid"},
+        )
     input_mappings = mappings.get("input", {}) if isinstance(mappings.get("input"), dict) else {}
     if input_mappings:
         for source_path, config in input_mappings.items():
@@ -95,8 +112,6 @@ async def dispatch(tool: AgentToolDefinition, source: AgentProductSource, argume
         async with asyncio.timeout(min(max(int(tool.timeout_seconds), 1), 30)):
             raw, _, _ = await SafeProductHttpClient(base_url=source.base_url, timeout_seconds=tool.timeout_seconds, credential_reference=source.credential_reference, authentication_type=source.authentication_type).get_json(endpoint, outbound)
         result: dict[str, Any] = {}
-        mappings = tool.field_mapping_json or {}
-        output_mappings = mappings.get("output", mappings) if isinstance(mappings, dict) else {}
         for path, config in output_mappings.items():
             if not isinstance(config, dict) or config.get("mapped", True) is False: continue
             value = _walk(raw, str(path))

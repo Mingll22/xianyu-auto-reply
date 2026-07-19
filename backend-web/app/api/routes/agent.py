@@ -1,6 +1,7 @@
 """管理员全局 Agent 配置与可观测性 API。"""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Literal
 import json
@@ -64,6 +65,8 @@ from common.services.product_source_router import (
     ProductSourceRouter,
     SafeProductHttpClient,
     source_config_hash,
+    agent_openapi_output_mapping_allowed,
+    product_source_output_mapping_allowed,
     validate_endpoint_path,
     validate_protected_price_mapping,
     validate_source_mapping,
@@ -895,6 +898,21 @@ async def _tool_group_response(session: AsyncSession, group: AgentToolGroup) -> 
 
 
 def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionResponse:
+    field_mapping = deepcopy(tool.field_mapping_json) if isinstance(tool.field_mapping_json, dict) else {}
+    output_mapping = field_mapping.get("output", {}) if isinstance(field_mapping.get("output"), dict) else {}
+    is_product_capability = tool.stable_tool_name in PRODUCT_TOOL_META
+    for source_path, config in output_mapping.items():
+        if not isinstance(config, dict):
+            continue
+        internal_name = config.get("internal_name")
+        allowed = (
+            product_source_output_mapping_allowed(internal_name, source_path)
+            if is_product_capability
+            else agent_openapi_output_mapping_allowed(source_path, internal_name)
+        )
+        if not allowed:
+            config["mappable"] = False
+            config["mapped"] = False
     response = AgentToolDefinitionResponse.model_validate(
         {
             column.name: getattr(tool, column.name)
@@ -903,17 +921,19 @@ def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionR
         | {
             "input_schema_json": tool.input_schema_json or {},
             "output_schema_json": tool.output_schema_json or {},
-            "field_mapping_json": tool.field_mapping_json or {},
+            "field_mapping_json": field_mapping,
         }
     )
     definition = ProductToolRegistry.default().definition(tool.stable_tool_name)
     if definition is None or tool.imported_from == "openapi":
-        mapped = tool.field_mapping_json if isinstance(tool.field_mapping_json, dict) else {}
+        mapped = field_mapping
         model_visible = sorted({
             str(item.get("internal_name") or "")
             for item in (mapped.get("output", {}) if isinstance(mapped.get("output"), dict) else {}).values()
             if isinstance(item, dict) and item.get("mapped") is True and item.get("internal_name")
         })
+        if definition is not None:
+            model_visible = list(definition.model_visible_fields)
         response = response.model_copy(update={
             "debug_input_schema_json": definition.input_schema() if definition is not None else mapped_input_schema(tool),
             "model_visible_fields": model_visible,
@@ -1111,6 +1131,7 @@ def _validate_openapi_field_mappings(
     input_schema: dict,
     output_schema: dict,
     mappings: dict,
+    tool: AgentToolDefinition,
 ) -> dict:
     sections = {
         "input": mappings.get("input", {}),
@@ -1137,6 +1158,14 @@ def _validate_openapi_field_mappings(
                 raise HTTPException(422, "openapi_field_mapping_not_allowed")
             if mapped and internal_name in mapped_names:
                 raise HTTPException(422, "openapi_field_mapping_duplicate_target")
+            if mapped and section_name == "output":
+                allowed = (
+                    product_source_output_mapping_allowed(internal_name, source_path)
+                    if tool.stable_tool_name in _PRODUCT_CAPABILITY_BY_TOOL
+                    else agent_openapi_output_mapping_allowed(source_path, internal_name)
+                )
+                if not allowed:
+                    raise HTTPException(422, "openapi_field_mapping_not_allowed")
             if mapped:
                 mapped_names.add(internal_name)
             normalized[section_name][str(source_path)] = {
@@ -1265,6 +1294,7 @@ async def update_agent_tool_fields(group_id: int, tool_id: int, payload: AgentTo
         input_schema=payload.input_schema_json,
         output_schema=payload.output_schema_json,
         mappings=payload.field_mapping_json if isinstance(payload.field_mapping_json, dict) else {},
+        tool=tool,
     )
     tool.input_schema_json = payload.input_schema_json
     tool.output_schema_json = payload.output_schema_json

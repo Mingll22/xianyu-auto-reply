@@ -46,6 +46,13 @@ SAFE_CATEGORY_FIELDS = frozenset({
     "category_id", "name", "path", "parent_id", "level",
     "direct_product_count", "subtree_product_count",
 })
+AGENT_SAFE_OPENAPI_OUTPUT_FIELDS = frozenset({
+    "product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku",
+    "category_id", "category_name", "category_path", "primary_category", "secondary_category",
+    "specification", "description", "availability_state", "image_available", "updated_at",
+    "name", "path", "parent_id", "level", "child_count", "next_cursor", "total_relation",
+    "truncated", "total", "limit", "offset", "has_more",
+})
 PROTECTED_PRICE_FIELDS = frozenset({"recprice", "costprice", "dprecprice", "preprice"})
 LEGACY_PROTECTED_PRICE_FIELDS = frozenset({"cost_price"})
 FORBIDDEN_FIELD_MARKERS = (
@@ -75,6 +82,44 @@ def _canonical(value: object) -> str:
 def _contains_forbidden(value: object) -> bool:
     text = _canonical(value)
     return any(marker in text for marker in FORBIDDEN_FIELD_MARKERS)
+
+
+def _contains_protected_output_marker(value: object) -> bool:
+    leaf = _canonical(str(value).rsplit(".", 1)[-1])
+    return any(marker in leaf for marker in (
+        "price", "cost", "profit", "margin", "qty", "quantity", "stock", "inventory",
+        "unit", "url", "uri", "authorization", "cookie", "apikey", "token", "secret", "rawjson",
+    ))
+
+
+def product_source_output_mapping_allowed(target: object, source_path: object) -> bool:
+    """Keep protected upstream leaves on their one approved server-only meaning.
+
+    Without this check an operator could rename ``costprice`` to ``title`` and
+    cross the ProductToolRegistry boundary even though the target name itself
+    is allowlisted.
+    """
+    target_name = str(target or "").strip()
+    leaf = _canonical(str(source_path or "").rsplit(".", 1)[-1])
+    if not _contains_protected_output_marker(source_path):
+        return True
+    return (target_name, leaf) in {
+        ("stock_quantity", "qty"),
+        ("availability_state", "qty"),
+        ("unit", "ptypeunit"),
+        ("wholesale_price_yuan", "preprice"),
+        ("image_available", "picurl"),
+    }
+
+
+def agent_openapi_output_mapping_allowed(source_path: object, internal_name: object) -> bool:
+    """Allow dynamic OpenAPI tools to emit only model-safe DTO fields.
+
+    Dynamic tools do not have a capability-specific adapter, so both the raw
+    source leaf and the renamed field must pass this check.
+    """
+    name = str(internal_name or "").strip()
+    return name in AGENT_SAFE_OPENAPI_OUTPUT_FIELDS and not _contains_protected_output_marker(source_path)
 
 
 def validate_endpoint_path(path: object, *, needs_product_id: bool = False) -> str:
@@ -116,7 +161,14 @@ def validate_source_mapping(parameter_mapping: object, response_mapping: object)
         permitted = SAFE_CATEGORY_FIELDS if capability == "categories" else SAFE_PRODUCT_FIELDS
         safe_fields: dict[str, str] = {}
         for target, source_path in fields.items():
-            if target not in permitted or _contains_forbidden(target) or not isinstance(source_path, str) or not source_path.strip() or _contains_forbidden(source_path):
+            if (
+                target not in permitted
+                or _contains_forbidden(target)
+                or not isinstance(source_path, str)
+                or not source_path.strip()
+                or _contains_forbidden(source_path)
+                or not product_source_output_mapping_allowed(target, source_path)
+            ):
                 raise ProductSourceError("source_mapping_invalid")
             safe_fields[target] = source_path.strip()
         required = {"category_id", "name"} if capability == "categories" else ({"product_id", "title"})
