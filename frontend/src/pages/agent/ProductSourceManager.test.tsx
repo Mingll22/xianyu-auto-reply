@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentToolDefinition } from '@/api/agent'
-import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, ProductSourceManager, sortMappedSchemaEntries } from './ProductSourceManager'
+import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, MappedSchemaTree, ProductSourceManager, sortMappedSchemaEntries } from './ProductSourceManager'
 
 describe('ProductSourceManager security surface', () => {
   afterEach(() => {
@@ -116,6 +116,44 @@ describe('ProductSourceManager security surface', () => {
       argumentsJson: { limit: 3 },
       errors: {},
     })
+  })
+
+  it('keeps an empty mapped stable schema empty in tool debug', () => {
+    const tool = {
+      tool_kind: 'product_http_get_v1',
+      imported_from: 'openapi',
+      input_schema_json: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          max_depth: { type: 'integer', default: 3 },
+          cursor: { type: 'string' },
+        },
+      },
+      debug_input_schema_json: { type: 'object', properties: {} },
+      field_mapping_json: { input: {} },
+    } as unknown as AgentToolDefinition
+
+    expect(getToolDebugSchema(tool)).toEqual({ type: 'object', properties: {} })
+    expect(createToolDebugValues(getToolDebugSchema(tool))).toEqual({})
+  })
+
+  it('labels both mapping columns and points input/output flows in opposite directions', () => {
+    const props = {
+      schema: { type: 'object', properties: { q: { type: 'string' } } },
+      mapping: { q: { internal_name: 'query', mapped: true, mappable: true } },
+      onSchemaChange: vi.fn(),
+      onMappingChange: vi.fn(),
+    }
+    const input = renderToStaticMarkup(<MappedSchemaTree {...props} direction="input" />)
+    const output = renderToStaticMarkup(<MappedSchemaTree {...props} direction="output" />)
+
+    for (const markup of [input, output]) {
+      expect(markup).toContain('接口原始字段')
+      expect(markup).toContain('平台工具字段')
+    }
+    expect(input).toMatch(/aria-label="输入数据流向"[^>]*>←<\/span>/)
+    expect(output).toMatch(/aria-label="输出数据流向"[^>]*>→<\/span>/)
   })
 
   it('sorts enabled field mappings first and reorders immediately after a toggle', () => {

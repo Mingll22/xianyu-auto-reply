@@ -13,6 +13,7 @@ from common.agent.product_tools import (
     ProductToolContext,
     ProductToolRegistry,
     assert_safe_product_payload,
+    product_tool_platform_input_fields,
 )
 from common.agent.pricing import PublicQuoteDTO
 from common.schemas.product_intelligence import CategoryOut, InternalProductFacts
@@ -66,6 +67,27 @@ def test_provider_names_are_safe_aliases_but_internal_contracts_stay_stable():
     }
     assert registry.stable_name_from_provider("product_search_products") == "product.search_products"
     assert registry.stable_name_from_provider("product.search_products") == "product.search_products"
+
+
+def test_provider_schema_projects_only_mapped_platform_inputs():
+    registry = ProductToolRegistry.default()
+    schemas = registry.provider_schemas(
+        {"product.list_categories", "product.search_products", "product.get_product_detail"},
+        mapped_input_fields={
+            "product.list_categories": frozenset(),
+            "product.search_products": frozenset({"query", "cursor", "limit"}),
+            "product.get_product_detail": frozenset({"product_id"}),
+        },
+    )
+    by_name = {row["function"]["name"]: row["function"]["parameters"] for row in schemas}
+    assert by_name["product_list_categories"]["properties"] == {}
+    assert set(by_name["product_search_products"]["properties"]) == {"query", "cursor", "limit"}
+    assert by_name["product_search_products"]["required"] == ["query"]
+    assert set(by_name["product_get_product_detail"]["properties"]) == {"product_id"}
+    assert product_tool_platform_input_fields(
+        "product.search_products",
+        {"query", "offset", "limit"},
+    ) == frozenset({"query", "cursor", "limit"})
 
 
 def test_authorized_names_fails_closed_for_null_empty_and_legacy_values():
@@ -205,6 +227,43 @@ async def test_unconfigured_disallowed_and_invalid_arguments_fail_closed():
     assert unconfigured.error_code == "product_not_configured"
     invalid = await registry.dispatch("product.search_products", {"query": "x", "limit": 99}, allowed_tools={"product.search_products"}, context=context)
     assert invalid.error_code == "tool_argument_invalid"
+
+
+@pytest.mark.asyncio
+async def test_stable_dispatch_rejects_every_unmapped_input_before_handler():
+    registry = ProductToolRegistry.default()
+    context = ProductToolContext(
+        product_service=_Service(),
+        product_configured=True,
+        known_product_ids=set(),
+        mapped_input_fields={
+            "product.list_categories": frozenset(),
+            "product.search_products": frozenset({"query"}),
+        },
+    )
+    categories = await registry.dispatch(
+        "product.list_categories",
+        {"max_depth": 2},
+        allowed_tools={"product.list_categories"},
+        context=context,
+    )
+    search = await registry.dispatch(
+        "product.search_products",
+        {"query": "测试", "limit": 3},
+        allowed_tools={"product.search_products"},
+        context=context,
+    )
+    empty_categories = await registry.dispatch(
+        "product.list_categories",
+        {},
+        allowed_tools={"product.list_categories"},
+        context=context,
+    )
+
+    assert categories.error_code == "tool_argument_invalid"
+    assert search.error_code == "tool_argument_invalid"
+    assert empty_categories.success is True
+    assert empty_categories.arguments_summary == {}
 
 
 @pytest.mark.asyncio

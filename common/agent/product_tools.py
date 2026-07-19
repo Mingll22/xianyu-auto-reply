@@ -12,7 +12,7 @@ import binascii
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -60,6 +60,55 @@ _PROVIDER_TOOL_NAMES = {
     "pricing.propose_quote": "pricing_propose_quote",
 }
 _STABLE_TOOL_NAMES_BY_PROVIDER = {provider: stable for stable, provider in _PROVIDER_TOOL_NAMES.items()}
+
+# Stable product tools expose platform-facing names while ProductSourceRouter
+# consumes adapter-facing names.  Keep the only intentional rename (the opaque
+# provider cursor is decoded to an upstream offset) in this single contract.
+PRODUCT_TOOL_INPUT_ADAPTER_FIELDS: dict[str, dict[str, str]] = {
+    "product.list_categories": {
+        "query": "query",
+    },
+    "product.search_products": {
+        "query": "query",
+        "brand": "brand",
+        "category_id": "category_id",
+        "category_re": "category_re",
+        "usercode": "usercode",
+        "fullname": "fullname",
+        "include_children": "include_children",
+        "only_in_stock": "only_in_stock",
+        "only_updated": "only_updated",
+        "updated_after": "updated_after",
+        "sort": "sort",
+        "cursor": "offset",
+        "limit": "limit",
+    },
+    "product.get_product_detail": {
+        "product_id": "product_id",
+    },
+}
+
+
+def product_tool_platform_input_name(tool_name: str, adapter_name: object) -> str | None:
+    value = str(adapter_name or "").strip()
+    return next((
+        platform_name
+        for platform_name, mapped_adapter_name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS.get(tool_name, {}).items()
+        if mapped_adapter_name == value
+    ), None)
+
+
+def product_tool_adapter_input_name(tool_name: str, platform_name: object) -> str | None:
+    return PRODUCT_TOOL_INPUT_ADAPTER_FIELDS.get(tool_name, {}).get(str(platform_name or "").strip())
+
+
+def product_tool_platform_input_fields(tool_name: str, adapter_fields: Iterable[object]) -> frozenset[str]:
+    resolved = {
+        platform_name
+        for adapter_name in adapter_fields
+        if (platform_name := product_tool_platform_input_name(tool_name, adapter_name)) is not None
+    }
+    return frozenset(resolved)
 _HISTORICAL_TITLE_SENSITIVE = re.compile(
     r"(?:¥|￥|(?:原|售|参考|批发|成本|最低)?价(?:格)?|批发|成本|毛利|利润(?:率)?|"
     r"recprice|preprice|costprice|wholesale|minimum[ _-]?price|reference[ _-]?price|profit|margin)",
@@ -268,6 +317,7 @@ class ProductToolContext:
     conversation_id: int | None = None
     debug_session_id: str | None = None
     run_id: int | None = None
+    mapped_input_fields: Mapping[str, frozenset[str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -303,8 +353,27 @@ class ProductToolDefinition:
     def output_schema(self) -> dict[str, Any]:
         return self.output_model.model_json_schema() if self.output_model else {"type": "object"}
 
-    def provider_schema(self) -> dict[str, Any]:
-        return {"type": "function", "function": {"name": _PROVIDER_TOOL_NAMES[self.name], "description": self.description, "parameters": self.input_schema()}}
+    def projected_input_schema(self, mapped_fields: Iterable[str]) -> dict[str, Any]:
+        schema = self.input_schema()
+        allowed = {str(field) for field in mapped_fields}
+        properties = schema.get("properties", {}) if isinstance(schema.get("properties"), dict) else {}
+        projected = {
+            **schema,
+            "properties": {name: value for name, value in properties.items() if name in allowed},
+        }
+        required = [
+            str(name) for name in schema.get("required", [])
+            if str(name) in projected["properties"]
+        ] if isinstance(schema.get("required"), list) else []
+        if required:
+            projected["required"] = required
+        else:
+            projected.pop("required", None)
+        return projected
+
+    def provider_schema(self, mapped_fields: Iterable[str] | None = None) -> dict[str, Any]:
+        parameters = self.input_schema() if mapped_fields is None else self.projected_input_schema(mapped_fields)
+        return {"type": "function", "function": {"name": _PROVIDER_TOOL_NAMES[self.name], "description": self.description, "parameters": parameters}}
 
 
 def _cursor_offset(cursor: str | None) -> int:
@@ -487,8 +556,21 @@ class ProductToolRegistry:
         ))
 
     def definitions(self) -> tuple[ProductToolDefinition, ...]: return tuple(self._definitions.values())
-    def provider_schemas(self, allowed_tools: set[str] | None = None) -> list[dict[str, Any]]:
-        return [definition.provider_schema() for definition in self.definitions() if allowed_tools is None or definition.name in allowed_tools]
+    def provider_schemas(
+        self,
+        allowed_tools: set[str] | None = None,
+        *,
+        mapped_input_fields: Mapping[str, frozenset[str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        return [
+            definition.provider_schema(
+                mapped_input_fields.get(definition.name, frozenset())
+                if mapped_input_fields is not None and definition.name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
+                else None
+            )
+            for definition in self.definitions()
+            if allowed_tools is None or definition.name in allowed_tools
+        ]
     def definition(self, name: str) -> ProductToolDefinition | None: return self._definitions.get(name)
 
     def stable_name_from_provider(self, name: object) -> str:
@@ -506,11 +588,26 @@ class ProductToolRegistry:
         definition = self.definition(name)
         if definition is None or name not in allowed_tools:
             return ToolDispatchResult({"error_code": "tool_not_allowed"}, False, "tool_not_allowed", {}, {"result_count": 0, "error_code": "tool_not_allowed"})
+        mapped_fields = (
+            context.mapped_input_fields.get(name, frozenset())
+            if context.mapped_input_fields is not None and name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
+            else None
+        )
+        if mapped_fields is not None and (
+            not isinstance(arguments, dict) or set(arguments) - set(mapped_fields)
+        ):
+            return ToolDispatchResult({"error_code": "tool_argument_invalid"}, False, "tool_argument_invalid", {}, {"result_count": 0, "error_code": "tool_argument_invalid"})
         try:
             data = definition.input_model.model_validate(arguments)
         except ValidationError:
             return ToolDispatchResult({"error_code": "tool_argument_invalid"}, False, "tool_argument_invalid", {}, {"result_count": 0, "error_code": "tool_argument_invalid"})
         arguments_summary = data.model_dump(exclude_none=True)
+        if mapped_fields is not None:
+            supplied = set(arguments) if isinstance(arguments, dict) else set()
+            arguments_summary = {
+                key: value for key, value in arguments_summary.items()
+                if key in mapped_fields and key in supplied
+            }
         try:
             timeout_seconds = min(max(int(context.timeout_seconds), 1), 120)
             async with asyncio.timeout(timeout_seconds):

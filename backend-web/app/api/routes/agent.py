@@ -40,7 +40,16 @@ from common.agent.prompts import (
     business_prompt_duplicate_markers,
     business_prompt_duplicate_warnings,
 )
-from common.agent.product_tools import ProductToolContext, ProductToolRegistry, safe_historical_debug_message_content, safe_historical_product_projection
+from common.agent.product_tools import (
+    PRODUCT_TOOL_INPUT_ADAPTER_FIELDS,
+    ProductToolContext,
+    ProductToolRegistry,
+    product_tool_adapter_input_name,
+    product_tool_platform_input_fields,
+    product_tool_platform_input_name,
+    safe_historical_debug_message_content,
+    safe_historical_product_projection,
+)
 from common.agent.runtime import AgentRuntime, conversation_key
 from common.models.xy_catalog_item import XYCatalogItem
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_contract
@@ -899,8 +908,19 @@ async def _tool_group_response(session: AsyncSession, group: AgentToolGroup) -> 
 
 def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionResponse:
     field_mapping = deepcopy(tool.field_mapping_json) if isinstance(tool.field_mapping_json, dict) else {}
+    input_mapping = field_mapping.get("input", {}) if isinstance(field_mapping.get("input"), dict) else {}
     output_mapping = field_mapping.get("output", {}) if isinstance(field_mapping.get("output"), dict) else {}
     is_product_capability = tool.stable_tool_name in PRODUCT_TOOL_META
+    if is_product_capability:
+        for config in input_mapping.values():
+            if not isinstance(config, dict):
+                continue
+            platform_name = product_tool_platform_input_name(
+                tool.stable_tool_name,
+                config.get("internal_name"),
+            )
+            if platform_name is not None:
+                config["internal_name"] = platform_name
     for source_path, config in output_mapping.items():
         if not isinstance(config, dict):
             continue
@@ -925,6 +945,14 @@ def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionR
         }
     )
     definition = ProductToolRegistry.default().definition(tool.stable_tool_name)
+    mapped_product_inputs = (
+        product_tool_platform_input_fields(
+            tool.stable_tool_name,
+            (tool.parameter_mapping_json or {}).keys(),
+        )
+        if definition is not None and is_product_capability
+        else frozenset()
+    )
     if definition is None or tool.imported_from == "openapi":
         mapped = field_mapping
         model_visible = sorted({
@@ -935,14 +963,14 @@ def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionR
         if definition is not None:
             model_visible = list(definition.model_visible_fields)
         response = response.model_copy(update={
-            "debug_input_schema_json": definition.input_schema() if definition is not None else mapped_input_schema(tool),
+            "debug_input_schema_json": definition.projected_input_schema(mapped_product_inputs) if definition is not None else mapped_input_schema(tool),
             "model_visible_fields": model_visible,
             "debug_visible_fields": model_visible,
         })
         return response
     return response.model_copy(update={
-        "input_schema_json": definition.input_schema(),
-        "debug_input_schema_json": definition.input_schema(),
+        "input_schema_json": definition.projected_input_schema(mapped_product_inputs),
+        "debug_input_schema_json": definition.projected_input_schema(mapped_product_inputs),
         "output_schema_json": definition.output_schema(),
         "model_visible_fields": list(definition.model_visible_fields),
         "debug_visible_fields": list(definition.debug_visible_fields),
@@ -1029,6 +1057,9 @@ async def debug_agent_tool(
             known_product_ids=known_product_ids,
             timeout_seconds=source.timeout_seconds,
             platform_user_id=current.id,
+            mapped_input_fields={
+                tool.stable_tool_name: await router.mapped_input_fields(tool.stable_tool_name),
+            },
         ),
     )
     return {
@@ -1152,12 +1183,24 @@ def _validate_openapi_field_mappings(
             mapped = value.get("mapped", False)
             mappable = value.get("mappable", True)
             internal_name = str(value.get("internal_name") or "").strip()
+            if section_name == "input" and tool.stable_tool_name in _PRODUCT_CAPABILITY_BY_TOOL:
+                internal_name = product_tool_platform_input_name(
+                    tool.stable_tool_name,
+                    internal_name,
+                ) or internal_name
             if not isinstance(mapped, bool) or not isinstance(mappable, bool):
                 raise HTTPException(422, "openapi_field_mapping_invalid")
             if mapped and (not mappable or not _OPENAPI_INTERNAL_FIELD.fullmatch(internal_name)):
                 raise HTTPException(422, "openapi_field_mapping_not_allowed")
             if mapped and internal_name in mapped_names:
                 raise HTTPException(422, "openapi_field_mapping_duplicate_target")
+            if (
+                mapped
+                and section_name == "input"
+                and tool.stable_tool_name in _PRODUCT_CAPABILITY_BY_TOOL
+                and internal_name not in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS[tool.stable_tool_name]
+            ):
+                raise HTTPException(422, "openapi_field_mapping_not_allowed")
             if mapped and section_name == "output":
                 allowed = (
                     product_source_output_mapping_allowed(internal_name, source_path)
@@ -1211,9 +1254,13 @@ async def _sync_product_capability_from_tree(
     input_rows = mappings["input"]
     output_rows = mappings["output"]
     mapped_input = {
-        str(value["internal_name"]): source_path
+        adapter_name: source_path
         for source_path, value in input_rows.items()
-        if value.get("mapped") is True and value.get("internal_name") in INPUT_KEYS
+        if value.get("mapped") is True
+        and (adapter_name := product_tool_adapter_input_name(
+            tool.stable_tool_name,
+            value.get("internal_name"),
+        )) in INPUT_KEYS
     }
     mapped_output = {
         str(value["internal_name"]): source_path
@@ -1272,6 +1319,8 @@ async def _sync_product_capability_from_tree(
     source.parameter_mapping_json = parameters
     source.response_mapping_json = responses
     source.protected_price_mapping_json = protected
+    tool.parameter_mapping_json = mapped_input
+    tool.response_mapping_json = response_config
     source.version += 1
     group.version = source.version
 

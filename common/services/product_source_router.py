@@ -429,6 +429,34 @@ class ProductSourceRouter:
         validate_source_mapping(source.parameter_mapping_json, source.response_mapping_json)
         return source
 
+    async def mapped_input_fields(self, stable_tool_name: str) -> frozenset[str]:
+        """Return the exact platform input contract honored by every routed source."""
+        from common.agent.product_tools import product_tool_platform_input_fields
+
+        sources = [self.source] if self.source is not None else await self.resolve_all()
+        mapped_by_source: list[frozenset[str]] = []
+        capability = {
+            "product.list_categories": "categories",
+            "product.search_products": "search",
+            "product.get_product_detail": "detail",
+        }.get(stable_tool_name)
+        if capability is None:
+            return frozenset()
+        for source in sources:
+            parameters, _ = validate_source_mapping(
+                source.parameter_mapping_json,
+                source.response_mapping_json,
+            )
+            mapped_by_source.append(
+                product_tool_platform_input_fields(
+                    stable_tool_name,
+                    parameters[capability],
+                )
+            )
+        if not mapped_by_source:
+            return frozenset()
+        return frozenset.intersection(*mapped_by_source)
+
     async def resolve_all(self) -> list[AgentProductSource]:
         setting = (await self.session.execute(select(AgentUserSettings).where(
             AgentUserSettings.platform_user_id == self.platform_user_id,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 from datetime import datetime, timezone
 
@@ -291,6 +292,44 @@ async def test_dynamic_openapi_dispatch_rejects_unsafe_mapping_before_network(mo
 
 
 @pytest.mark.asyncio
+async def test_dynamic_openapi_dispatch_rejects_unmapped_arguments_before_network(monkeypatch):
+    called = False
+
+    async def fake_get_json(*args, **kwargs):
+        nonlocal called
+        called = True
+        return {"ok": True}, 200, 1
+
+    monkeypatch.setattr(SafeProductHttpClient, "get_json", fake_get_json)
+    tool = SimpleNamespace(
+        input_schema_json={
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+        },
+        field_mapping_json={
+            "input": {
+                "q": {"mapped": True, "mappable": True, "internal_name": "query"},
+            },
+            "output": {},
+        },
+        path_template="/products",
+        parameter_mapping_json={},
+        timeout_seconds=3,
+    )
+    source = SimpleNamespace(
+        base_url="https://products.example.test",
+        credential_reference=None,
+        authentication_type="none",
+    )
+
+    outcome = await dispatch_openapi_tool(tool, source, {"query": "球拍", "limit": 50})
+
+    assert outcome.error_code == "tool_argument_invalid"
+    assert outcome.arguments_summary == {"query": "球拍"}
+    assert called is False
+
+
+@pytest.mark.asyncio
 async def test_private_address_is_blocked_without_development_exact_allowlist(monkeypatch):
     monkeypatch.delenv("PRODUCT_SOURCE_DEV_ALLOWLIST", raising=False)
     monkeypatch.setenv("APP_ENV", "production")
@@ -364,6 +403,28 @@ def _live_source():
         },
         protected_price_mapping_json={"recprice": "recprice", "costprice": "costprice", "dprecprice": "dprecprice", "preprice": "preprice"},
     )
+
+
+@pytest.mark.asyncio
+async def test_router_exposes_only_platform_inputs_mapped_by_every_source(monkeypatch):
+    first = _live_source()
+    second = _live_source()
+    second.parameter_mapping_json = deepcopy(second.parameter_mapping_json)
+    second.parameter_mapping_json["search"].pop("brand")
+
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+
+    async def resolve_all():
+        return [first, second]
+
+    monkeypatch.setattr(router, "resolve_all", resolve_all)
+
+    assert await router.mapped_input_fields("product.list_categories") == frozenset()
+    search_fields = await router.mapped_input_fields("product.search_products")
+    assert "cursor" in search_fields
+    assert "offset" not in search_fields
+    assert "brand" not in search_fields
+    assert "query" in search_fields
 
 
 @pytest.mark.asyncio

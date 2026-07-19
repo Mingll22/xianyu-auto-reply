@@ -69,8 +69,9 @@ def _walk(value: object, path: str) -> object:
 async def dispatch(tool: AgentToolDefinition, source: AgentProductSource, arguments: dict[str, Any]) -> ToolDispatchResult:
     schema = mapped_input_schema(tool)
     required = {str(item) for item in schema.get("required", [])} if isinstance(schema.get("required"), list) else set()
-    summary = {key: value for key, value in arguments.items() if key in (schema.get("properties") or {})}
-    if not required.issubset(arguments):
+    properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    summary = {key: value for key, value in arguments.items() if key in properties}
+    if set(arguments) - set(properties) or not required.issubset(arguments):
         return ToolDispatchResult({"error_code": "tool_argument_invalid"}, False, "tool_argument_invalid", summary, {"result_count": 0, "error_code": "tool_argument_invalid"})
     endpoint = tool.path_template
     outbound: dict[str, Any] = {}

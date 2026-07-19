@@ -513,6 +513,7 @@ class AgentRuntime:
             conversation_id=getattr(self, "_current_conversation_id", None),
             debug_session_id=getattr(self, "_current_debug_session_id", None),
             run_id=run.id,
+            mapped_input_fields=getattr(self, "_current_product_mapped_input_fields", None),
         )
 
     async def _dispatch_tool(self, run: AgentRun, name: str, args: dict, allowed: set[str]):
@@ -554,7 +555,16 @@ class AgentRuntime:
                 await writer.emit("quote_completed", phase="pricing", status="success" if outcome.success else "failed", summary=outcome.result_summary, latency_ms=latency_ms, error_code=outcome.error_code)
         return outcome.payload, outcome.success, outcome.error_code
     async def _call_provider(self,config: ResolvedAgentConfig,credential,messages, *, tools_enabled: bool = True, allowed_tools: set[str] | None = None):
-        tools = self.tool_registry.provider_schemas(allowed_tools or set()) if tools_enabled else []
+        mapped_input_fields: dict[str, frozenset[str]] = {}
+        if tools_enabled and allowed_tools and hasattr(self.product_service, "mapped_input_fields"):
+            for name in allowed_tools:
+                if str(name).startswith("product."):
+                    mapped_input_fields[name] = await self.product_service.mapped_input_fields(name)
+        self._current_product_mapped_input_fields = mapped_input_fields
+        tools = self.tool_registry.provider_schemas(
+            allowed_tools or set(),
+            mapped_input_fields=mapped_input_fields,
+        ) if tools_enabled else []
         if tools_enabled and allowed_tools:
             dynamic = (await self.session.execute(select(AgentToolDefinition).join(AgentToolGroup, AgentToolGroup.id == AgentToolDefinition.group_id).where(AgentToolDefinition.stable_tool_name.in_(allowed_tools), AgentToolDefinition.tool_kind == "openapi_http_get_v1", AgentToolDefinition.enabled.is_(True), AgentToolGroup.platform_user_id == config.platform_user_id, AgentToolGroup.active.is_(True), AgentToolGroup.enabled.is_(True)))).scalars()
             tools.extend(openapi_provider_schema(row) for row in dynamic)
