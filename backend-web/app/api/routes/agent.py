@@ -83,9 +83,11 @@ from common.agent.policies import (
     safety_rule_prompt_projection,
     upgrade_safety_policy_rules,
     validate_safety_policy_rules,
+    reconcile_safety_validation_checks,
+    safety_validation_reason,
 )
 from common.models.agent_policy import AgentReplyGroup, AgentSafetyPolicy
-from common.schemas.agent_policy import PromptCompositionResponse, SafetyPolicyInput, SafetyPolicyResponse, SafetyRuleObservabilityResponse
+from common.schemas.agent_policy import PromptCompositionResponse, SafetyPolicyInput, SafetyPolicyObservabilityResponse, SafetyPolicyResponse, SafetyRuleObservabilityResponse
 from common.services.agent_provider_client import AgentProviderClient
 from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
@@ -185,6 +187,75 @@ async def get_safety_policy(current: User = Depends(deps.get_current_active_user
     return _safety_policy_response(current.id, row)
 
 
+def _safety_observation_checks(event: AgentExecutionEvent) -> dict[str, tuple[dict, str]]:
+    summary = event.safe_summary_json if isinstance(event.safe_summary_json, dict) else {}
+    checks = reconcile_safety_validation_checks(
+        summary.get("validation_checks") or summary.get("validation_rules"),
+        validation_code=summary.get("validation_code"),
+        failure_fragment=summary.get("failure_fragment"),
+        failure_evidence=summary.get("failure_evidence"),
+    )
+    observations: dict[str, tuple[dict, str]] = {}
+    for check in checks:
+        rule_code = str(check.get("code") or "")
+        if not rule_code:
+            continue
+        check_status = str(check.get("status") or "SKIPPED").upper()
+        if check_status not in {"PASS", "FAIL"}:
+            check_status = "SKIPPED"
+        observations[rule_code] = (check, check_status)
+    return observations
+
+
+def _safety_observation_check(event: AgentExecutionEvent, rule_code: str) -> tuple[dict, str] | None:
+    return _safety_observation_checks(event).get(rule_code)
+
+
+def _safety_observation_stats(counts: dict[str, int]) -> dict[str, int | float | None]:
+    evaluated = counts["PASS"] + counts["FAIL"]
+    success_rate = round(counts["PASS"] / evaluated * 100, 2) if evaluated else None
+    return {
+        "total_count": evaluated,
+        "success_count": counts["PASS"],
+        "failed_count": counts["FAIL"],
+        "success_rate": success_rate,
+        "evaluated_count": evaluated,
+        "pass_count": counts["PASS"],
+        "violation_count": counts["FAIL"],
+        "skipped_count": counts["SKIPPED"],
+        "pass_rate": success_rate,
+    }
+
+
+async def _owner_validation_events(current_id: int, session: AsyncSession) -> list[AgentExecutionEvent]:
+    return list((await session.execute(select(AgentExecutionEvent).where(
+        AgentExecutionEvent.platform_user_id == current_id,
+        AgentExecutionEvent.event_type.in_(("output_validation_completed", "output_validation_failed")),
+    ).order_by(AgentExecutionEvent.created_at.desc(), AgentExecutionEvent.id.desc()))).scalars())
+
+
+@admin_settings_router.get("/safety-policy/observability", response_model=SafetyPolicyObservabilityResponse)
+async def get_safety_policy_observability(
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> SafetyPolicyObservabilityResponse:
+    events = await _owner_validation_events(current.id, session)
+    rules = default_safety_policy_rules()
+    counts_by_rule = {
+        rule["code"]: {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
+        for rule in rules
+    }
+    for event in events:
+        for rule_code, (_, status) in _safety_observation_checks(event).items():
+            if rule_code in counts_by_rule:
+                counts_by_rule[rule_code][status] += 1
+    summaries = [
+        {"rule_code": rule["code"], "stats": _safety_observation_stats(counts_by_rule[rule["code"]])}
+        for rule in rules
+    ]
+    return SafetyPolicyObservabilityResponse(rules=summaries)
+
+
 @admin_settings_router.get("/safety-policy/rules/{rule_code}/observability", response_model=SafetyRuleObservabilityResponse)
 async def get_safety_rule_observability(
     rule_code: str,
@@ -197,26 +268,14 @@ async def get_safety_rule_observability(
     known_codes = {rule["code"] for rule in default_safety_policy_rules()}
     if rule_code not in known_codes:
         raise HTTPException(404, "safety_rule_not_found")
-    rule_marker = json.dumps({"code": rule_code}, ensure_ascii=False)
-    events = list((await session.execute(select(AgentExecutionEvent).where(
-        AgentExecutionEvent.platform_user_id == current.id,
-        AgentExecutionEvent.event_type.in_(("output_validation_completed", "output_validation_failed")),
-        or_(
-            func.json_contains(AgentExecutionEvent.safe_summary_json, rule_marker, "$.validation_checks"),
-            func.json_contains(AgentExecutionEvent.safe_summary_json, rule_marker, "$.validation_rules"),
-        ),
-    ).order_by(AgentExecutionEvent.created_at.desc(), AgentExecutionEvent.id.desc()))).scalars())
+    events = await _owner_validation_events(current.id, session)
     observations: list[tuple[AgentExecutionEvent, dict, str]] = []
     counts = {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
     for event in events:
-        summary = event.safe_summary_json if isinstance(event.safe_summary_json, dict) else {}
-        checks = summary.get("validation_checks") or summary.get("validation_rules") or []
-        check = next((item for item in checks if isinstance(item, dict) and item.get("code") == rule_code), None)
-        if not check:
+        observation = _safety_observation_check(event, rule_code)
+        if not observation:
             continue
-        check_status = str(check.get("status") or "SKIPPED").upper()
-        if check_status not in {"PASS", "FAIL"}:
-            check_status = "SKIPPED"
+        check, check_status = observation
         counts[check_status] += 1
         observations.append((event, check, check_status))
     filtered = observations if status == "ALL" else [item for item in observations if item[2] == status]
@@ -235,16 +294,9 @@ async def get_safety_rule_observability(
         for event in request_events
         if isinstance(event.safe_summary_json, dict)
     }
-    evaluated = counts["PASS"] + counts["FAIL"]
     return SafetyRuleObservabilityResponse(
         rule_code=rule_code,
-        stats={
-            "evaluated_count": evaluated,
-            "pass_count": counts["PASS"],
-            "violation_count": counts["FAIL"],
-            "skipped_count": counts["SKIPPED"],
-            "pass_rate": round(counts["PASS"] / evaluated * 100, 2) if evaluated else None,
-        },
+        stats=_safety_observation_stats(counts),
         page=page, page_size=page_size, total=len(filtered),
         items=[{
             "event_id": event.id,
@@ -253,11 +305,18 @@ async def get_safety_rule_observability(
             "debug_session_id": event.debug_session_id,
             "model": runs[event.run_id].model if event.run_id in runs else "unknown",
             "safety_policy_version": runs[event.run_id].safety_policy_version if event.run_id in runs else None,
+            "attempt": (event.safe_summary_json or {}).get("attempt") if isinstance(event.safe_summary_json, dict) else None,
             "status": check_status,
             "consultation": consultations.get(event.run_id),
             "candidate_answer": (event.safe_summary_json or {}).get("candidate_answer") if isinstance(event.safe_summary_json, dict) else None,
             "failure_fragment": check.get("failure_fragment") or ((event.safe_summary_json or {}).get("failure_fragment") if isinstance(event.safe_summary_json, dict) else None),
-            "error_code": check.get("error_code") or event.error_code,
+            "check_object": check.get("check_object") or ((event.safe_summary_json or {}).get("failure_evidence") if isinstance(event.safe_summary_json, dict) else None),
+            "failure_reason": safety_validation_reason(
+                check.get("error_code") or ((event.safe_summary_json or {}).get("validation_code") if isinstance(event.safe_summary_json, dict) else None),
+                check_object=check.get("check_object") or ((event.safe_summary_json or {}).get("failure_evidence") if isinstance(event.safe_summary_json, dict) else None),
+            ),
+            "validation_code": (event.safe_summary_json or {}).get("validation_code") if isinstance(event.safe_summary_json, dict) else None,
+            "error_code": check.get("error_code") or ((event.safe_summary_json or {}).get("validation_code") if isinstance(event.safe_summary_json, dict) else None) or event.error_code,
             "created_at": event.created_at,
         } for event, check, check_status in selected],
     )
@@ -1944,8 +2003,17 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
     elapsed = run.total_duration_ms if run.total_duration_ms is not None else (round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None)
     correlation_id = next((event.safe_summary_json.get("correlation_id") for event in events if isinstance(event.safe_summary_json, dict) and event.safe_summary_json.get("correlation_id")), f"AR-{run.id:08X}")
     retry_count = sum(1 for event in events if event.event_type.endswith("_started") and isinstance(event.safe_summary_json, dict) and int(event.safe_summary_json.get("attempt") or 1) > 1)
+    failed_steps = [step for step in reversed(trace) if step.get("status") == "failed"]
     failed_step = (
-        next((step for step in reversed(trace) if step.get("status") == "failed"), None)
+        next(
+            (
+                step for step in failed_steps
+                if isinstance(step.get("detail"), dict)
+                and step["detail"].get("validation_code")
+                and not step["detail"].get("terminal_inferred")
+            ),
+            failed_steps[0] if failed_steps else None,
+        )
         if _run_has_terminal_failure(run.status)
         else None
     )

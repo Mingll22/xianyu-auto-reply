@@ -328,6 +328,19 @@ function RunFailure({
   );
 }
 
+function preferredFailureStep(steps: DebugTraceEvent[]): DebugTraceEvent | null {
+  const failed = [...steps].reverse().filter((step) => step.status === "failed");
+  return (
+    failed.find(
+      (step) =>
+        Boolean(step.detail?.validation_code) &&
+        !step.detail?.terminal_inferred,
+    ) ||
+    failed[0] ||
+    null
+  );
+}
+
 export function AgentDebugPage() {
   const navigate = useNavigate();
   const { _hasHydrated: authReady } = useAuthStore();
@@ -1437,12 +1450,7 @@ export function AgentDebugPage() {
                     onOpenFailure={
                       trace?.trace.some((step) => step.status === "failed")
                         ? () =>
-                            setSelectedStep(
-                              [...trace.trace]
-                                .reverse()
-                                .find((step) => step.status === "failed") ||
-                                null,
-                            )
+                            setSelectedStep(preferredFailureStep(trace.trace))
                         : undefined
                     }
                   />

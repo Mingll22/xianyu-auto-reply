@@ -11,7 +11,9 @@ from common.agent.policies import (
     default_safety_policy_rules,
     normalize_reply_group,
     public_sales_policy_snapshot,
+    reconcile_safety_validation_checks,
     render_public_sales_policy_prompt,
+    safety_rule_codes_for_validation_code,
     upgrade_safety_policy_rules,
     validate_safety_policy_rules,
     render_safety_policy_prompt,
@@ -259,6 +261,61 @@ def test_safety_registry_v2_upgrade_replaces_old_metadata_but_keeps_owner_values
     assert current["example"]
     assert current["enabled"] is False
     assert current["value"] == 120
+
+
+def test_missing_policy_validation_is_owned_by_the_service_policy_rule() -> None:
+    assert safety_rule_codes_for_validation_code("CHAT_REPLY_MISSING_POLICY_FACT") == (
+        "policy_grounded_service_claims",
+    )
+    checks = reconcile_safety_validation_checks(
+        [{"code": "policy_grounded_service_claims", "name": "服务承诺必须有策略依据", "status": "PASS"}],
+        validation_code="CHAT_REPLY_MISSING_POLICY_FACT",
+        failure_evidence="买家明确询问的公开销售政策",
+    )
+    assert checks == [{
+        "code": "policy_grounded_service_claims",
+        "name": "服务承诺必须有策略依据",
+        "status": "FAIL",
+        "error_code": "CHAT_REPLY_MISSING_POLICY_FACT",
+        "check_object": "买家明确询问的公开销售政策",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_safety_policy_observability_reconciles_historical_all_pass_event() -> None:
+    from app.api.routes.agent import get_safety_policy_observability
+
+    event = SimpleNamespace(
+        id=4113,
+        run_id=433,
+        safe_summary_json={
+            "validation_code": "CHAT_REPLY_MISSING_POLICY_FACT",
+            "failure_evidence": "买家明确询问的公开销售政策",
+            "validation_checks": [
+                {"code": rule["code"], "name": rule["name"], "status": "PASS"}
+                for rule in default_safety_policy_rules()
+            ],
+        },
+    )
+
+    class Result:
+        def scalars(self): return [event]
+
+    class Session:
+        async def execute(self, _statement): return Result()
+
+    response = await get_safety_policy_observability(
+        current=SimpleNamespace(id=7),
+        session=Session(),
+    )
+    stats = next(
+        item.stats for item in response.rules
+        if item.rule_code == "policy_grounded_service_claims"
+    )
+    assert stats.total_count == 1
+    assert stats.failed_count == 1
+    assert stats.success_count == 0
+    assert stats.success_rate == 0.0
 
 
 @pytest.mark.asyncio

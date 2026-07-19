@@ -287,6 +287,7 @@ describe('AgentExecutionStepDrawer safe fields', () => {
       detail: {
         candidate_answer: '运费是12元，24小时内发货。',
         validation_code: 'CHAT_REPLY_MISSING_POLICY_FACT',
+        validation_reason: '候选回复没有完整回答买家明确询问的公开销售政策；检查对象：买家明确询问的公开销售政策',
         failure_evidence: '买家明确询问的公开销售政策',
         allow_correction: true,
         validation_checks: [{
@@ -301,6 +302,7 @@ describe('AgentExecutionStepDrawer safe fields', () => {
     expect(markup).not.toContain('role="tab"')
     expect(markup).toContain('失败时的候选输出（安全投影）')
     expect(markup).toContain('CHAT_REPLY_MISSING_POLICY_FACT')
+    expect(markup).toContain('候选回复没有完整回答买家明确询问的公开销售政策')
     expect(markup).toContain('买家明确询问的公开销售政策')
     expect(markup.indexOf('运费是12元，24小时内发货。')).toBeLessThan(markup.indexOf('校验规则结果'))
     expect(markup).toContain('查看全部校验规则')

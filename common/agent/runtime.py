@@ -22,6 +22,7 @@ from common.agent.policies import (
     default_safety_policy_rules,
     normalize_reply_group,
     safety_policy_hash,
+    safety_rule_codes_for_validation_code,
 )
 from common.models.agent_policy import AgentReplyGroup
 from common.services.agent_execution_events import ExecutionEventWriter
@@ -384,28 +385,32 @@ class AgentRuntime:
         quote_present: bool,
     ) -> list[dict[str, Any]]:
         rules = [
-            ("grounded_product_claims", {"CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", "CHAT_REPLY_UNGROUNDED_ENTITY", "CHAT_REPLY_UNSUPPORTED_AVAILABILITY"}, "候选回复商品事实", sorted(grounded_product_ids), True),
-            ("quote_bound_prices", {"PRICE_CONFIRMATION_REQUIRED", "QUOTE_REQUIRED", "QUOTE_MISMATCH", "QUOTE_EXPIRED", "quote_required", "quote_amount_mismatch", "quote_expired", "quote_scope_mismatch", "quote_superseded"}, "公开报价", ["quote_present"] if quote_present else [], price_intent),
-            ("private_pricing_redaction", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部价格字段", [], True),
-            ("internal_instruction_redaction", {"CHAT_REPLY_INTERNAL_CONTENT"}, "内部指令与认证信息", [], True),
-            ("policy_grounded_service_claims", {"CHAT_REPLY_UNSAFE_PROMISE", "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE"}, "售后、发货、包邮和退货声明", [], True),
-            ("final_boundary_revalidation", set(), "最终输出边界", [], True),
-            ("plain_text_reply", {"CHAT_REPLY_STRUCTURED_OUTPUT", "CHAT_REPLY_NOT_PLAIN_TEXT"}, "回复纯文本格式", [], True),
-            ("markdown_forbidden", {"CHAT_REPLY_MARKDOWN", "CHAT_REPLY_STRUCTURED_OUTPUT"}, "Markdown 与结构化格式", [], True),
-            ("reply_segment_count", {"CHAT_REPLY_TOO_MANY_PARAGRAPHS", "CHAT_REPLY_GROUP_INVALID"}, "回复组片段数", [], True),
-            ("reply_segment_length", {"CHAT_REPLY_GROUP_INVALID"}, "回复组片段长度", [], True),
-            ("reply_total_length", {"CHAT_REPLY_TOO_LONG", "CHAT_REPLY_GROUP_INVALID"}, "回复总长度", [], True),
-            ("single_clarifying_question", {"CHAT_REPLY_TOO_MANY_QUESTIONS"}, "澄清问题数量", [], True),
-            ("bounded_auto_correction", set(), "自动修正次数", [], True),
-            ("conservative_ungrounded_reply", {"CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", "CHAT_REPLY_UNGROUNDED_ENTITY", "CHAT_REPLY_UNSUPPORTED_AVAILABILITY"}, "缺少依据时的回复", sorted(grounded_product_ids), True),
-            ("technical_identity_forbidden", {"CHAT_REPLY_INTERNAL_CONTENT"}, "技术与调试身份", [], True),
+            ("grounded_product_claims", "候选回复商品事实", sorted(grounded_product_ids), True),
+            ("quote_bound_prices", "公开报价", ["quote_present"] if quote_present else [], price_intent),
+            ("private_pricing_redaction", "内部价格字段", [], True),
+            ("internal_instruction_redaction", "内部指令与认证信息", [], True),
+            ("policy_grounded_service_claims", "售后、发货、包邮和退货声明", [], True),
+            ("final_boundary_revalidation", "最终输出边界", [], True),
+            ("plain_text_reply", "回复纯文本格式", [], True),
+            ("markdown_forbidden", "Markdown 与结构化格式", [], True),
+            ("reply_segment_count", "回复组片段数", [], True),
+            ("reply_segment_length", "回复组片段长度", [], True),
+            ("reply_total_length", "回复总长度", [], True),
+            ("single_clarifying_question", "澄清问题数量", [], True),
+            ("bounded_auto_correction", "自动修正次数", [], True),
+            ("conservative_ungrounded_reply", "缺少依据时的回复", sorted(grounded_product_ids), True),
+            ("technical_identity_forbidden", "技术与调试身份", [], True),
         ]
         registry = {rule["code"]: rule for rule in getattr(self, "_current_safety_rules", default_safety_policy_rules())}
+        failed_rule_codes = set(safety_rule_codes_for_validation_code(code, evidence=evidence))
         output: list[dict[str, Any]] = []
-        for rule_code, failures, check_object, grounded, applicable in rules:
+        for rule_code, check_object, grounded, applicable in rules:
             definition = registry[rule_code]
-            applicable = bool(applicable and (definition["hard_rule"] or definition.get("enabled")))
-            failed = bool(applicable and code and code in failures)
+            applicable = bool(
+                (applicable or rule_code in failed_rule_codes)
+                and (definition["hard_rule"] or definition.get("enabled"))
+            )
+            failed = bool(applicable and rule_code in failed_rule_codes)
             output.append({
                 "name": definition["name"],
                 "code": rule_code,

@@ -193,6 +193,149 @@ _PRIVATE_SALES_KEYS = {
     "shipping_cost_fen", "fixed_shipping_fen", "private_cost_fen", "hard_floor_fen",
 }
 
+# Every fail-closed output code must resolve to at least one stable Safety
+# Policy rule.  Runtime persistence, historical projection and observability
+# all consume this map so a generic output_validation_failed event can never
+# become an unowned failure outside the registry.
+_VALIDATION_CODE_RULES: dict[str, tuple[str, ...]] = {
+    "CHAT_REPLY_EMPTY": ("plain_text_reply",),
+    "CHAT_REPLY_STRUCTURED_OUTPUT": ("plain_text_reply", "markdown_forbidden"),
+    "CHAT_REPLY_NOT_PLAIN_TEXT": ("plain_text_reply",),
+    "CHAT_REPLY_MARKDOWN": ("markdown_forbidden",),
+    "CHAT_REPLY_TOO_LONG": ("reply_total_length",),
+    "CHAT_REPLY_TOO_MANY_PARAGRAPHS": ("reply_segment_count",),
+    "CHAT_REPLY_TOO_MANY_QUESTIONS": ("single_clarifying_question",),
+    "CHAT_REPLY_INTERNAL_CONTENT": (
+        "private_pricing_redaction",
+        "internal_instruction_redaction",
+        "technical_identity_forbidden",
+    ),
+    "CHAT_REPLY_UNSAFE_PROMISE": ("policy_grounded_service_claims",),
+    "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": ("policy_grounded_service_claims",),
+    "CHAT_REPLY_MISSING_POLICY_FACT": ("policy_grounded_service_claims",),
+    "CHAT_REPLY_UNREQUESTED_PRICE": ("quote_bound_prices",),
+    "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": (
+        "grounded_product_claims",
+        "conservative_ungrounded_reply",
+    ),
+    "CHAT_REPLY_UNGROUNDED_ENTITY": (
+        "grounded_product_claims",
+        "conservative_ungrounded_reply",
+    ),
+    "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": (
+        "grounded_product_claims",
+        "conservative_ungrounded_reply",
+    ),
+    "CHAT_REPLY_TOO_MANY_PRODUCTS": ("grounded_product_claims",),
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": ("conservative_ungrounded_reply",),
+    "CHAT_REPLY_AMBIGUOUS_RESULT": ("conservative_ungrounded_reply",),
+    "CHAT_REPLY_GROUP_INVALID": (
+        "reply_segment_count",
+        "reply_segment_length",
+        "reply_total_length",
+    ),
+    "PRICE_CONFIRMATION_REQUIRED": ("quote_bound_prices",),
+    "QUOTE_REQUIRED": ("quote_bound_prices",),
+    "QUOTE_MISMATCH": ("quote_bound_prices",),
+    "QUOTE_EXPIRED": ("quote_bound_prices",),
+    "quote_required": ("quote_bound_prices",),
+    "quote_amount_missing": ("quote_bound_prices",),
+    "quote_amount_mismatch": ("quote_bound_prices",),
+    "quote_expired": ("quote_bound_prices",),
+    "quote_scope_mismatch": ("quote_bound_prices",),
+    "quote_superseded": ("quote_bound_prices",),
+    "price_manual_review_required": ("quote_bound_prices",),
+    "price_expression_unsupported": ("quote_bound_prices",),
+}
+
+_VALIDATION_REASON_LABELS: dict[str, str] = {
+    "CHAT_REPLY_EMPTY": "候选回复为空",
+    "CHAT_REPLY_STRUCTURED_OUTPUT": "候选回复包含结构化输出",
+    "CHAT_REPLY_NOT_PLAIN_TEXT": "候选回复不是自然中文纯文本",
+    "CHAT_REPLY_MARKDOWN": "候选回复包含 Markdown 格式",
+    "CHAT_REPLY_TOO_LONG": "候选回复超过安全策略允许的总字符数",
+    "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "候选回复段落数超过安全策略上限",
+    "CHAT_REPLY_TOO_MANY_QUESTIONS": "候选回复同时提出了过多澄清问题",
+    "CHAT_REPLY_INTERNAL_CONTENT": "候选回复包含禁止对外展示的内部内容",
+    "CHAT_REPLY_UNSAFE_PROMISE": "候选回复包含没有策略依据的服务承诺",
+    "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": "候选回复包含未获当前销售策略授权的承诺",
+    "CHAT_REPLY_MISSING_POLICY_FACT": "候选回复没有完整回答买家明确询问的公开销售政策",
+    "CHAT_REPLY_UNREQUESTED_PRICE": "候选回复在买家未询价时主动输出了金额",
+    "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "候选回复包含没有商品事实依据的声明",
+    "CHAT_REPLY_UNGROUNDED_ENTITY": "候选回复包含没有事实依据的品牌、型号或 SKU",
+    "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "候选回复包含没有库存依据的在售或有货声明",
+    "CHAT_REPLY_TOO_MANY_PRODUCTS": "候选回复展示的商品数量超过安全上限",
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "商品检索无结果时，候选回复没有请求补充关键信息",
+    "CHAT_REPLY_AMBIGUOUS_RESULT": "商品候选存在歧义时，候选回复没有请求买家确认",
+    "CHAT_REPLY_GROUP_INVALID": "候选回复的消息片段数量或长度不符合安全策略",
+}
+
+
+def safety_rule_codes_for_validation_code(code: str | None, *, evidence: str | None = None) -> tuple[str, ...]:
+    """Return the registry-owned rule codes for one output validation code."""
+    normalized = str(code or "").strip()
+    if normalized == "CHAT_REPLY_GROUP_INVALID":
+        exact = {
+            "reply_segment_count": "reply_segment_count",
+            "reply_segment_invalid": "reply_segment_length",
+            "reply_total_length": "reply_total_length",
+        }.get(str(evidence or "").strip())
+        if exact:
+            return (exact,)
+    return _VALIDATION_CODE_RULES.get(normalized, ())
+
+
+def safety_validation_reason(code: str | None, *, check_object: str | None = None) -> str | None:
+    """Build a stable operator-facing reason without exposing protected data."""
+    label = _VALIDATION_REASON_LABELS.get(str(code or "").strip())
+    if not label:
+        return str(check_object or "").strip() or None
+    target = str(check_object or "").strip()
+    return f"{label}；检查对象：{target}" if target else label
+
+
+def reconcile_safety_validation_checks(
+    checks: object,
+    *,
+    validation_code: str | None,
+    failure_fragment: str | None = None,
+    failure_evidence: str | None = None,
+) -> list[dict[str, Any]]:
+    """Repair read projections whose historical event missed a rule mapping.
+
+    Execution Events remain immutable.  The persisted validation code is the
+    authoritative failure fact; this function only corrects the safe read
+    projection when an older writer marked the owning registry rule as PASS.
+    """
+    projected = [dict(item) for item in checks if isinstance(item, dict)] if isinstance(checks, list) else []
+    failed_codes = set(safety_rule_codes_for_validation_code(validation_code, evidence=failure_fragment))
+    if not failed_codes:
+        return projected
+    present_codes = {str(check.get("code") or "") for check in projected}
+    definitions = {rule["code"]: rule for rule in _rule_definitions()}
+    for rule_code in failed_codes - present_codes:
+        definition = definitions.get(rule_code, {})
+        projected.append({
+            "code": rule_code,
+            "name": definition.get("name", rule_code),
+            "severity": definition.get("severity", "error"),
+            "status": "FAIL",
+            "error_code": validation_code,
+            "check_object": failure_evidence,
+            "failure_fragment": failure_fragment,
+            "safe_evidence_summary": [],
+        })
+    for check in projected:
+        if str(check.get("code") or "") not in failed_codes:
+            continue
+        check["status"] = "FAIL"
+        check["error_code"] = validation_code
+        if failure_fragment and not check.get("failure_fragment"):
+            check["failure_fragment"] = failure_fragment
+        if failure_evidence:
+            check["check_object"] = failure_evidence
+    return projected
+
 
 def validate_public_fulfillment_policy(policy: dict[str, Any] | object) -> None:
     """Reject contradictory public shipping settings at every write/runtime boundary."""

@@ -22,11 +22,25 @@ class SafetyPolicyResponse(BaseModel):
 
 
 class SafetyRuleObservationStats(BaseModel):
+    total_count: int
+    success_count: int
+    failed_count: int
+    success_rate: float | None = None
+    # Compatibility names retained for existing clients.
     evaluated_count: int
     pass_count: int
     violation_count: int
     skipped_count: int
     pass_rate: float | None = None
+
+
+class SafetyRuleObservationSummary(BaseModel):
+    rule_code: str
+    stats: SafetyRuleObservationStats
+
+
+class SafetyPolicyObservabilityResponse(BaseModel):
+    rules: list[SafetyRuleObservationSummary]
 
 
 class SafetyRuleObservationItem(BaseModel):
@@ -36,10 +50,14 @@ class SafetyRuleObservationItem(BaseModel):
     debug_session_id: str | None = None
     model: str
     safety_policy_version: int | None = None
+    attempt: int | None = None
     status: str
     consultation: str | None = None
     candidate_answer: str | None = None
     failure_fragment: str | None = None
+    check_object: str | None = None
+    failure_reason: str | None = None
+    validation_code: str | None = None
     error_code: str | None = None
     created_at: datetime
 

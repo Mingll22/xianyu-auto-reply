@@ -354,6 +354,47 @@ def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() ->
     assert all(step["title"] != "Run 失败" for step in steps)
 
 
+def test_persisted_projector_reconciles_missing_policy_rule_for_run_433_shape() -> None:
+    def event(sequence, event_type, status, summary, error_code=None):
+        return SimpleNamespace(
+            id=sequence,
+            run_id=433,
+            sequence=sequence,
+            event_type=event_type,
+            phase="output_validation",
+            status=status,
+            safe_summary_json=summary,
+            started_at=NOW,
+            completed_at=NOW,
+            latency_ms=12,
+            error_code=error_code,
+        )
+
+    all_pass = [
+        {"code": "policy_grounded_service_claims", "name": "服务承诺必须有策略依据", "status": "PASS"},
+        {"code": "reply_total_length", "name": "限制单次回复总字符数", "status": "PASS"},
+    ]
+    steps = build_persisted_execution_steps([
+        event(22, "output_validation_started", "running", {"attempt": 1}),
+        event(23, "output_validation_failed", "failed", {
+            "attempt": 1,
+            "validation_code": "CHAT_REPLY_MISSING_POLICY_FACT",
+            "failure_evidence": "买家明确询问的公开销售政策",
+            "validation_checks": all_pass,
+        }, error_code="output_validation_failed"),
+    ], _safe_error)
+
+    failed = [
+        check for check in steps[0]["detail"]["validation_checks"]
+        if check["status"] == "FAIL"
+    ]
+    assert [check["code"] for check in failed] == ["policy_grounded_service_claims"]
+    assert failed[0]["error_code"] == "CHAT_REPLY_MISSING_POLICY_FACT"
+    assert steps[0]["detail"]["validation_reason"] == (
+        "候选回复没有完整回答买家明确询问的公开销售政策；检查对象：买家明确询问的公开销售政策"
+    )
+
+
 def test_environment_and_context_steps_keep_safe_trace_essentials() -> None:
     def event(sequence, event_type, summary):
         return SimpleNamespace(

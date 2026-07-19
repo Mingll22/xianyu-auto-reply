@@ -9,6 +9,7 @@ from common.agent.product_tools import (
     safe_historical_debug_message_content,
     safe_historical_product_projection,
 )
+from common.agent.policies import reconcile_safety_validation_checks, safety_validation_reason
 
 
 _PHASE_TITLES = {
@@ -157,6 +158,20 @@ class AgentExecutionTraceProjector:
         event_type = str(_value(event, "event_type") or "run_failed")
         phase = _value(event, "phase") or _value(start, "phase")
         kind = self._kind(event_type)
+        if kind == "output_validation":
+            reconciled_checks = reconcile_safety_validation_checks(
+                summary.get("validation_checks") or summary.get("validation_rules"),
+                validation_code=summary.get("validation_code"),
+                failure_fragment=summary.get("failure_fragment"),
+                failure_evidence=summary.get("failure_evidence"),
+            )
+            if reconciled_checks:
+                summary["validation_checks"] = reconciled_checks
+                summary["validation_rules"] = reconciled_checks
+            summary["validation_reason"] = safety_validation_reason(
+                summary.get("validation_code"),
+                check_object=summary.get("failure_evidence"),
+            )
         error = self.safe_error(_value(event, "error_code")) if _value(event, "error_code") else None
         start_sequence = _value(start, "sequence")
         end_sequence = _value(event, "sequence")
@@ -179,7 +194,11 @@ class AgentExecutionTraceProjector:
             "attempt": summary.get("attempt"), "provider": summary.get("provider_name"),
             "model": summary.get("model"), "tool_name": summary.get("tool_name"), "error": error,
         })
-        text = (error or {}).get("safe_detail")
+        text = (
+            summary.get("validation_reason")
+            if kind == "output_validation" and status == "failed" and summary.get("validation_reason")
+            else (error or {}).get("safe_detail")
+        )
         if not text:
             if event_type == "request_received":
                 question = str(summary.get("user_message") or "")

@@ -585,7 +585,7 @@ function FailureOverview({
           {errorCode ? `失败 · ${errorCode}` : "本步骤执行失败"}
         </h3>
         <p className="mt-1 text-sm leading-6 text-rose-900/80 dark:text-rose-100/80">
-          {error?.safe_detail || step.summary || "服务端已记录失败终态，请查看下方安全证据。"}
+          {detail.validation_reason || error?.safe_detail || step.summary || "服务端已记录失败终态，请查看下方安全证据。"}
         </p>
       </div>
 
@@ -612,6 +612,7 @@ function FailureOverview({
 
       <div className="mt-4">
         <Rows values={[
+          ["具体原因", detail.validation_reason],
           ["失败证据", detail.failure_evidence],
           ["失败片段", detail.failure_fragment],
           ["是否允许自动修正", yn(detail.allow_correction)],
@@ -913,6 +914,7 @@ function ValidationDetail({ detail, candidateAlreadyShown = false }: { detail: D
           />
           <div className="mt-3"><Rows values={[
             ["校验错误码", detail.validation_code],
+            ["具体原因", detail.validation_reason],
             ["失败片段", detail.failure_fragment],
             ["检查对象", detail.failure_evidence],
             ["允许自动修正", yn(detail.allow_correction)],
