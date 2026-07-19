@@ -785,6 +785,28 @@ def _reap_adopted_process_group(process_group_id: int, timeout: float = 2.0) -> 
         time.sleep(0.02)
 
 
+def _publish_isolated_worker_result(
+    result_queue,
+    process_report_queue,
+    payload: tuple[str, Any, Dict[int, int]],
+) -> None:
+    """Flush the result, then bypass third-party interpreter-exit hooks.
+
+    DrissionPage can leave daemon threads alive after ``Chromium.quit()``.
+    Normal interpreter shutdown gives those threads a window to relaunch Chrome
+    after success was already reported.  Browser descendants have been stopped
+    and waited before this point, so POSIX workers flush both queues and exit
+    without running those third-party hooks.
+    """
+    result_queue.put(payload)
+    result_queue.close()
+    result_queue.join_thread()
+    process_report_queue.close()
+    process_report_queue.join_thread()
+    if os.name == "posix":
+        os._exit(0)
+
+
 def _isolated_browser_process_entry(
     result_queue,
     process_report_queue,
@@ -825,12 +847,18 @@ def _isolated_browser_process_entry(
         # Do not marshal traceback text: browser libraries can include URLs or
         # headers in exceptions.  The parent only needs a stable failure kind.
         _shutdown_and_reap_worker_descendants()
-        result_queue.put(
-            ("error", type(exc).__name__, dict(_registered_browser_processes))
+        _publish_isolated_worker_result(
+            result_queue,
+            process_report_queue,
+            ("error", type(exc).__name__, dict(_registered_browser_processes)),
         )
     else:
         _shutdown_and_reap_worker_descendants()
-        result_queue.put(("ok", result, dict(_registered_browser_processes)))
+        _publish_isolated_worker_result(
+            result_queue,
+            process_report_queue,
+            ("ok", result, dict(_registered_browser_processes)),
+        )
 
 
 def _drain_browser_process_reports(process_report_queue) -> Dict[int, int]:
