@@ -14,7 +14,7 @@
 - 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
-- `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
+- `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，并将本次卖家回复前、上一条卖家消息后的最多 5 条连续买家咨询合并为同一学习上下文；没有买家上下文的卖家消息不进入样本。Extractor 返回的证据 ID 必须属于本次 owner-scoped 样本，候选以忽略标点、空白、大小写和 scope 展示差异的稳定键去重，并兼容迁移旧键；重复候选合并真实证据 ID、支持数和置信度。候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
 - IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip。操作成功、失败和暂态刷新提示统一进入页面顶部的悬浮横幅并自动关闭，不占用内容布局；需要持续阅读的业务状态和审计证据仍显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
@@ -62,7 +62,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 新 Debug Event 受控保存各 Step 专属的数据流快照：运行环境加载完整展示当前业务 Prompt、公开销售政策和实际选中的回复策略内容；模型步骤保存安全消息与解析输出，工具步骤保存稳定工具名及映射后参数/结果，校验步骤保存候选回复和逐条证据。平台安全 Prompt 仍只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
 - Agent 商品配置已拆为模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略六个独立页面；Agent 概览同时展示咨询任务、模型调用、工具调用的 1d/7d/30d 数据库聚合健康矩阵。
-- 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
+- 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；主搜索只在提交或回车后请求，输入过程不逐字调用商品源。分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
 - 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
 - Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v3` 注册表提供系统硬规则和可配置质量规则；名称、范围、描述、示例、稳定 code 和执行路径由系统注册表固定，owner 只可配置启用状态、处理级别、阈值与硬规则补充指令。硬规则的系统必需指令不可修改，管理员补充指令必须通过弱化检测；普通规则按启用状态和阈值生成指令。`AgentUserConfigResolver` 将最小固定平台 Prompt、全部启用规则的动态 Prompt、静态业务 Prompt 按固定优先级组合为 Runtime 唯一有效系统指令，Validator/Reply Group/修正次数读取同一规范化规则。回复策略页完整只读展示固定层与动态层；旧业务 Prompt 的重复安全语句告警必须返回稳定 code、中文规则名和精确命中文字供 UI 高亮，精确匹配旧官方模板时自动迁移到去重模板，自定义内容不自动改写。输出校验错误码到稳定规则 code 的归属由同一注册表模块集中维护，新 Event 直接保存正确的逐规则结果；历史 Event 若已保存具体 `validation_code` 但旧规则结果误记为 PASS，读取时只做可证明的安全纠偏投影，不改写不可变事件。管理页逐规则展示总次数、失败次数和成功率，详情可按成功或失败回查具体买家咨询、LLM 候选回复、中文失败原因、稳定校验码与对应 Debug Run。Run 保存 version/hash，输出校验事件保存逐条 PASS/FAIL/SKIPPED 安全证据；硬规则不能关闭。
@@ -78,6 +78,8 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”；Canonical 会话只读增量同步、Context 去重/滚动摘要、真实会话导入和人工策略审核链已接入开发数据库与管理 UI。2026-07-17 验收已确认连续调度同步幂等、文本完全相等且 ±10 秒的自动回复归因契约、三个本地 Debug Session 的多轮咨询/商品工具/价格与注入边界，以及一条经双重会话身份确认的人工发送样本回写；补充验收 Run #379/#382 已确认价格意图召回议价策略 v4，后者真实调用 `pricing.propose_quote` 并在无公开金额的 `manual_review` 决策下输出策略化不降价回复。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；生产配置与当前验收数据库中的自动发送均保持关闭。
 
 2026-07-18 追加验收使用三个连续新 Session（`bc9cdde5-b17d-4401-a1d4-3584bf64b693`、`9cace9f7-b411-4d28-9a56-cee3230fe7fc`、`f113ea68-6d6c-4707-8c06-ccf1bd0d5725`），各完成两轮真实买家式咨询；Run #417–#422 均为 `generated`，覆盖商品搜索、库存、公开销售政策、两件商品按批发总成本报价及还价链路。在线聊天随后经会话标题、聊天记录和用户二次确认完成目标联系人双重核验，并仅向该会话发送一条已授权的人工测试消息；接口返回成功且页面显示已发送，未触发 Agent 自动回复或其他会话发送。
+
+2026-07-19 上线前验收完成后端 343 项单元测试、9 项额外 MySQL 集成测试、库存采集站 67 项测试、隔离 WebSocket 26 项测试、主前端 91 项测试及两套前端 lint/build/audit；两套前端依赖收敛到兼容实际 Node 18 容器的安全版本，audit 均为 0。Browser 逐路由复核管理功能，并以真实 Product Source 验证健康、1176 条分类树商品、详情与搜索；主搜索逐字请求问题已修复。隔离 Debug Run #435 使用真实 Provider 回答公开退货政策，结果为 `generated`，保存 11 个安全 Execution Events，未创建 Draft、Tool Call 或发送记录。验收全程未启用草稿、自动发送或真实发送。
 
 ## 6. 关键工程约束
 
