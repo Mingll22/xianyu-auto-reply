@@ -73,6 +73,7 @@ services:
 
   websocket:
     image: xianyu-auto-reply-websocket:latest
+    init: true
     build:
       context: .
       dockerfile: websocket/Dockerfile

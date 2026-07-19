@@ -85,6 +85,61 @@ class SolveCaptchaRequest(BaseModel):
     device_id: str = ""           # 可选：设备 ID，配合 cookies 重新请求 token 接口使用
 
 
+def _run_remote_captcha_solve_worker(
+    account_id: str,
+    url: str,
+    browser_timeout: int,
+    existing_cookies_str: str,
+    device_id: str,
+    weight_class: str,
+):
+    """Serializable child-process entry for ``/captcha/solve``.
+
+    The URL refresh callback intentionally gets constructed inside the spawned
+    worker.  Only scalar request data crosses the process boundary, while an
+    expired challenge can still be refreshed with the caller-provided cookie
+    snapshot instead of dropping the existing retry semantics.
+    """
+    from app.services.captcha.slider_stealth import (
+        CAPTCHA_NOT_REQUIRED,
+        run_slider_verification_with_fallback,
+    )
+
+    url_provider = None
+    if existing_cookies_str:
+        from common.services.captcha.token_refetch import request_fresh_captcha_url
+        from common.utils.xianyu_utils import trans_cookies
+
+        try:
+            cookies_dict = trans_cookies(existing_cookies_str)
+        except Exception:
+            cookies_dict = {}
+
+        def _remote_url_provider():
+            result = request_fresh_captcha_url(
+                account_id,
+                cookies_dict,
+                existing_cookies_str,
+                device_id,
+            )
+            if result.get("token_ok"):
+                return CAPTCHA_NOT_REQUIRED
+            return result.get("fresh_url")
+
+        url_provider = _remote_url_provider
+
+    return run_slider_verification_with_fallback(
+        account_id,
+        url,
+        True,
+        False,
+        browser_timeout,
+        existing_cookies_str,
+        url_provider,
+        weight_class=weight_class,
+    )
+
+
 @router.post("/logs/retention")
 async def refresh_log_retention(request: LogRetentionRequest):
     """实时刷新日志保留天数"""
@@ -383,8 +438,10 @@ async def solve_captcha(request: SolveCaptchaRequest):
             logger.error(f"【过滑块接口】更新风控日志失败: {ue}")
 
     try:
-        from app.services.captcha.slider_stealth import run_slider_verification_with_fallback
-        from common.services.captcha.concurrency import run_browser_task
+        from common.services.captcha.concurrency import (
+            BrowserTaskTimeoutError,
+            run_isolated_browser_task,
+        )
 
         # 若调用方传入了账号 Cookie（开启了"传递Cookie"开关）：
         #   - 把 Cookie 作为 existing_cookies_str 提供给兜底引擎注入；
@@ -393,36 +450,56 @@ async def solve_captcha(request: SolveCaptchaRequest):
         # 未传 Cookie 时保持原模式B：链接过期或失败直接判失败（cookies="" / url_provider=None）。
         existing_cookies_str = (request.cookies or "").strip()
         device_id = (request.device_id or "").strip()
-        url_provider = None
         if existing_cookies_str:
-            from common.services.captcha.token_refetch import request_fresh_captcha_url
-            from app.services.captcha.slider_stealth import CAPTCHA_NOT_REQUIRED
-            from common.utils.xianyu_utils import trans_cookies
-
-            try:
-                _cookies_dict = trans_cookies(existing_cookies_str)
-            except Exception:
-                _cookies_dict = {}
-
-            def _remote_url_provider():
-                """凭传入的 Cookie 重新请求 token 接口，拿到新鲜验证链接（远程端链接过期兜底）。"""
-                res = request_fresh_captcha_url(safe_id, _cookies_dict, existing_cookies_str, device_id)
-                if res.get("token_ok"):
-                    # 风控已解除、无需滑块：返回哨兵，让上层提前结束滑块流程
-                    return CAPTCHA_NOT_REQUIRED
-                return res.get("fresh_url")
-
-            url_provider = _remote_url_provider
             logger.info(f"【过滑块接口】account_id={safe_id} 已携带 Cookie，启用链接过期自动重取")
 
         # 远程过滑块接口：real_mouse 排队时按远程权重放行。
         # 远程内部再分两级严格优先——没传 Cookie 的（"remote"）优先于传了 Cookie 的（"remote_cookie"）。
         remote_weight_class = "remote_cookie" if existing_cookies_str else "remote"
-        success, cookies, engine = await run_browser_task(
-            run_slider_verification_with_fallback,
-            safe_id, url, True, False, timeout, existing_cookies_str, url_provider,
-            weight_class=remote_weight_class,
-        )
+        # browser_timeout 是 Playwright 单引擎预算；总预算继续覆盖实际配置的
+        # DrissionPage 兜底以及浏览器启动/同线程清理。外层监督器负责硬超时、
+        # 请求取消和完整进程树回收，不能再退回不可取消线程池。
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        fallback_budget = 0
+        if settings.captcha_drissionpage_fallback_enabled:
+            fallback_budget = max(0, int(settings.captcha_drissionpage_timeout))
+        task_timeout = float(timeout + fallback_budget + 20)
+        try:
+            success, cookies, engine = await run_isolated_browser_task(
+                _run_remote_captcha_solve_worker,
+                safe_id,
+                url,
+                timeout,
+                existing_cookies_str,
+                device_id,
+                remote_weight_class,
+                timeout=task_timeout,
+                account_id=safe_id,
+            )
+        except BrowserTaskTimeoutError:
+            duration = _time.time() - start_ts
+            logger.error(
+                f"【过滑块接口】account_id={safe_id} 浏览器任务总超时（{task_timeout:.0f}秒）"
+            )
+            _update_log(
+                "timed_out",
+                f"远程过滑块总超时，任务及浏览器进程树已回收，耗时: {duration:.2f}秒",
+            )
+            return {
+                "success": False,
+                "code": 504,
+                "message": "过滑块执行超时",
+                "data": None,
+            }
+        except asyncio.CancelledError:
+            duration = _time.time() - start_ts
+            _update_log(
+                "cancelled",
+                f"远程过滑块请求已取消，任务及浏览器进程树已回收，耗时: {duration:.2f}秒",
+            )
+            raise
     except Exception as e:
         logger.error(f"【过滑块接口】account_id={safe_id} 执行异常: {e}")
         _update_log("error", f"过滑块执行异常，耗时: {_time.time() - start_ts:.2f}秒", error=str(e))
