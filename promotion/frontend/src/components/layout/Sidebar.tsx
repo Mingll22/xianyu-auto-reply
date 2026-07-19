@@ -9,7 +9,7 @@
  * 5. 响应式设计
  */
 import { useNavigate, useLocation } from 'react-router-dom'
-import { Menu, X, Moon, Sun, ChevronLeft, ChevronDown } from 'lucide-react'
+import { X, Moon, Sun, ChevronLeft, ChevronDown } from 'lucide-react'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
 import { mainNavItems, adminNavItems, type NavItem } from '@/config/navigation'

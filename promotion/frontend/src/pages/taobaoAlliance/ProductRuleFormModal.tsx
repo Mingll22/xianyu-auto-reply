@@ -127,8 +127,8 @@ export function ProductRuleFormModal({ rule, onClose, onSaved }: Props) {
         const res = await listXYAccounts()
         if (res.success && res.data) {
           setAccounts(res.data)
-          if (!rule?.account_id && !accountId && res.data.length > 0) {
-            setAccountId(res.data[0].account_id)
+          if (!rule?.account_id && res.data.length > 0) {
+            setAccountId((current) => current || res.data![0].account_id)
           }
         } else {
           addToast({ type: 'error', message: res.message || '加载闲鱼账号失败' })
@@ -139,7 +139,7 @@ export function ProductRuleFormModal({ rule, onClose, onSaved }: Props) {
         setLoadingAccounts(false)
       }
     }
-    fetchAccounts()
+    void fetchAccounts()
   }, [addToast, rule?.account_id])
 
   /** 获取类目名称 */

@@ -43,8 +43,8 @@ export function PublishRuleFormModal({ rule, onClose, onSaved }: Props) {
         if (res.success && res.data) {
           setAccounts(res.data)
           // 如果没有预选账号且有可用账号，默认选第一个
-          if (!accountId && res.data.length > 0) {
-            setAccountId(res.data[0].account_id)
+          if (res.data.length > 0) {
+            setAccountId((current) => current || res.data![0].account_id)
           }
         } else {
           addToast({ type: 'error', message: res.message || '加载闲鱼账号失败' })
@@ -55,8 +55,8 @@ export function PublishRuleFormModal({ rule, onClose, onSaved }: Props) {
         setLoadingAccounts(false)
       }
     }
-    fetchAccounts()
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+    void fetchAccounts()
+  }, [addToast])
 
   /** 保存 */
   const handleSave = async () => {

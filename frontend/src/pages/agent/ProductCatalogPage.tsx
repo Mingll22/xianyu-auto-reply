@@ -73,6 +73,9 @@ export function ProductCatalogPage() {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [categoryQuery, setCategoryQuery] = useState("");
+  const [productQuery, setProductQuery] = useState(
+    () => searchParams.get("q") || "",
+  );
   const [categoryCollapsed, setCategoryCollapsed] = useState(false);
   const [expandedCategories,setExpandedCategories]=useState<Set<string>>(()=>new Set());
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -147,6 +150,9 @@ export function ProductCatalogPage() {
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    setProductQuery(String(filters.q || ""));
+  }, [filters.q]);
   useEffect(() => {
     const refresh = () => {
       if (!document.hidden) void load();
@@ -289,7 +295,14 @@ export function ProductCatalogPage() {
         )}
         <div className="flex min-h-0 min-w-0 flex-col">
           <AgentSectionCard className="shrink-0 rounded-b-none border-b-0 p-3">
-            <div className="flex flex-nowrap items-center gap-2 overflow-x-auto pb-1">
+            <form
+              className="flex flex-nowrap items-center gap-2 overflow-x-auto pb-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (productQuery === String(filters.q || "")) void load();
+                else update({ q: productQuery });
+              }}
+            >
               {categoryCollapsed && <button type="button" className="inline-flex h-10 shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800" onClick={()=>setCategoryCollapsed(false)} aria-label="展开分类树" aria-expanded="false"><PanelLeftOpen size={15}/>商品分类</button>}
               <div className="relative min-w-[360px] flex-1">
                 <Search
@@ -301,15 +314,14 @@ export function ProductCatalogPage() {
                   name="q"
                   aria-label="搜索商品"
                   className={`${agentFieldClass} mt-0 pl-9`}
-                  value={String(filters.q || "")}
-                  onChange={(event) => update({ q: event.target.value })}
+                  value={productQuery}
+                  onChange={(event) => setProductQuery(event.target.value)}
                   placeholder="搜索商品标题、品牌或型号"
                 />
               </div>
               <button
-                type="button"
+                type="submit"
                 className={agentPrimaryButtonClass}
-                onClick={() => void load()}
               >
                 <Search size={15} />
                 搜索
@@ -339,7 +351,7 @@ export function ProductCatalogPage() {
                 高级筛选
                 <ChevronDown size={13} />
               </button>
-            </div>
+            </form>
             {quickBrands.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                 <span className="text-slate-500">品牌</span>

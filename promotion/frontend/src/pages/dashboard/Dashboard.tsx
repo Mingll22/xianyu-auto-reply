@@ -6,7 +6,7 @@
  * 2. 管理员额外显示用户数
  * 3. 加载遮罩
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Users, UserCheck, UserX, UserPlus } from 'lucide-react'
 import { getDashboardStats } from '@/api/dashboard'
 import { useAuthStore } from '@/store/authStore'
@@ -21,11 +21,7 @@ export function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [loading, setLoading] = useState(true)
 
-  useEffect(() => {
-    loadStats()
-  }, [])
-
-  const loadStats = async () => {
+  const loadStats = useCallback(async () => {
     setLoading(true)
     try {
       const res = await getDashboardStats()
@@ -39,7 +35,11 @@ export function Dashboard() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [addToast])
+
+  useEffect(() => {
+    void loadStats()
+  }, [loadStats])
 
   if (loading) return <PageLoading />
 
