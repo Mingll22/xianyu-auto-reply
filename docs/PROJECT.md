@@ -2,15 +2,15 @@
 
 ## 1. 项目定位
 
-闲鱼运营后台，提供管理前端、平台业务服务和按用户隔离的 Agent 草稿能力。
+闲鱼运营后台，提供管理前端、平台业务服务，以及按用户隔离的 Agent 草稿、受控自动发送和商品销售能力。
 
 ## 2. 当前架构
 
 - `frontend/` 为 Vite/React 管理界面；`backend-web/` 提供 FastAPI 管理 API。
 - `common/` 承载共享模型、Agent Runtime、配置 Resolver 和商品服务 adapter。
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
-- 用户级 `AgentProductSource` 经 `ProductSourceRouter` 选择唯一 active source，并幂等映射为受管理的数据源工具组；HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
-- 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 的 active Product Source 使用 Compose 内地址，并以真实健康探针验证。
+- 用户级 `AgentProductSource` 经 `ProductSourceRouter` 聚合当前 owner 全部已启用数据源，并幂等映射为受管理的数据源工具组；跨源商品与分类使用稳定 source-scoped ID，旧 `active_product_source_id` 只作为排序提示。HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
+- 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
 - `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
@@ -25,17 +25,17 @@
 
 Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填买家式问题而不自动提交；Agent 输出为手机客服风格的自然中文纯文本，不暴露调试、模型、工具、接口或内部错误语义，不承诺未经证实的库存、价格、包邮、退货和售后事实。
 
-当前用户已通过正常管理 API/UI 接入本机开发环境的真实库存商品服务，并将三个 `product.*` 工具授权给真实 DeepSeek Debug Runtime。开发例外允许 `host.docker.internal:18080` 与 Compose 内 `inventory-reverse:18080` 两个精确 host:port；production 继续 fail-closed。原生商品查询页与 Agent 工具共用 active Product Source、Router、Mapping Adapter 和安全 DTO。
+当前用户已通过正常管理 API/UI 接入本机开发环境的真实库存商品服务，并将三个 `product.*` 工具授权给真实 DeepSeek Debug Runtime。开发例外允许 `host.docker.internal:18080` 与 Compose 内 `inventory-reverse:18080` 两个精确 host:port；production 继续 fail-closed。原生商品查询页与 Agent 工具共用全部已启用 Product Source、Router、Mapping Adapter 和安全 DTO。
 
-非目标包括自动启用 Product Intelligence 和自动回复。真实闲鱼消息只能经用户显式确认的 Draft 发送路径提交；不支持自动发送或绕过人工确认。
+非目标包括自动替 owner 开启 Agent、商品源或自动发送，以及绕过报价、草稿状态、幂等或发送结果审计。owner 可显式启用“收到消息生成草稿”和“自动发送”；两条路径复用同一 Draft/Quote Guard，配置缺失、校验失败、部分发送或内部服务不可用时均回退为待确认或未知状态。
 
 ## 4. 已实现能力
 
 - Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
-- Product Source Manager 允许当前用户创建、测试、启停和激活 HTTP 商品源；输入/输出映射按导入接口的原始 Schema 路径、类型和核心能力最低要求由服务端复验，不再依赖消费者侧固定字段表，认证只使用部署拥有的 opaque credential reference。
+- Product Source Manager 允许当前用户创建、测试、启动和停用 HTTP 商品源；全部已启用源均可被 Agent 访问，不再要求“设为当前”。输入/输出映射按导入接口的原始 Schema 路径、类型和核心能力最低要求由服务端复验，不再依赖消费者侧固定字段表，认证只使用部署拥有的 opaque credential reference。
 - 工具定义详情将原始请求和响应 Schema、字段说明及技术映射合并为可折叠树；每个叶子字段是一行，显示原始路径、类型、必填、默认值、说明、示例与范围，并可独立编辑目标字段名和映射开关。owner-scoped 工具调试复用 `ProductToolRegistry` / `ProductSourceRouter`，输入与格式化输出上下排列。
 - Product Source Manager 支持受控 `openapi.json` 导入：仅解析 GET 元数据，管理员可为每个数据源选择不同数量的只读工具，并必须从已选工具中分别映射获取类别、搜索商品、商品详情三个互不重复的核心能力。三个核心能力保持稳定 `product.*` ID，其余已选接口保存为受管理的 `openapi.*` 工具；服务端不保存原始文档、凭据或任意代码。
-- Product Source Manager 使用固定高度的“数据源列表 → 详情区”布局；详情区统一提供数据源介绍、动态工具列表、设置和健康测试标签。工具列表标题、表头和表体为同级竖直区块，每个工具独立进入树形字段映射和 owner-scoped 调试，不再保留独立的“技术映射”页签或重复的数据源级验证流程。
+- Product Source Manager 使用固定高度的“数据源列表 → 详情区”布局；详情区统一提供数据源介绍、动态工具列表、设置和健康测试标签。工具列表标题、表头和表体为同级竖直区块，表格无外边距和圆角并贴合工具列表 Tab 的左右、下边界；每个工具独立进入树形字段映射和 owner-scoped 调试，不再保留独立的“技术映射”页签或重复的数据源级验证流程。启停按钮在请求期间禁用，并与实时状态相邻展示。
 - 现有 Product Source 幂等映射为一个数据源工具组、三个稳定 `product.*` 定义以及该数据源额外选择的受管理只读工具。OpenAPI 替换会同步重建本数据源工具集合和权限覆盖；Runtime 继续按 owner scope 动态解析，只允许服务端批准的 GET 工具类型，不允许浏览器提供执行代码、任意请求方法或秘密 Header。
 - 显式隔离 Debug Run 可使用当前用户凭据和已授权商品工具，保存 Context hash/snapshot metadata 与真实 Execution Events；Debug 不创建 Draft 或发送。旧 Run 无事件时仍使用只读 legacy projection。
 - Debug Runtime 可在 `enabled=false` 下由管理员显式运行，并保持 `trigger_mode=manual`；每次请求使用稳定 request ID、会话短锁和持久化 Run。Run 保存 client submitted、server received、processing started、completed 四个时间点及经时钟偏差校验的客户端到服务端、排队、处理和总耗时；Provider 调用保存输入、输出、缓存和总 Token，reload 后可恢复。
@@ -43,6 +43,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Debug Session 可选关联当前 owner 的真实闲鱼商品，支持标题或 item ID 搜索；Session 更换关联后，历史 Run 仍使用创建时保存的安全商品快照，不创建真实 Buyer、不调用闲鱼接口。
 - Debug Session 可选导入当前 owner 的 Canonical 真实会话作为只读上下文源；Run 合并去重远端历史、Debug 本地多轮历史和当前买家输入，并保存会话来源、关联商品及历史水位的安全快照。这条链路仍不创建 Draft、不调用闲鱼接口或进入发送路径。
 - Debug 请求在进入 Runtime 前先持久化买家消息；同一会话未被 Run 认领的连续消息在启动时合并为一个 user turn，Run 进行中新增消息会在后续 Provider 调用前再次吸收，未赶上当前调用的消息保留为下一 Run 的首个 user turn，不丢消息也不覆盖历史。
+- 在线聊天在最新一条有效消息来自买家且不超过 24 小时时，将最后一条卖家消息后的最多 20 条买家文本作为同一 Run 的候选尾部；Runtime 只领取该尾部与本 Run 开始后新到达的消息，避免把更早的未处理记录误并入。客户订单与“快捷短语 / Agent 草稿”在右栏平分高度，草稿区底部直接提供全局“启用草稿”“自动发送”和“确认发送”控制。
 - 统一安全错误投影区分 Provider、Product Source、Pricing 与 Validation 故障，前端只展示安全说明和处置建议，不返回 traceback、完整 Prompt、reasoning_content、Provider 原始响应或商品 raw response。
 - development/test 可初始化当前用户隔离的轻量 Debug Fixture，覆盖安全商品成功、timeout、schema-invalid 和 upstream-500 场景；production 服务端硬拒绝，清理只恢复该用户先前的 source/tool 设置。
 - Agent 配置、商品源、Pricing、状态/日志和 Debug 子页统一采用全宽管理布局；Debug 使用三栏独立滚动的桌面工作台。
@@ -52,9 +53,9 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - `common/services/product_source_router.py` 的受保护价格映射只允许 `recprice`、`costprice`、`dprecprice`、`preprice`；`preprice` 可经格式化后进入当前 owner 的管理员商品目录，其余实际值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径。Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
 - `common/agent/pricing.py` 是 `cost_markup_v1`、硬底价、阶段报价、Quote 状态与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和公开 reason code。批发单价先按本次购买数量汇总成本，再计算阶段利润与单次运费；多个有效正成本候选使用 `max_positive`，旧 gross-margin 配置必须显式升级且默认不启用。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
-- Draft 确认发送使用持久化尝试记录、版本化 idempotency family 和三态结果（已确认成功、已确认失败、未知）；未知发送禁止普通重试，只能由管理员完成审计式确认。development/test 的在线聊天 fixture 按 platform user 隔离并走本地 mock adapter，production 硬拒绝该 fixture 路径。
+- Draft 确认发送与显式启用的自动发送使用同一持久化尝试记录、版本化 idempotency family 和三态结果（已确认成功、已确认失败、未知）；全角分号回复按顺序拆为最多三条发送，发生部分成功时进入未知状态。未知发送禁止普通重试，只能由管理员完成审计式确认。development/test 的在线聊天 fixture 按 platform user 隔离并走本地 mock adapter，production 硬拒绝该 fixture 路径。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
-- `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。
+- `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；若终态失败 Run 只有未闭合的 started Event，读取投影必须保留原始序列并明确标记为由 Run 失败事实补全的失败终态，禁止继续显示为“运行中”。`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。步骤详情优先展示安全输出与失败证据，再展示完整输入装配链；可恢复候选必须置顶，不可恢复正文必须明确说明未持久化，禁止用 Prompt、日志或推测内容替代。运行环境和模型输入额外保存 `BASE / CUSTOM / POLICY / SALES` 四层安全编排投影：`BASE` 只保存版本/hash，其他层仅保存管理员本就可见的安全内容；完整系统 Prompt、reasoning 和原始响应仍禁止持久化。上下文步骤可回看本 Run 实际封装的安全消息窗口及来源；新 Event 直接使用消息安全白名单正文，旧 Event 仅可在读取时通过同 owner/session 的 `role + content_hash` 精确匹配历史消息恢复正文，不改写不可变 Event，无法匹配时必须显式显示正文不可恢复。工具步骤分开呈现服务端批准的输入与可 grounding 的安全输出。
 - 同一 Provider Response 中并行执行的工具调用保存一个 parent operation 与多个 child calls，Timeline 合并为一个工具调用 Step，并保留每个子调用的 stable tool name、tool call ID、安全输入/输出、状态和耗时；顺序调用保持独立 Step。
 - Provider 输出状态明确区分 `CALL_TOOL`、`CONTINUE`、`ANSWER`、`CORRECT_ANSWER`。完整 `ANSWER` 直接进入安全校验，不再额外调用 final generation；只有工具结果评估没有用户可见正文时才执行独立回答生成，校验修正继续作为独立模型调用。
 - 新 Debug Event 受控保存各 Step 专属的数据流快照：运行环境加载完整展示当前业务 Prompt、公开销售政策和实际选中的回复策略内容；模型步骤保存安全消息与解析输出，工具步骤保存稳定工具名及映射后参数/结果，校验步骤保存候选回复和逐条证据。平台安全 Prompt 仍只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
@@ -62,10 +63,10 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Agent 商品配置已拆为模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略六个独立页面；Agent 概览同时展示咨询任务、模型调用、工具调用的 1d/7d/30d 数据库聚合健康矩阵。
 - 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
-- 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；公开政策进入 Runtime 策略快照，卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本。
+- 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
 - Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v3` 注册表提供系统硬规则和可配置质量规则；名称、范围、描述、示例、稳定 code 和执行路径由系统注册表固定，owner 只可配置启用状态、处理级别、阈值与硬规则补充指令。硬规则的系统必需指令不可修改，管理员补充指令必须通过弱化检测；普通规则按启用状态和阈值生成指令。`AgentUserConfigResolver` 将最小固定平台 Prompt、全部启用规则的动态 Prompt、静态业务 Prompt 按固定优先级组合为 Runtime 唯一有效系统指令，Validator/Reply Group/修正次数读取同一规范化规则。回复策略页完整只读展示固定层与动态层；旧业务 Prompt 的重复安全语句告警必须返回稳定 code、中文规则名和精确命中文字供 UI 高亮，精确匹配旧官方模板时自动迁移到去重模板，自定义内容不自动改写。管理页在列表与详情均展示稳定 code，并通过左侧详情抽屉展示规则定义、规则生效方式、Prompt 注入与 owner-scoped 命中统计，可回查买家咨询、LLM 候选回复与对应 Debug Run。Run 保存 version/hash，输出校验事件保存逐条 PASS/FAIL/SKIPPED 安全证据；硬规则不能关闭。
 - 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～3 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
-- 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多三条客服气泡，仍须人工审核且不会自行发送。
+- 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多三条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
 - Canonical Conversation Store 使用 `(platform_user_id, account_id, platform_conversation_id, remote_identity_key)` 幂等保存远端消息；有平台消息 ID 时直接作为身份，没有稳定 ID 时使用发送方、类型、毫秒时间和规范化内容 hash 的低置信 fallback。卖家远端历史没有本地证据时保持 `imported_unknown/external_unknown/probable_human`，不会进入人工策略样本。
 - ContextBuilder 只从 Canonical Message 加载摘要边界后的最近消息和至多三条相关历史，受消息数与 Token 预算双重限制；撤回消息和未发送 Draft 不进入上下文，已实际发送的 AI 消息保留来源进入上下文。ContextEnvelope 记录摘要边界、消息 ID、来源计数和所选策略版本，不保存完整 Prompt。
@@ -73,13 +74,13 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 5. 当前阶段与路线
 
-当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”；Canonical 会话只读增量同步、Context 去重/滚动摘要、真实会话导入和人工策略审核链已接入开发数据库与管理 UI。2026-07-17 验收已确认连续调度同步幂等、文本完全相等且 ±10 秒的自动回复归因契约、三个本地 Debug Session 的多轮咨询/商品工具/价格与注入边界，以及一条经双重会话身份确认的人工发送样本回写；补充验收 Run #379/#382 已确认价格意图召回议价策略 v4，后者真实调用 `pricing.propose_quote` 并在无公开金额的 `manual_review` 决策下输出策略化不降价回复。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；自动发送仍未启用。
+当前阶段仍为 7B。真实库存商品问答已达到“监督式用户问答：已就绪”；Canonical 会话只读增量同步、Context 去重/滚动摘要、真实会话导入和人工策略审核链已接入开发数据库与管理 UI。2026-07-17 验收已确认连续调度同步幂等、文本完全相等且 ±10 秒的自动回复归因契约、三个本地 Debug Session 的多轮咨询/商品工具/价格与注入边界，以及一条经双重会话身份确认的人工发送样本回写；补充验收 Run #379/#382 已确认价格意图召回议价策略 v4，后者真实调用 `pricing.propose_quote` 并在无公开金额的 `manual_review` 决策下输出策略化不降价回复。Debug 继续保持 `enabled=false`、`trigger_mode=manual`、不创建 Draft、不进入发送路径；生产配置与当前验收数据库中的自动发送均保持关闭。
 
 2026-07-18 追加验收使用三个连续新 Session（`bc9cdde5-b17d-4401-a1d4-3584bf64b693`、`9cace9f7-b411-4d28-9a56-cee3230fe7fc`、`f113ea68-6d6c-4707-8c06-ccf1bd0d5725`），各完成两轮真实买家式咨询；Run #417–#422 均为 `generated`，覆盖商品搜索、库存、公开销售政策、两件商品按批发总成本报价及还价链路。在线聊天随后经会话标题、聊天记录和用户二次确认完成目标联系人双重核验，并仅向该会话发送一条已授权的人工测试消息；接口返回成功且页面显示已发送，未触发 Agent 自动回复或其他会话发送。
 
 ## 6. 关键工程约束
 
-- `enabled=false`、`trigger_mode=manual`，Product Intelligence 不得由测试或实现自动保存/启用。
+- `enabled=false`、`trigger_mode=manual`、`auto_send_enabled=false` 是默认和验收基线；Product Intelligence、草稿触发与自动发送不得由测试或实现自动保存/启用。
 - 工具调用只使用当前用户 Resolver 的配置；`allowed_tools_json` 为 `NULL` 或 `[]` 都表示拒绝全部工具，只有显式列出稳定工具名才授权。管理员未来启用商品服务时，必须显式保存所需的 `product.*` 工具名。
 - DB Tool Call 只保存安全输入/输出摘要；不保存 raw response 或内部价格。
 - 上游异常正文、URL、堆栈和数据库细节不得进入 API/Debug。

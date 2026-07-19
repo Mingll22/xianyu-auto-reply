@@ -3,14 +3,14 @@
 ## 1. 项目定位与边界
 
 - 本仓库是闲鱼运营后台，包含 Agent 草稿、商品查询、管理前端与多项既有业务模块。
-- Agent 只生成草稿；发送、Draft、真实 Provider/商品服务调用均须由当前任务明确授权。
+- Agent 的草稿生成与自动发送均由 owner-scoped 全局配置控制且默认关闭；真实发送必须继续经过 Draft 状态机、Quote Guard、幂等和确定性结果审计，Debug 永不创建 Draft 或进入发送路径。
 - Product Intelligence 必须按平台用户解析配置，不能回退到进程环境或其他用户的 Base URL。
 
 ## 2. 架构约束
 
 - `common/agent/` 是 Agent Runtime、提示词和工具契约；`common/services/product_intelligence_service.py` 只做上游适配。
 - `common/agent/product_tools.py` 是 Provider Schema、Runtime dispatcher 和 Debug 安全投影的唯一商品工具定义；`AgentToolGroup` / `AgentToolDefinition` 只管理服务端批准的工具组、映射和权限，不得在消费者侧另建硬编码工具表。
-- `ProductSourceRouter` 是三个 `product.*` 工具访问用户选中商品源的唯一出口；现有 Product Source 必须幂等映射为受管理工具组，只允许服务端批准的只读工具类型，禁止通用 HTTP Tool、任意代码、任意 Header secret 或任意写请求。
+- `ProductSourceRouter` 是三个 `product.*` 工具访问当前用户全部已启用商品源的唯一出口；`active_product_source_id` 只保留为旧客户端的排序提示，不能作为访问或授权门槛。现有 Product Source 必须幂等映射为受管理工具组，只允许服务端批准的只读工具类型，禁止通用 HTTP Tool、任意代码、任意 Header secret 或任意写请求。
 - `services/inventory-reverse/` 是商品库存采集站的唯一代码维护位置；开发 Compose 使用 `inventory-reverse-data` / `inventory-reverse-exports` named volume 并对宿主开放 18080，禁止重新依赖、构建或挂载已退役的外部 `wang_shang_guan_jia_po` 仓库。
 - `ContextBuilder` 与 `xy_agent_execution_events` 共同提供可恢复的安全审计元数据；不得持久化完整 Prompt、reasoning_content、raw HTTP 或凭据。
 - `xy_canonical_conversations` / `xy_canonical_conversation_messages` 是在线会话历史、Agent Context 和人工策略提炼的统一消息事实；Agent Run、Draft、Send Attempt 只作为 provenance 关联，不得再作为第二条历史消息注入。远端事实与本地来源字段必须按字段权威合并，来源未知的卖家历史只能保持 `probable_human` / `external_unknown` 低置信度，不能自动升级为可信人工。
@@ -36,7 +36,7 @@
 - Agent 管理子页面统一使用全宽 `AgentPageShell`；Debug 工作台采用桌面三栏独立滚动布局，页面不得通过居中 `max-width` 或固定 Card 宽度浪费主内容区域。
 - Agent 管理页面专项以亮色主题验收；页面标题下不放默认说明小字，需要长期说明时使用可聚焦的 Help Tooltip，警告、错误和未就绪状态继续显式展示。
 - Agent 侧栏按“总览”“配置”“商品能力”“运行验证”分组；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为有真实内容的独立页面，旧 `/admin/agent/config` URL 只做兼容重定向。
-- 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户的 active Product Source、`ProductSourceRouter`、Mapping Adapter 与 owner scope；分类节点数量使用 `subtree_product_count`（当前节点及全部后代分类商品总数）；管理员列表可显示具体库存数量、单位和由受保护映射精确读取的 `preprice` 批发价格，但这些管理字段不得进入模型/Debug DTO；不得形成第二套字段语义、展示成本/最低卖价/利润/raw JSON 或直接嵌入外部库存页面。
+- 商品查询页以分类树和主搜索为主要交互，并与三个 `product.*` 工具复用当前用户全部已启用 Product Source、`ProductSourceRouter`、Mapping Adapter 与 owner scope；跨源分类与商品 ID 必须使用稳定 source-scoped ID 路由。分类节点数量使用 `subtree_product_count`（当前节点及全部后代分类商品总数）；管理员列表可显示具体库存数量、单位和由受保护映射精确读取的 `preprice` 批发价格，但这些管理字段不得进入模型/Debug DTO；不得形成第二套字段语义、展示成本/最低卖价/利润/raw JSON 或直接嵌入外部库存页面。
 - 销售策略中的公开运费、发货、售后和退货政策必须可编辑并进入版本化 Runtime 公开策略快照；卖家履约成本、利润率和硬底价仍只在服务端受保护边界内使用。
 - Debug Session 重命名和归档必须保持 owner scope；归档只改变可见状态，不删除 Run、Execution Event 或其他审计数据。可重试失败的重新运行必须创建新 Run、保存 `source_run_id` 并保留原 Run，禁止覆盖历史。
 - Debug Session 可选关联当前 owner 的闲鱼商品；Session 可更换关联，但每个 Run 必须保存当时的安全商品快照，商品下架或删除不能破坏历史审计。不得为 Debug 创建真实 Buyer、调用闲鱼接口或进入发送路径。
@@ -64,7 +64,7 @@
 - 价格源映射只允许固定受保护语义；`cost_price` 等内部值只能由 `PricingPolicyEngine` 使用，不能进入 Provider、普通 API、Tool Call、Execution Event、日志或 Debug。
 - 唯一可产生对外价格意图的工具是 `pricing.propose_quote`；所有公开报价必须绑定当前用户、会话、商品、数量、策略版本和商品源版本的有效 Quote。
 - `QuoteBoundOutputValidator` 与 Draft 生成/编辑/确认边界必须 fail-closed；Prompt 只提供行为辅助，不能替代服务端底价与金额校验。
-- 本阶段不执行真实闲鱼发送、不启用自动回复、不自动 Claim Legacy Credential；后续发送适配器必须复用现有 Quote Guard。
+- 测试与验收默认不执行真实闲鱼发送、不启用草稿或自动发送、不自动 Claim Legacy Credential；仅在当前任务明确授权具体目标和范围时才可使用发送路径，且必须复用现有 Quote Guard。
 - 商品事实必须由当前 Run 的商品工具证据 grounding；`V3`、`Pro`、`98` 等模糊型号不得无依据绑定品牌或系列，应优先澄清，或仅列出真实搜索候选并说明差异。
 - 自动报价只有在公开销售价语义和业务利润参数均已确认、Pricing Policy 启用并授权 `pricing.propose_quote` 后才可启用；否则只能回复“价格需要进一步确认”。
 - `cost_markup_v1` 只允许管理员选择 `recprice`、`costprice`、`dprecprice`、`preprice`，多个正值以 `max_positive` 聚合；旧 gross-margin 配置不得静默解释为成本加成。
