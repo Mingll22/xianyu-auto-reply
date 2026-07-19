@@ -429,33 +429,37 @@ class ProductSourceRouter:
         validate_source_mapping(source.parameter_mapping_json, source.response_mapping_json)
         return source
 
-    async def mapped_input_fields(self, stable_tool_name: str) -> frozenset[str]:
-        """Return the exact platform input contract honored by every routed source."""
-        from common.agent.product_tools import product_tool_platform_input_fields
+    async def field_contract(self, stable_tool_name: str):
+        """Return the exact input/output contract honored by every routed source."""
+        from common.agent.product_tools import ProductToolFieldContract, product_tool_field_contract
 
         sources = [self.source] if self.source is not None else await self.resolve_all()
-        mapped_by_source: list[frozenset[str]] = []
+        contracts = []
         capability = {
             "product.list_categories": "categories",
             "product.search_products": "search",
             "product.get_product_detail": "detail",
         }.get(stable_tool_name)
         if capability is None:
-            return frozenset()
+            return ProductToolFieldContract(frozenset(), frozenset())
         for source in sources:
-            parameters, _ = validate_source_mapping(
+            parameters, responses = validate_source_mapping(
                 source.parameter_mapping_json,
                 source.response_mapping_json,
             )
-            mapped_by_source.append(
-                product_tool_platform_input_fields(
+            contracts.append(
+                product_tool_field_contract(
                     stable_tool_name,
-                    parameters[capability],
+                    adapter_input_fields=parameters[capability],
+                    adapter_output_fields=responses[capability]["fields"],
                 )
             )
-        if not mapped_by_source:
-            return frozenset()
-        return frozenset.intersection(*mapped_by_source)
+        if not contracts:
+            return ProductToolFieldContract(frozenset(), frozenset())
+        return ProductToolFieldContract(
+            input_fields=frozenset.intersection(*(contract.input_fields for contract in contracts)),
+            output_fields=frozenset.intersection(*(contract.output_fields for contract in contracts)),
+        )
 
     async def resolve_all(self) -> list[AgentProductSource]:
         setting = (await self.session.execute(select(AgentUserSettings).where(

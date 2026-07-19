@@ -6,10 +6,10 @@ from uuid import UUID
 
 import pytest
 
-from app.api.routes.agent import DebugRunPayload, _safe_error
+from app.api.routes.agent import DebugRunPayload, _safe_error, _tool_definition_response
 from app.services.agent_debug_fixture_manager import AgentDebugFixtureManager, DebugFixtureError
 from app.services.agent_execution_steps import build_persisted_execution_steps
-from common.models import AgentExecutionEvent
+from common.models import AgentExecutionEvent, AgentToolDefinition
 from common.services.agent_execution_events import ExecutionEventWriter, safe_event_summary
 from common.services.agent_provider_client import classify_provider_error
 from common.services.product_source_router import ProductSourceError, ProductSourceRouter
@@ -36,6 +36,56 @@ def test_debug_request_id_is_stable_uuid_and_extra_runtime_controls_are_forbidde
     assert str(supplied.request_id) == "123e4567-e89b-12d3-a456-426614174000"
     assert not hasattr(supplied, "runtime_mode")
     assert not hasattr(supplied, "adapter")
+
+
+def test_stable_tool_response_projects_the_same_input_and_output_field_contract():
+    tool = AgentToolDefinition(
+        id=1,
+        group_id=2,
+        stable_tool_name="product.search_products",
+        display_name="搜索商品",
+        description="搜索商品",
+        tool_kind="product_http_get_v1",
+        read_only=True,
+        method="GET",
+        path_template="/api/products",
+        parameter_mapping_json={"query": "q"},
+        response_mapping_json={
+            "items_path": "items",
+            "fields": {
+                "product_id": "id",
+                "title": "fullname",
+                "category_path": "matched_category_path_display",
+                "unit": "ptypeunit",
+            },
+        },
+        safe_output_schema_json={"schema": "product_search", "version": "v1"},
+        input_schema_json={"type": "object", "properties": {}},
+        output_schema_json={"type": "object", "properties": {}},
+        field_mapping_json={
+            "input": {"q": {"internal_name": "query", "mapped": True, "mappable": True}},
+            "output": {
+                "items.id": {"internal_name": "product_id", "mapped": True, "mappable": True},
+                "items.fullname": {"internal_name": "title", "mapped": True, "mappable": True},
+                "items.matched_category_path_display": {"internal_name": "category_path", "mapped": True, "mappable": True},
+                "items.ptypeunit": {"internal_name": "unit", "mapped": True, "mappable": True},
+            },
+        },
+        imported_from="openapi",
+        timeout_seconds=8,
+        enabled=True,
+        version=1,
+        last_test_status=None,
+        last_tested_at=None,
+    )
+
+    response = _tool_definition_response(tool)
+
+    assert response.model_visible_fields == ["category_path", "product_id", "title"]
+    assert response.debug_visible_fields == response.model_visible_fields
+    assert response.field_mapping_json["output"]["items.matched_category_path_display"]["internal_name"] == "category_path"
+    assert response.field_mapping_json["output"]["items.ptypeunit"]["mapped"] is False
+    assert response.field_mapping_json["output"]["items.ptypeunit"]["mappable"] is False
 
 
 @pytest.mark.asyncio

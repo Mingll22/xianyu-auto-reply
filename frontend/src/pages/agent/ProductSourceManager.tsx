@@ -406,6 +406,18 @@ const defaultResponseMapping: ResponseMapping = {
   },
 };
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+type ToolDefinitionTab = "basic" | "input" | "output" | "debug";
+
+export function ToolDefinitionToolbar({toolTab,saving,onTabChange,onCancel,onSave}:{toolTab:ToolDefinitionTab;saving:boolean;onTabChange:(tab:ToolDefinitionTab)=>void;onCancel:()=>void;onSave:()=>void}) {
+  return <nav className="sticky top-0 z-10 flex items-center gap-3 border-b border-slate-200 bg-white px-4 py-2" aria-label="工具定义标签">
+    <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">{([['basic','基本信息'],['input','输入字段'],['output','输出字段'],['debug','工具调试']] as const).map(([key,label])=><button type="button" key={key} className={`shrink-0 rounded-md px-3 py-2 text-sm font-semibold ${toolTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>onTabChange(key)}>{label}</button>)}</div>
+    <div className="ml-auto flex shrink-0 items-center gap-2">
+      <button type="button" className={agentSecondaryButtonClass} disabled={saving} onClick={onCancel}>取消</button>
+      <button type="button" className={agentPrimaryButtonClass} disabled={saving} onClick={onSave}><Save size={16}/>{saving ? "保存中…" : "保存工具定义"}</button>
+    </div>
+  </nav>;
+}
+
 const blank = (): ProductSourceInput => ({
   name: "真实库存商品库",
   source_type: "http_product_v1",
@@ -431,7 +443,7 @@ export function ProductSourceManager() {
   const [selectedTool, setSelectedTool] = useState<AgentToolDefinition | null>(
     null,
   );
-  const [toolTab,setToolTab]=useState<'basic'|'input'|'output'|'debug'>('basic');
+  const [toolTab,setToolTab]=useState<ToolDefinitionTab>('basic');
   const [editing, setEditing] = useState<ProductSource | null | "new">(null);
   const [form, setForm] = useState<ProductSourceInput>(blank);
   const [parameters, setParameters] = useState<ParameterMapping>(
@@ -448,6 +460,7 @@ export function ProductSourceManager() {
   const [debugFieldValues, setDebugFieldValues] = useState<DebugFieldValues>({});
   const [debugFieldErrors, setDebugFieldErrors] = useState<Record<string, string>>({});
   const [debugBusy, setDebugBusy] = useState(false);
+  const [toolSaving, setToolSaving] = useState(false);
   const [openApiImportOpen, setOpenApiImportOpen] = useState(false);
   const [openApiText, setOpenApiText] = useState("");
   const [openApiName, setOpenApiName] = useState("OpenAPI 商品源");
@@ -581,34 +594,39 @@ export function ProductSourceManager() {
     null;
   const saveTool = async () => {
     if (!selectedTool || !selectedGroup) return;
+    setToolSaving(true);
     try {
+      let refreshed: AgentToolDefinition;
       if (selectedTool.imported_from === "openapi") {
-        await updateAgentToolFields(selectedGroup.id, selectedTool.id, {
+        refreshed = await updateAgentToolFields(selectedGroup.id, selectedTool.id, {
           input_schema_json: selectedTool.input_schema_json,
           output_schema_json: selectedTool.output_schema_json,
           field_mapping_json: selectedTool.field_mapping_json,
         });
-        setSelectedTool(null);
         addToast({ type: "success", message: "OpenAPI 工具受限映射已保存。" });
-        await load();
-        return;
+      } else {
+        refreshed = await updateAgentToolDefinition(selectedGroup.id, selectedTool.id, {
+          display_name: selectedTool.display_name,
+          description: selectedTool.description,
+          read_only: true,
+          method: "GET",
+          path_template: selectedTool.path_template,
+          parameter_mapping_json: selectedTool.parameter_mapping_json,
+          response_mapping_json: selectedTool.response_mapping_json,
+          timeout_seconds: selectedTool.timeout_seconds,
+          enabled: selectedTool.enabled,
+        });
+        addToast({ type: "success", message: "工具定义已保存，数据源与 Runtime 已自动刷新。" });
       }
-      await updateAgentToolDefinition(selectedGroup.id, selectedTool.id, {
-        display_name: selectedTool.display_name,
-        description: selectedTool.description,
-        read_only: true,
-        method: "GET",
-        path_template: selectedTool.path_template,
-        parameter_mapping_json: selectedTool.parameter_mapping_json,
-        response_mapping_json: selectedTool.response_mapping_json,
-        timeout_seconds: selectedTool.timeout_seconds,
-        enabled: selectedTool.enabled,
-      });
-      setSelectedTool(null);
-      addToast({ type: "success", message: "工具定义已保存，数据源与 Runtime 已自动刷新。" });
+      setSelectedTool(refreshed);
+      setToolDebugResult(null);
+      setDebugFieldErrors({});
+      setDebugFieldValues(createToolDebugValues(getToolDebugSchema(refreshed)));
       await load();
     } catch (cause) {
       setError(getApiErrorMessage(cause, "工具定义保存失败"));
+    } finally {
+      setToolSaving(false);
     }
   };
   const openTool = (tool: AgentToolDefinition) => {
@@ -770,7 +788,7 @@ export function ProductSourceManager() {
           role="dialog"
           aria-modal="true"
           aria-label="工具定义详情"
-          onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedTool(null); }}
+          onMouseDown={(event) => { if (!toolSaving && event.target === event.currentTarget) setSelectedTool(null); }}
         >
           <aside className="agent-drawer-panel-right flex h-full w-[min(1180px,calc(100vw-48px))] max-w-none flex-col bg-white shadow-2xl dark:bg-slate-950">
             <header className="flex items-start justify-between border-b border-slate-200 p-5">
@@ -787,14 +805,15 @@ export function ProductSourceManager() {
               </div>
               <button
                 type="button"
-                className="rounded p-2 hover:bg-slate-100"
+                className="rounded p-2 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={toolSaving}
                 onClick={() => setSelectedTool(null)}
                 aria-label="关闭工具详情"
               >
                 <X size={18} />
               </button>
             </header>
-            <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2" aria-label="工具定义标签">{([['basic','基本信息'],['input','输入字段'],['output','输出字段'],['debug','工具调试']] as const).map(([key,label])=><button type="button" key={key} className={`rounded-md px-3 py-2 text-sm font-semibold ${toolTab===key?'bg-slate-900 text-white':'text-slate-600 hover:bg-slate-100'}`} onClick={()=>setToolTab(key)}>{label}</button>)}</nav>
+            <ToolDefinitionToolbar toolTab={toolTab} saving={toolSaving} onTabChange={setToolTab} onCancel={()=>setSelectedTool(null)} onSave={()=>void saveTool()}/>
             <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
               {toolTab==='basic' && <div className="grid gap-4 md:grid-cols-2">
                 <label className="text-sm font-medium">
@@ -916,23 +935,6 @@ export function ProductSourceManager() {
                 </section>
               </div>}
             </div>
-            <footer className="flex justify-end gap-2 border-t border-slate-200 p-4">
-              <button
-                type="button"
-                className={agentSecondaryButtonClass}
-                onClick={() => setSelectedTool(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className={agentPrimaryButtonClass}
-                onClick={() => void saveTool()}
-              >
-                <Save size={16} />
-                保存工具定义
-              </button>
-            </footer>
           </aside>
         </div>
       )}

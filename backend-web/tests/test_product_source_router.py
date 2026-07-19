@@ -419,12 +419,16 @@ async def test_router_exposes_only_platform_inputs_mapped_by_every_source(monkey
 
     monkeypatch.setattr(router, "resolve_all", resolve_all)
 
-    assert await router.mapped_input_fields("product.list_categories") == frozenset()
-    search_fields = await router.mapped_input_fields("product.search_products")
-    assert "cursor" in search_fields
-    assert "offset" not in search_fields
-    assert "brand" not in search_fields
-    assert "query" in search_fields
+    categories_contract = await router.field_contract("product.list_categories")
+    assert categories_contract.input_fields == frozenset()
+    search_contract = await router.field_contract("product.search_products")
+    assert "cursor" in search_contract.input_fields
+    assert "offset" not in search_contract.input_fields
+    assert "brand" not in search_contract.input_fields
+    assert "query" in search_contract.input_fields
+    assert "category_path" in search_contract.output_fields
+    assert "availability_state" in search_contract.output_fields
+    assert "unit" not in search_contract.output_fields
 
 
 @pytest.mark.asyncio

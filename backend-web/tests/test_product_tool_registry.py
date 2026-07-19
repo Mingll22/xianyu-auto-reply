@@ -11,9 +11,11 @@ import pytest
 from common.agent.product_tools import (
     PRODUCT_FORBIDDEN_FIELDS,
     ProductToolContext,
+    ProductToolFieldContract,
     ProductToolRegistry,
     assert_safe_product_payload,
     product_tool_platform_input_fields,
+    product_tool_platform_output_fields,
 )
 from common.agent.pricing import PublicQuoteDTO
 from common.schemas.product_intelligence import CategoryOut, InternalProductFacts
@@ -73,10 +75,10 @@ def test_provider_schema_projects_only_mapped_platform_inputs():
     registry = ProductToolRegistry.default()
     schemas = registry.provider_schemas(
         {"product.list_categories", "product.search_products", "product.get_product_detail"},
-        mapped_input_fields={
-            "product.list_categories": frozenset(),
-            "product.search_products": frozenset({"query", "cursor", "limit"}),
-            "product.get_product_detail": frozenset({"product_id"}),
+        field_contracts={
+            "product.list_categories": ProductToolFieldContract(frozenset(), frozenset()),
+            "product.search_products": ProductToolFieldContract(frozenset({"query", "cursor", "limit"}), frozenset()),
+            "product.get_product_detail": ProductToolFieldContract(frozenset({"product_id"}), frozenset()),
         },
     )
     by_name = {row["function"]["name"]: row["function"]["parameters"] for row in schemas}
@@ -88,6 +90,139 @@ def test_provider_schema_projects_only_mapped_platform_inputs():
         "product.search_products",
         {"query", "offset", "limit"},
     ) == frozenset({"query", "cursor", "limit"})
+    assert product_tool_platform_output_fields(
+        "product.search_products",
+        {"product_id", "title", "category_path", "stock_quantity", "unit"},
+    ) == frozenset({"product_id", "title", "category_path", "availability_state"})
+
+
+@pytest.mark.asyncio
+async def test_output_contract_prevents_one_mapped_field_from_expanding_into_siblings():
+    class CategoryPathService(_Service):
+        async def search_page(self, payload):
+            return [InternalProductFacts(
+                product_id="p-1",
+                title="测试商品",
+                display_name="测试商品",
+                category_name="网球拍",
+                category_path="运动 / 网球拍",
+                primary_category="运动",
+                secondary_category="网球拍",
+                availability_state="in_stock",
+                image_available=True,
+            )], "exact"
+
+    outcome = await ProductToolRegistry.default().dispatch(
+        "product.search_products",
+        {"query": "测试"},
+        allowed_tools={"product.search_products"},
+        context=ProductToolContext(
+            product_service=CategoryPathService(),
+            product_configured=True,
+            known_product_ids=set(),
+            field_contracts={
+                "product.search_products": ProductToolFieldContract(
+                    input_fields=frozenset({"query"}),
+                    output_fields=frozenset({"product_id", "title", "category_path"}),
+                ),
+            },
+        ),
+    )
+
+    assert outcome.success is True
+    assert outcome.payload == {
+        "items": [{
+            "product_id": "p-1",
+            "title": "测试商品",
+            "category_path": "运动 / 网球拍",
+        }],
+        "total_relation": "exact",
+    }
+    assert outcome.result_summary["products"] == [{
+        "product_id": "p-1",
+        "title": "测试商品",
+        "category_path": "运动 / 网球拍",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_category_output_contract_does_not_bypass_mapping_for_derived_counts():
+    class CategoryService(_Service):
+        async def category_tree(self):
+            return [CategoryOut(
+                id="root",
+                type_id="00000",
+                name="网球运动",
+                path="运动/网球运动",
+                children=[CategoryOut(id="child", type_id="10001", name="网球拍", path="运动/网球运动/网球拍")],
+            )]
+
+    outcome = await ProductToolRegistry.default().dispatch(
+        "product.list_categories",
+        {},
+        allowed_tools={"product.list_categories"},
+        context=ProductToolContext(
+            product_service=CategoryService(),
+            product_configured=True,
+            known_product_ids=set(),
+            field_contracts={
+                "product.list_categories": ProductToolFieldContract(
+                    input_fields=frozenset(),
+                    output_fields=frozenset({"category_id", "category_name"}),
+                ),
+            },
+        ),
+    )
+
+    assert outcome.success is True
+    assert outcome.payload["items"] == [
+        {"category_id": "00000", "category_name": "网球运动"},
+        {"category_id": "10001", "category_name": "网球拍"},
+    ]
+    assert all("child_count" not in row and "path" not in row for row in outcome.result_summary["categories"])
+
+
+@pytest.mark.asyncio
+async def test_detail_output_contract_uses_the_same_exact_projection():
+    class DetailService(_Service):
+        async def product(self, product_id):
+            return InternalProductFacts(
+                product_id=product_id,
+                title="测试商品",
+                display_name="测试商品",
+                category_name="网球拍",
+                category_path="运动 / 网球拍",
+                primary_category="运动",
+                secondary_category="网球拍",
+                specification="规格A",
+            )
+
+    outcome = await ProductToolRegistry.default().dispatch(
+        "product.get_product_detail",
+        {"product_id": "p-1"},
+        allowed_tools={"product.get_product_detail"},
+        context=ProductToolContext(
+            product_service=DetailService(),
+            product_configured=True,
+            known_product_ids={"p-1"},
+            field_contracts={
+                "product.get_product_detail": ProductToolFieldContract(
+                    input_fields=frozenset({"product_id"}),
+                    output_fields=frozenset({"product_id", "title", "category_path"}),
+                ),
+            },
+        ),
+    )
+
+    assert outcome.success is True
+    assert outcome.payload == {
+        "item": {
+            "product_id": "p-1",
+            "title": "测试商品",
+            "category_path": "运动 / 网球拍",
+        },
+    }
+    assert outcome.result_summary["products"] == [outcome.payload["item"]]
 
 
 def test_authorized_names_fails_closed_for_null_empty_and_legacy_values():
@@ -236,9 +371,9 @@ async def test_stable_dispatch_rejects_every_unmapped_input_before_handler():
         product_service=_Service(),
         product_configured=True,
         known_product_ids=set(),
-        mapped_input_fields={
-            "product.list_categories": frozenset(),
-            "product.search_products": frozenset({"query"}),
+        field_contracts={
+            "product.list_categories": ProductToolFieldContract(frozenset(), frozenset()),
+            "product.search_products": ProductToolFieldContract(frozenset({"query"}), frozenset()),
         },
     )
     categories = await registry.dispatch(

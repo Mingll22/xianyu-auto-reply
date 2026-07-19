@@ -88,6 +88,87 @@ PRODUCT_TOOL_INPUT_ADAPTER_FIELDS: dict[str, dict[str, str]] = {
     },
 }
 
+# Product Source mappings use adapter-facing field names. Stable tools expose
+# platform-facing names. Every relationship, including intentionally derived
+# safe fields such as numeric stock -> availability_state, is declared here so
+# no adapter or DTO can silently expand one mapped field into unrelated output.
+PRODUCT_TOOL_OUTPUT_ADAPTER_TO_PLATFORM_FIELDS: dict[str, dict[str, str]] = {
+    "product.list_categories": {
+        "category_id": "category_id",
+        "name": "category_name",
+        "path": "path",
+        "parent_id": "parent_id",
+        "level": "level",
+        "child_count": "child_count",
+    },
+    "product.search_products": {
+        "product_id": "product_id",
+        "title": "title",
+        "display_name": "display_name",
+        "brand": "brand",
+        "model": "model",
+        "sku": "sku",
+        "model_or_sku": "model_or_sku",
+        "category_id": "category_id",
+        "category_name": "category_name",
+        "category_path": "category_path",
+        "primary_category": "primary_category",
+        "secondary_category": "secondary_category",
+        "stock_quantity": "availability_state",
+        "availability_state": "availability_state",
+        "image_available": "image_available",
+        "updated_at": "updated_at",
+    },
+    "product.get_product_detail": {
+        "product_id": "product_id",
+        "title": "title",
+        "display_name": "display_name",
+        "brand": "brand",
+        "model": "model",
+        "sku": "sku",
+        "model_or_sku": "model_or_sku",
+        "category_id": "category_id",
+        "category_name": "category_name",
+        "category_path": "category_path",
+        "primary_category": "primary_category",
+        "secondary_category": "secondary_category",
+        "stock_quantity": "availability_state",
+        "availability_state": "availability_state",
+        "image_available": "image_available",
+        "updated_at": "updated_at",
+        "specification": "specification",
+        "description": "description",
+    },
+}
+
+
+@dataclass(frozen=True)
+class ProductToolFieldContract:
+    input_fields: frozenset[str]
+    output_fields: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ProductToolOutputProjection:
+    container: str
+    top_level_fields: frozenset[str]
+
+
+PRODUCT_TOOL_OUTPUT_PROJECTIONS: dict[str, ProductToolOutputProjection] = {
+    "product.list_categories": ProductToolOutputProjection(
+        container="items",
+        top_level_fields=frozenset({"next_cursor", "truncated"}),
+    ),
+    "product.search_products": ProductToolOutputProjection(
+        container="items",
+        top_level_fields=frozenset({"next_cursor", "total_relation"}),
+    ),
+    "product.get_product_detail": ProductToolOutputProjection(
+        container="item",
+        top_level_fields=frozenset(),
+    ),
+}
+
 
 def product_tool_platform_input_name(tool_name: str, adapter_name: object) -> str | None:
     value = str(adapter_name or "").strip()
@@ -109,6 +190,74 @@ def product_tool_platform_input_fields(tool_name: str, adapter_fields: Iterable[
         if (platform_name := product_tool_platform_input_name(tool_name, adapter_name)) is not None
     }
     return frozenset(resolved)
+
+
+def product_tool_platform_output_name(tool_name: str, adapter_name: object) -> str | None:
+    return PRODUCT_TOOL_OUTPUT_ADAPTER_TO_PLATFORM_FIELDS.get(tool_name, {}).get(
+        str(adapter_name or "").strip()
+    )
+
+
+def product_tool_adapter_output_name(tool_name: str, platform_name: object) -> str | None:
+    value = str(platform_name or "").strip()
+    matches = [
+        adapter_name
+        for adapter_name, mapped_platform_name in PRODUCT_TOOL_OUTPUT_ADAPTER_TO_PLATFORM_FIELDS.get(tool_name, {}).items()
+        if mapped_platform_name == value
+    ]
+    if value == "availability_state" and "stock_quantity" in matches:
+        return "stock_quantity"
+    return matches[0] if matches else None
+
+
+def product_tool_platform_output_fields(tool_name: str, adapter_fields: Iterable[object]) -> frozenset[str]:
+    return frozenset(
+        platform_name
+        for adapter_name in adapter_fields
+        if (platform_name := product_tool_platform_output_name(tool_name, adapter_name)) is not None
+    )
+
+
+def product_tool_field_contract(
+    tool_name: str,
+    *,
+    adapter_input_fields: Iterable[object],
+    adapter_output_fields: Iterable[object],
+) -> ProductToolFieldContract:
+    return ProductToolFieldContract(
+        input_fields=product_tool_platform_input_fields(tool_name, adapter_input_fields),
+        output_fields=product_tool_platform_output_fields(tool_name, adapter_output_fields),
+    )
+
+
+def project_product_tool_output(
+    tool_name: str,
+    payload: dict[str, Any],
+    mapped_fields: Iterable[str],
+) -> dict[str, Any]:
+    projection = PRODUCT_TOOL_OUTPUT_PROJECTIONS.get(tool_name)
+    if projection is None:
+        return payload
+    allowed_item_fields = set(mapped_fields)
+    container_value = payload.get(projection.container)
+    if projection.container == "items":
+        projected_container = [
+            {key: value for key, value in row.items() if key in allowed_item_fields}
+            for row in container_value or []
+            if isinstance(row, dict)
+        ]
+    else:
+        projected_container = {
+            key: value for key, value in (container_value or {}).items()
+            if key in allowed_item_fields
+        } if isinstance(container_value, dict) else {}
+    return {
+        projection.container: projected_container,
+        **{
+            key: value for key, value in payload.items()
+            if key in projection.top_level_fields
+        },
+    }
 _HISTORICAL_TITLE_SENSITIVE = re.compile(
     r"(?:¥|￥|(?:原|售|参考|批发|成本|最低)?价(?:格)?|批发|成本|毛利|利润(?:率)?|"
     r"recprice|preprice|costprice|wholesale|minimum[ _-]?price|reference[ _-]?price|profit|margin)",
@@ -317,7 +466,7 @@ class ProductToolContext:
     conversation_id: int | None = None
     debug_session_id: str | None = None
     run_id: int | None = None
-    mapped_input_fields: Mapping[str, frozenset[str]] | None = None
+    field_contracts: Mapping[str, ProductToolFieldContract] | None = None
 
 
 @dataclass(frozen=True)
@@ -424,7 +573,8 @@ def _safe_detail(row: InternalProductFacts) -> dict[str, Any]:
 
 def _safe_debug_product(row: dict[str, Any], *, detail: bool = False) -> dict[str, Any]:
     model = DebugSafeProductDetail if detail else DebugSafeProduct
-    return model.model_validate(row).model_dump()
+    validated = model.model_validate(row).model_dump(mode="json", exclude_none=True)
+    return {key: value for key, value in validated.items() if key in row}
 
 
 def _walk(value: Any) -> Iterable[str]:
@@ -560,12 +710,15 @@ class ProductToolRegistry:
         self,
         allowed_tools: set[str] | None = None,
         *,
-        mapped_input_fields: Mapping[str, frozenset[str]] | None = None,
+        field_contracts: Mapping[str, ProductToolFieldContract] | None = None,
     ) -> list[dict[str, Any]]:
         return [
             definition.provider_schema(
-                mapped_input_fields.get(definition.name, frozenset())
-                if mapped_input_fields is not None and definition.name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
+                field_contracts.get(
+                    definition.name,
+                    ProductToolFieldContract(frozenset(), frozenset()),
+                ).input_fields
+                if field_contracts is not None and definition.name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
                 else None
             )
             for definition in self.definitions()
@@ -588,13 +741,16 @@ class ProductToolRegistry:
         definition = self.definition(name)
         if definition is None or name not in allowed_tools:
             return ToolDispatchResult({"error_code": "tool_not_allowed"}, False, "tool_not_allowed", {}, {"result_count": 0, "error_code": "tool_not_allowed"})
-        mapped_fields = (
-            context.mapped_input_fields.get(name, frozenset())
-            if context.mapped_input_fields is not None and name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
+        field_contract = (
+            context.field_contracts.get(
+                name,
+                ProductToolFieldContract(frozenset(), frozenset()),
+            )
+            if context.field_contracts is not None and name in PRODUCT_TOOL_INPUT_ADAPTER_FIELDS
             else None
         )
-        if mapped_fields is not None and (
-            not isinstance(arguments, dict) or set(arguments) - set(mapped_fields)
+        if field_contract is not None and (
+            not isinstance(arguments, dict) or set(arguments) - set(field_contract.input_fields)
         ):
             return ToolDispatchResult({"error_code": "tool_argument_invalid"}, False, "tool_argument_invalid", {}, {"result_count": 0, "error_code": "tool_argument_invalid"})
         try:
@@ -602,11 +758,11 @@ class ProductToolRegistry:
         except ValidationError:
             return ToolDispatchResult({"error_code": "tool_argument_invalid"}, False, "tool_argument_invalid", {}, {"result_count": 0, "error_code": "tool_argument_invalid"})
         arguments_summary = data.model_dump(exclude_none=True)
-        if mapped_fields is not None:
+        if field_contract is not None:
             supplied = set(arguments) if isinstance(arguments, dict) else set()
             arguments_summary = {
                 key: value for key, value in arguments_summary.items()
-                if key in mapped_fields and key in supplied
+                if key in field_contract.input_fields and key in supplied
             }
         try:
             timeout_seconds = min(max(int(context.timeout_seconds), 1), 120)
@@ -617,6 +773,12 @@ class ProductToolRegistry:
                     payload = validated.model_dump(
                         mode="json",
                         exclude_none=name.startswith("product."),
+                    )
+                if field_contract is not None:
+                    payload = project_product_tool_output(
+                        name,
+                        payload,
+                        field_contract.output_fields,
                     )
             if not name.startswith("pricing."):
                 assert_safe_product_payload(payload)

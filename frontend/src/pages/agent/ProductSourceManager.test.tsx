@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentToolDefinition } from '@/api/agent'
-import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, MappedSchemaTree, ProductSourceManager, sortMappedSchemaEntries } from './ProductSourceManager'
+import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, MappedSchemaTree, ProductSourceManager, sortMappedSchemaEntries, ToolDefinitionToolbar } from './ProductSourceManager'
 
 describe('ProductSourceManager security surface', () => {
   afterEach(() => {
@@ -154,6 +154,16 @@ describe('ProductSourceManager security surface', () => {
     }
     expect(input).toMatch(/aria-label="输入数据流向"[^>]*>←<\/span>/)
     expect(output).toMatch(/aria-label="输出数据流向"[^>]*>→<\/span>/)
+  })
+
+  it('keeps save and cancel right-aligned in the same row as the tool tabs', () => {
+    const markup = renderToStaticMarkup(<ToolDefinitionToolbar toolTab="output" saving={false} onTabChange={vi.fn()} onCancel={vi.fn()} onSave={vi.fn()}/>)
+
+    expect(markup).toContain('aria-label="工具定义标签"')
+    expect(markup).toContain('ml-auto flex shrink-0 items-center gap-2')
+    expect(markup.indexOf('工具调试')).toBeLessThan(markup.indexOf('取消'))
+    expect(markup.indexOf('取消')).toBeLessThan(markup.indexOf('保存工具定义'))
+    expect(markup).not.toContain('<footer')
   })
 
   it('sorts enabled field mappings first and reorders immediately after a toggle', () => {
