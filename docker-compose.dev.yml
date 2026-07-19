@@ -28,6 +28,7 @@ services:
       WEBSOCKET_SERVICE_URL: http://websocket:8090
       SCHEDULER_SERVICE_URL: http://scheduler:8091
       CONVERSATION_SYNC_SERVICE_TOKEN: ${CONVERSATION_SYNC_SERVICE_TOKEN:-dev-read-only-sync}
+      AGENT_AUTOSEND_SERVICE_TOKEN: ${AGENT_AUTOSEND_SERVICE_TOKEN:-dev-agent-autosend}
       STATIC_DIR: /app/static
       BACKUP_DIR: /app/backups
       SQL_ECHO: "false"
@@ -95,6 +96,7 @@ services:
       WEBSOCKET_PORT: 8090
       HOST: 0.0.0.0
       BACKEND_WEB_SERVICE_URL: http://backend-web:8089
+      AGENT_AUTOSEND_SERVICE_TOKEN: ${AGENT_AUTOSEND_SERVICE_TOKEN:-dev-agent-autosend}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:9000,http://127.0.0.1:9000}
       STATIC_DIR: /app/static
       SQL_ECHO: "false"
@@ -234,7 +236,7 @@ services:
     labels:
       app.service: inventory-reverse
       app.runtime_mode: development
-      app.git_sha: ${INVENTORY_REVERSE_GIT_SHA:-unknown}
+      app.git_sha: ${APP_GIT_SHA:-unknown}
     environment:
       INVENTORY_DB_PATH: /app/data/app.sqlite3
       INVENTORY_EXPORT_DIR: /app/exports

@@ -83,6 +83,9 @@ class BaseConfig(BaseSettings):
     conversation_sync_service_token: str = Field(
         default="", alias="CONVERSATION_SYNC_SERVICE_TOKEN", repr=False
     )
+    agent_autosend_service_token: str = Field(
+        default="", alias="AGENT_AUTOSEND_SERVICE_TOKEN", repr=False
+    )
     conversation_sync_page_size: int = Field(default=50, ge=1, le=100)
     conversation_sync_max_pages: int = Field(default=20, ge=1, le=200)
     conversation_sync_overlap_seconds: int = Field(default=300, ge=0, le=86400)

@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 from typing import Any
-from common.agent.product_tools import normalize_historical_product_tool_name, safe_historical_product_projection
+from common.agent.product_tools import (
+    normalize_historical_product_tool_name,
+    safe_historical_debug_message_content,
+    safe_historical_product_projection,
+)
 
 
 _PHASE_TITLES = {
@@ -38,8 +43,75 @@ class AgentExecutionTraceProjector:
     bookkeeping.  A projected step keeps that source range in ``detail``.
     """
 
-    def __init__(self, safe_error: Callable[[str | None], dict | None]):
+    def __init__(
+        self,
+        safe_error: Callable[[str | None], dict | None],
+        *,
+        historical_messages: list[object] | None = None,
+    ):
         self.safe_error = safe_error
+        self._historical_message_content: dict[tuple[str, str], str] = {}
+        for message in historical_messages or []:
+            role = str(_value(message, "role") or "")
+            content = str(_value(message, "content") or "")
+            if role not in {"user", "assistant", "tool"} or not content:
+                continue
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            self._historical_message_content[(role, digest)] = (
+                safe_historical_debug_message_content(role, content)[:1000]
+            )
+
+    def _hydrate_history_messages(self, value: object) -> list[dict[str, Any]]:
+        """Restore old Debug message bodies only when their persisted hash matches.
+
+        Execution Events remain immutable.  Older events already persisted the
+        role and SHA-256 content hash, so the owner-scoped conversation row can
+        safely supply the display body without guessing which messages belonged
+        to the historical context window.
+        """
+        hydrated: list[dict[str, Any]] = []
+        for raw in value if isinstance(value, list) else []:
+            if not isinstance(raw, dict):
+                continue
+            message = dict(raw)
+            if not str(message.get("content") or ""):
+                key = (str(message.get("role") or ""), str(message.get("content_hash") or ""))
+                matched = self._historical_message_content.get(key)
+                if matched:
+                    message["content"] = matched
+                    message["content_recovered"] = True
+            safe_content = safe_historical_debug_message_content(
+                message.get("role"),
+                message.get("content"),
+            )[:1000]
+            if safe_content or "content" in message:
+                message["content"] = safe_content
+            else:
+                message.pop("content", None)
+            hydrated.append(message)
+        return hydrated
+
+    @staticmethod
+    def _project_trace_messages(value: object) -> list[dict[str, Any]]:
+        projected: list[dict[str, Any]] = []
+        allowed = {
+            "message_id", "role", "origin", "source", "content_hash",
+            "content_length", "content_recovered", "created_at",
+        }
+        for raw in value[:12] if isinstance(value, list) else []:
+            if not isinstance(raw, dict):
+                continue
+            role = str(raw.get("role") or "")
+            if role not in {"user", "assistant", "tool"}:
+                continue
+            message = {key: raw.get(key) for key in allowed if key in raw}
+            message["role"] = role
+            message["content"] = safe_historical_debug_message_content(
+                role,
+                raw.get("content"),
+            )[:1000]
+            projected.append(message)
+        return projected
 
     @staticmethod
     def _summary(event: object) -> dict[str, Any]:
@@ -97,6 +169,9 @@ class AgentExecutionTraceProjector:
             result_count, products = _safe_product_summary(summary)
             detail["result_count"], detail["products"] = result_count, products
             detail["grounded_product_ids"] = [row["product_id"] for row in products if row.get("product_id")]
+            detail["child_calls"] = _safe_child_calls(summary.get("child_calls"))
+        if kind == "provider_call":
+            detail["safe_history"] = self._project_trace_messages(summary.get("safe_history"))
         detail.update({
             "event_type": event_type, "event_sequence_start": start_sequence,
             "event_sequence_end": end_sequence, "raw_event_sequences": [start_sequence] if start_sequence == end_sequence else [start_sequence, end_sequence],
@@ -112,17 +187,18 @@ class AgentExecutionTraceProjector:
             elif event_type == "environment_loaded" or summary.get("operation_kind") == "environment_load":
                 text = f"{summary.get('model') or '模型'} · {int(summary.get('allowed_tool_count') or 0)} 个授权工具"
             elif event_type == "context_packaged" or summary.get("operation_kind") == "context_build":
-                text = f"封装 {int(summary.get('message_window_count') or 0)} 条消息 · 商品意图{'是' if (summary.get('intent_details') or {}).get('product_intent') else '否'}"
+                history_count = int(summary.get("message_window_count") or 0)
+                text = f"封装 {history_count} 条历史消息 + 本轮咨询 · 商品意图：{'是' if (summary.get('intent_details') or {}).get('product_intent') else '否'}"
             elif status == "running": text = "操作仍在执行。"
-            elif kind == "provider_call" and summary.get("tool_calls") and not summary.get("assistant_content"):
-                tool_names = [str(call.get("name")) for call in summary["tool_calls"] if isinstance(call, dict) and call.get("name")]
+            elif kind == "provider_call" and (summary.get("decision_type") == "CALL_TOOL" or summary.get("tool_calls")):
+                tool_names = [str(call.get("name")) for call in (summary.get("tool_calls") or []) if isinstance(call, dict) and call.get("name")]
                 text = f"决定并行调用 {len(tool_names)} 个工具" if len(tool_names) > 1 else f"决定调用 {tool_names[0] if tool_names else '工具'}"
+            elif kind == "provider_call" and summary.get("decision_type") == "CONTINUE":
+                text = "评估当前结果并继续处理"
             elif kind == "provider_call" and phase == "output_correction":
                 text = "根据校验结果修正回复"
             elif kind == "provider_call" and summary.get("assistant_content"):
                 text = "生成用户回复"
-            elif kind == "provider_call" and summary.get("decision_type") == "CONTINUE":
-                text = "评估当前结果并继续"
             elif kind == "tool_call":
                 child_calls = summary.get("child_calls") if isinstance(summary.get("child_calls"), list) else []
                 tool_names = [str(child.get("tool_name")) for child in child_calls if isinstance(child, dict) and child.get("tool_name")]
@@ -269,6 +345,9 @@ class AgentExecutionTraceProjector:
             "raw_event_sequences": [_value(event, "sequence") for event in events],
             "why": "封装本轮问题、关联商品快照、会话窗口、意图与输入预算。",
         })
+        step["detail"]["history_messages"] = self._hydrate_history_messages(
+            step["detail"].get("history_messages")
+        )
         return step
 
     def project(self, events: list[object], *, run: object | None = None, request_message: object | None = None) -> list[dict[str, Any]]:
@@ -303,9 +382,41 @@ class AgentExecutionTraceProjector:
                             pending.pop(compatible, None)
                 steps.append(self._step(start or event, event))
                 continue
-            # run_failed only summarizes the already attached failed step.
-            # It must never create a duplicate user-visible failure card.
-            if event_type in {"run_failed", "output_price_validation"}:
+            # A historical runtime bug could persist ``*_started`` and then
+            # only ``run_failed``. Close every still-pending operation with an
+            # explicitly inferred failed terminal so the UI never reports a
+            # terminal Run as still running. The immutable source sequences
+            # remain visible and the inference is labeled in the safe detail.
+            if event_type == "run_failed":
+                for pending_key, values in list(pending.items()):
+                    while values:
+                        start = values.pop(0)
+                        start_type = str(_value(start, "event_type") or "operation_started")
+                        inferred_type = start_type.removesuffix("_started") + "_failed"
+                        inferred_summary = {
+                            **self._summary(start),
+                            **summary,
+                            "terminal_inferred": True,
+                            "terminal_evidence": "Run 已结束为失败，但该操作缺少对应完成或失败事件；此终态由 Run 失败事实补全。",
+                        }
+                        terminal = type("InferredTerminalEvent", (), {
+                            "run_id": _value(event, "run_id"),
+                            "sequence": _value(event, "sequence"),
+                            "event_type": inferred_type,
+                            "phase": _value(start, "phase"),
+                            "status": "failed",
+                            "safe_summary_json": inferred_summary,
+                            "started_at": _value(start, "started_at"),
+                            "completed_at": _value(event, "completed_at") or _value(event, "started_at"),
+                            "latency_ms": _value(event, "latency_ms"),
+                            "error_code": _value(event, "error_code"),
+                        })()
+                        steps.append(self._step(start, terminal))
+                    pending.pop(pending_key, None)
+                continue
+            # A standalone run_failed only summarizes the already attached
+            # failed step and must not create a duplicate failure card.
+            if event_type == "output_price_validation":
                 continue
             steps.append(self._step(event))
         if environment_events:
@@ -342,9 +453,19 @@ def _value(row: object, name: str, default: Any = None) -> Any:
     return getattr(row, name, default)
 
 
-def build_persisted_execution_steps(events: list[object], safe_error: Callable[[str | None], dict | None], *, run: object | None = None, request_message: object | None = None) -> list[dict[str, Any]]:
+def build_persisted_execution_steps(
+    events: list[object],
+    safe_error: Callable[[str | None], dict | None],
+    *,
+    run: object | None = None,
+    request_message: object | None = None,
+    historical_messages: list[object] | None = None,
+) -> list[dict[str, Any]]:
     """Project persisted facts; legacy records use ``build_execution_steps``."""
-    return AgentExecutionTraceProjector(safe_error).project(events, run=run, request_message=request_message)
+    return AgentExecutionTraceProjector(
+        safe_error,
+        historical_messages=historical_messages,
+    ).project(events, run=run, request_message=request_message)
 
 
 def _duration_ms(started_at: object, finished_at: object) -> int | None:
@@ -375,6 +496,30 @@ def _safe_product_summary(summary: object) -> tuple[int, list[dict[str, Any]]]:
             continue
         products.append(safe_historical_product_projection(row))
     return result_count, products
+
+
+def _safe_child_calls(value: object) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for raw in value[:20] if isinstance(value, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        result_count, products = _safe_product_summary(raw.get("output"))
+        try:
+            latency_ms = max(0, int(raw.get("latency_ms") or 0))
+        except (TypeError, ValueError):
+            latency_ms = 0
+        calls.append({
+            "tool_call_id": str(raw.get("tool_call_id") or "")[:160],
+            "tool_name": normalize_historical_product_tool_name(str(raw.get("tool_name") or "")),
+            "arguments": _safe_tool_arguments(raw.get("arguments")),
+            "output": {"result_count": result_count, "products": products},
+            "latency_ms": latency_ms,
+            "status": "success" if raw.get("status") == "success" else "failed",
+            "error_code": str(raw.get("error_code") or "")[:120] or None,
+            "span_id": str(raw.get("span_id") or "")[:160] or None,
+            "parent_span_id": str(raw.get("parent_span_id") or "")[:160] or None,
+        })
+    return calls
 
 
 def _resolved_phase(call: object, index: int, provider_count: int, tool_count: int) -> tuple[str, bool]:

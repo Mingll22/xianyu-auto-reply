@@ -51,7 +51,7 @@ export function CustomerOrdersPanel({
 }: CustomerOrdersPanelProps) {
   const anyActionRunning = !!deliveringOrderNo || !!confirmingOrderNo
   return (
-    <div className="basis-3/5 min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col">
+    <div className="min-h-0 flex-1 basis-0 bg-white dark:bg-gray-800 rounded-lg shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col">
       <div className="p-3 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Package className="w-4 h-4 text-blue-500" />

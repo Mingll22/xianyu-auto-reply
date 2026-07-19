@@ -60,13 +60,13 @@ export function QuickPhrasesPanel({
 }: QuickPhrasesPanelProps) {
   const [view, setView] = useState<'phrases'|'agent'>('phrases')
   return (
-    <div className="basis-2/5 min-h-0 bg-white dark:bg-gray-800 rounded-lg shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col">
+    <div className="min-h-0 flex-1 basis-0 bg-white dark:bg-gray-800 rounded-lg shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col">
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-gray-200 p-2 dark:border-gray-700">
         <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 dark:bg-slate-900" role="tablist" aria-label="客服回复工具">
           <button type="button" role="tab" aria-selected={view==='phrases'} onClick={()=>setView('phrases')} className={`rounded-md px-2 py-1.5 text-xs font-semibold transition ${view==='phrases'?'bg-white text-slate-950 shadow-sm dark:bg-slate-700 dark:text-white':'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}>快捷短语</button>
           <button type="button" role="tab" aria-selected={view==='agent'} onClick={()=>setView('agent')} className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-semibold transition ${view==='agent'?'bg-white text-emerald-800 shadow-sm dark:bg-slate-700 dark:text-emerald-300':'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}><Sparkles className="h-3.5 w-3.5"/>Agent 草稿</button>
         </div>
-        {view==='phrases' ? <button onClick={onReset} className="rounded-md p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700" title="新增短语"><Plus className="w-4 h-4 text-blue-500" /></button> : <span className="px-1 text-[10px] font-semibold text-amber-700">人工确认</span>}
+        {view==='phrases' && <button onClick={onReset} className="rounded-md p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700" title="新增短语"><Plus className="w-4 h-4 text-blue-500" /></button>}
       </div>
       {view === 'agent' ? <div className="min-h-0 flex-1 overflow-y-auto">{agentDraft}</div> : <><div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
         {phrases.length === 0 ? (

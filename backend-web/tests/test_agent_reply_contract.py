@@ -241,7 +241,7 @@ def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refus
     ) == fallback
 
 
-def test_grounded_product_list_fallback_preserves_requested_stock_without_inventing_specs():
+def test_grounded_product_list_fallback_ignores_inventory_numbers_without_inventing_specs():
     summary = _summary({
         "product_id": "p1",
         "title": "wilson BURN PINK 113 TNS RKT 1#网球拍",
@@ -252,7 +252,8 @@ def test_grounded_product_list_fallback_preserves_requested_stock_without_invent
 
     fallback = grounded_product_list_fallback("这款还有多少支，具体是什么规格？", [summary])
 
-    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍，当前查到库存39支；详细规格暂未提供，需要进一步确认"
+    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍；详细规格暂未提供，需要进一步确认"
+    assert "39" not in fallback and "库存" not in fallback
     assert validate_final_chat_reply(
         fallback,
         confirmed_user_messages=["这款还有多少支，具体是什么规格？"],
@@ -321,7 +322,7 @@ def test_safe_detail_specification_and_description_ground_final_reply():
     assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
 
 
-def test_grounded_inventory_count_and_unit_may_be_answered_to_buyer():
+def test_grounded_inventory_count_and_unit_are_rejected_at_output_boundary():
     grounded = _summary({
         "product_id": "stock-1",
         "title": "Wilson Clash 100",
@@ -332,14 +333,15 @@ def test_grounded_inventory_count_and_unit_may_be_answered_to_buyer():
     })
     reply = "Wilson Clash 100 当前查到库存 31 支。"
 
-    assert validate_final_chat_reply(
-        reply,
-        confirmed_user_messages=["这款还有多少库存？"],
-        tool_summaries=[grounded],
-    ) == reply
+    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+        validate_final_chat_reply(
+            reply,
+            confirmed_user_messages=["这款还有多少库存？"],
+            tool_summaries=[grounded],
+        )
     instruction = final_reply_instruction([grounded])
-    assert "可以用自然中文准确回答库存数量与单位" in instruction
-    assert "未经当前商品工具确认的库存数字" in instruction
+    assert "stock_quantity" not in instruction and " unit " not in instruction
+    assert "库存数字" in instruction
 
 
 def test_category_names_are_grounded_by_safe_category_tool_summary():
@@ -475,6 +477,7 @@ def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
     policy = {
         "policy_text": {
             "shipping_policy": "运费由买家承担",
+            "fixed_shipping_fee": "固定运费12元",
             "dispatch_policy": "24小时内发货",
             "after_sales_policy": "支持质保售后",
             "return_policy": "仅质量问题支持退货",
@@ -482,7 +485,7 @@ def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
     }
     question = "运费怎么算，多久发货，质量有问题能退吗？"
     fallback = public_sales_policy_fallback(question, policy)
-    assert fallback == "运费由买家承担；24小时内发货；仅质量问题支持退货"
+    assert fallback == "运费由买家承担，固定运费12元；24小时内发货；仅质量问题支持退货"
     assert validate_final_chat_reply(
         fallback,
         confirmed_user_messages=[question],
@@ -491,19 +494,54 @@ def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
     ) == fallback
     with pytest.raises(ChatReplyValidationError, match="MISSING_POLICY_FACT"):
         validate_final_chat_reply(
-            "运费由买家承担；24小时内发货",
+            "运费由买家承担，固定运费12元；24小时内发货",
             confirmed_user_messages=[question],
             tool_summaries=[],
             public_sales_policy=policy,
         )
 
 
+def test_public_fixed_shipping_amount_does_not_grant_product_price_permission():
+    policy = {"policy_text": {"shipping_policy": "运费由买家承担", "fixed_shipping_fee": "固定运费12元"}}
+    assert validate_final_chat_reply(
+        "运费由买家承担，固定运费12元",
+        confirmed_user_messages=["运费多少？"],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    ) == "运费由买家承担，固定运费12元"
+    with pytest.raises(ChatReplyValidationError, match="UNREQUESTED_PRICE"):
+        validate_final_chat_reply(
+            "运费由买家承担，固定运费12元，售价也是12元",
+            confirmed_user_messages=["运费多少？"],
+            tool_summaries=[],
+            public_sales_policy=policy,
+        )
+
+
+def test_all_four_public_policy_topics_fit_the_three_segment_reply_boundary():
+    policy = {"policy_text": {
+        "shipping_policy": "运费由买家承担",
+        "fixed_shipping_fee": "固定运费12元",
+        "dispatch_policy": "24小时内发货",
+        "after_sales_policy": "支持质保售后",
+        "return_policy": "仅质量问题支持退货",
+    }}
+    reply = public_sales_policy_fallback("运费、发货、售后和退货分别是什么？", policy)
+    assert reply == "运费由买家承担，固定运费12元；24小时内发货；支持质保售后，仅质量问题支持退货"
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["运费、发货、售后和退货分别是什么？"],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    ) == reply
+
+
 def test_price_is_rejected_when_latest_buyer_message_did_not_ask_for_it():
     with pytest.raises(ChatReplyValidationError, match="UNREQUESTED_PRICE"):
         validate_final_chat_reply(
-            "这款还有46支，目前报价2080元。",
+            "这款目前报价2080元。",
             confirmed_user_messages=["质量问题能退吗？"],
-            tool_summaries=[_summary({"stock_quantity": 46, "unit": "支"})],
+            tool_summaries=[],
             price_intent=False,
         )
 

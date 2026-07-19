@@ -9,7 +9,7 @@ from common.agent.context_builder import ContextBuilder
 from common.schemas.agent_tool_group import OpenAPIImportRequest
 from common.services.agent_execution_events import safe_event_summary
 from common.services.product_source_router import ProductSourceError, SafeProductHttpClient, validate_endpoint_path, validate_source_mapping
-from common.schemas.product_intelligence import ProductSearchInput
+from common.schemas.product_intelligence import InternalProductFacts, ProductSearchInput
 from common.services.product_source_router import ProductSourceRouter
 from common.services.openapi_import import capability_field_mapping, parse_openapi
 from common.services.openapi_runtime import mapped_input_schema
@@ -455,3 +455,42 @@ async def test_live_category_tree_preserves_children_without_raw_fields(monkeypa
     assert rows[0].direct_product_count == 4
     assert rows[0].subtree_product_count == 37
     assert rows[0].children[0].subtree_product_count == 12
+
+
+@pytest.mark.asyncio
+async def test_multi_source_search_and_detail_use_stable_source_scoped_ids(monkeypatch):
+    sources = [SimpleNamespace(id=11), SimpleNamespace(id=22)]
+    router = ProductSourceRouter(SimpleNamespace(), 7)
+    children = {}
+
+    class Child:
+        def __init__(self, source_id):
+            self.source_id = source_id
+
+        async def search_page(self, payload):
+            return [InternalProductFacts(
+                product_id=f"p-{self.source_id}",
+                title=f"商品 {self.source_id}",
+                category_id="rackets",
+                stock_quantity=self.source_id,
+                unit="支",
+            )], "exact"
+
+        async def product(self, product_id):
+            assert product_id == f"p-{self.source_id}"
+            return InternalProductFacts(product_id=product_id, title=f"商品 {self.source_id}", category_id="rackets")
+
+    async def resolve_all():
+        return sources
+
+    monkeypatch.setattr(router, "resolve_all", resolve_all)
+    monkeypatch.setattr(router, "_child", lambda source: children.setdefault(source.id, Child(source.id)))
+
+    rows, relation = await router.search_page(ProductSearchInput(query="商品", limit=5))
+    assert relation == "exact"
+    assert [row.product_id for row in rows] == ["src:11:p-11", "src:22:p-22"]
+    assert [row.category_id for row in rows] == ["src:11:rackets", "src:22:rackets"]
+
+    detail = await router.product("src:22:p-22")
+    assert detail.product_id == "src:22:p-22"
+    assert detail.category_id == "src:22:rackets"

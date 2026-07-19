@@ -1,16 +1,20 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.services.agent_draft_send_service import AgentDraftSendService, DraftSendError, SendCertainty
-from common.agent.runtime import AgentRuntime
+from common.agent.runtime import AgentRuntime, stable_source_message_id
 from common.services.agent_user_config_resolver import AgentUserConfigResolver
 from common.agent.pricing import draft_price_validation
-from common.models import AgentApprovalAction, AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, User, XYAccount
+from app.core.config import get_settings
+from common.models import AgentApprovalAction, AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentUserSettings, User, XYAccount
 from common.utils.auth_scope import is_admin_user
 
 router = APIRouter(prefix="/agent", tags=["Agent草稿"])
@@ -29,6 +33,20 @@ class Reconcile(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
+class InternalAutoSend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: int = Field(gt=0)
+    platform_user_id: int = Field(gt=0)
+    account_id: str = Field(min_length=1, max_length=80)
+
+
+class ObservedBuyerMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_message_id: str | None = Field(default=None, max_length=160)
+    content: str = Field(min_length=1, max_length=2000)
+    sent_at: datetime
+
+
 class CurrentConversation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cookie_id: str = Field(min_length=1, max_length=80)
@@ -36,10 +54,26 @@ class CurrentConversation(BaseModel):
     buyer_id: str | None = Field(default=None, max_length=80)
     item_id: str | None = Field(default=None, max_length=80)
     regenerate: bool = False
+    observed_buyer_messages: list[ObservedBuyerMessage] = Field(default_factory=list, max_length=20)
 
 
 def _is_debug(c: AgentConversation) -> bool:
     return c.cookie_id.startswith("debug:") or c.status == "debug"
+
+
+def _observed_source_ids(payload: CurrentConversation) -> set[str]:
+    result: set[str] = set()
+    for row in payload.observed_buyer_messages:
+        sent_at = row.sent_at.replace(tzinfo=timezone.utc) if row.sent_at.tzinfo is None else row.sent_at.astimezone(timezone.utc)
+        result.add((row.source_message_id or stable_source_message_id(
+            cookie_id=payload.cookie_id,
+            chat_id=payload.chat_id,
+            item_id=payload.item_id,
+            sender_id=payload.buyer_id or "buyer",
+            message_time=sent_at.isoformat(),
+            content=row.content,
+        )).strip())
+    return result
 
 
 async def conversation_for_user(session: AsyncSession, conversation_id: int, user: User) -> AgentConversation:
@@ -80,6 +114,40 @@ async def _latest_draft(session: AsyncSession, conversation_id: int, active_only
 
 async def _conversation_from_payload(session: AsyncSession, payload: CurrentConversation, user: User) -> AgentConversation | None:
     await account_for_user(session, payload.cookie_id, user)
+    if payload.observed_buyer_messages:
+        rows = sorted(payload.observed_buyer_messages, key=lambda row: row.sent_at)
+        now = datetime.now(timezone.utc)
+        newest = rows[-1].sent_at
+        newest = newest.replace(tzinfo=timezone.utc) if newest.tzinfo is None else newest.astimezone(timezone.utc)
+        if newest < now - timedelta(days=1) or newest > now + timedelta(minutes=5):
+            raise HTTPException(409, detail={"code": "AGENT_BUYER_MESSAGE_NOT_RECENT", "message": "只处理一天内最新买家消息"})
+        runtime = AgentRuntime(session)
+        conversation = None
+        for row in rows:
+            sent_at = row.sent_at.replace(tzinfo=timezone.utc) if row.sent_at.tzinfo is None else row.sent_at.astimezone(timezone.utc)
+            if sent_at < now - timedelta(days=1) or sent_at > newest:
+                continue
+            source_id = (row.source_message_id or stable_source_message_id(
+                cookie_id=payload.cookie_id,
+                chat_id=payload.chat_id,
+                item_id=payload.item_id,
+                sender_id=payload.buyer_id or "buyer",
+                message_time=sent_at.isoformat(),
+                content=row.content,
+            )).strip()
+            conversation = await runtime.record_incoming_message(
+                platform_user_id=user.id,
+                cookie_id=payload.cookie_id,
+                chat_id=payload.chat_id,
+                buyer_id=payload.buyer_id,
+                item_id=payload.item_id,
+                source_message_id=source_id,
+                content=row.content.strip(),
+                sent_at=sent_at,
+            )
+        if conversation is not None:
+            await session.flush()
+            return conversation
     return (await session.execute(select(AgentConversation).where(
         AgentConversation.cookie_id == payload.cookie_id,
         AgentConversation.chat_id == payload.chat_id,
@@ -106,15 +174,34 @@ async def current_draft(payload: CurrentConversation, current_user: User = Depen
     return view(d, c) if d else None
 
 
-async def _generate(session: AsyncSession, c: AgentConversation, user: User, regenerate: bool) -> dict:
+async def _generate(
+    session: AsyncSession,
+    c: AgentConversation,
+    user: User,
+    regenerate: bool,
+    observed_source_ids: set[str] | None = None,
+) -> dict:
     existing = await _latest_draft(session, c.id, active_only=True)
     if existing and not regenerate:
         return view(existing, c)
     if existing:
         await AgentDraftSendService(session).supersede(draft=existing, actor_user_id=user.id, reason="regenerate")
-    source = (await session.execute(select(AgentConversationMessage).where(
-        AgentConversationMessage.conversation_id == c.id, AgentConversationMessage.role == "user",
-    ).order_by(AgentConversationMessage.created_at.desc()).limit(1))).scalars().first()
+    source_query = select(AgentConversationMessage).where(
+        AgentConversationMessage.conversation_id == c.id,
+        AgentConversationMessage.role == "user",
+        AgentConversationMessage.agent_run_id.is_(None),
+    )
+    if observed_source_ids:
+        source_query = source_query.where(AgentConversationMessage.source_message_id.in_(observed_source_ids))
+    source = (await session.execute(source_query.order_by(
+        AgentConversationMessage.sent_at.asc(),
+        AgentConversationMessage.created_at.asc(),
+        AgentConversationMessage.id.asc(),
+    ).limit(1))).scalars().first()
+    if source is None:
+        source = (await session.execute(select(AgentConversationMessage).where(
+            AgentConversationMessage.conversation_id == c.id, AgentConversationMessage.role == "user",
+        ).order_by(AgentConversationMessage.created_at.desc()).limit(1))).scalars().first()
     if not source:
         raise HTTPException(409, detail={"code": "AGENT_NO_BUYER_MESSAGE", "message": "当前会话没有可用于生成草稿的买家消息"})
     config = await AgentUserConfigResolver(session).resolve(user.id, request_source="manual_draft", xy_account_id=c.cookie_id)
@@ -122,11 +209,24 @@ async def _generate(session: AsyncSession, c: AgentConversation, user: User, reg
         platform_user_id=user.id, resolved_config=config,
         cookie_id=c.cookie_id, chat_id=c.chat_id, buyer_id=c.buyer_id, item_id=c.item_id,
         source_message_id=source.source_message_id, content=source.content, force=regenerate,
+        pending_source_message_ids=observed_source_ids,
     )
     await session.commit()
     if result.status == "draft_pending":
         d = (await session.execute(select(AgentReplyDraft).where(AgentReplyDraft.agent_run_id == result.run_id))).scalar_one_or_none()
         if d:
+            if config.auto_send_enabled:
+                account = await account_for_user(session, c.cookie_id, user)
+                if account.status == "active":
+                    try:
+                        d, _, _ = await AgentDraftSendService(session).send(
+                            platform_user_id=user.id,
+                            draft=d,
+                            conversation=c,
+                            actor_user_id=user.id,
+                        )
+                    except DraftSendError:
+                        pass
             return view(d, c)
     if result.error_code == "AGENT_CONVERSATION_BUSY":
         raise HTTPException(409, detail={"code": result.error_code, "message": "草稿正在生成"})
@@ -138,7 +238,57 @@ async def generate_current(payload: CurrentConversation, current_user: User = De
     c = await _conversation_from_payload(session, payload, current_user)
     if not c:
         raise HTTPException(409, detail={"code": "AGENT_NO_BUYER_MESSAGE", "message": "当前会话没有可用于生成草稿的买家消息"})
-    return await _generate(session, c, current_user, payload.regenerate)
+    return await _generate(session, c, current_user, payload.regenerate, _observed_source_ids(payload) or None)
+
+
+@router.post("/drafts/internal/auto-send")
+async def internal_auto_send(
+    payload: InternalAutoSend,
+    x_agent_autosend_token: str = Header(default=""),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    expected = get_settings().agent_autosend_service_token
+    if not expected or not x_agent_autosend_token or not secrets.compare_digest(expected, x_agent_autosend_token):
+        raise HTTPException(status_code=403, detail={"code": "AGENT_AUTOSEND_INTERNAL_FORBIDDEN"})
+    run = await session.get(AgentRun, payload.run_id)
+    if run is None or run.platform_user_id != payload.platform_user_id or run.status != "draft_pending":
+        raise HTTPException(status_code=409, detail={"code": "AGENT_AUTOSEND_RUN_NOT_READY"})
+    conversation = await session.get(AgentConversation, run.conversation_id)
+    if conversation is None or conversation.cookie_id != payload.account_id or _is_debug(conversation):
+        raise HTTPException(status_code=409, detail={"code": "AGENT_AUTOSEND_SCOPE_MISMATCH"})
+    setting = (await session.execute(select(AgentUserSettings).where(
+        AgentUserSettings.platform_user_id == payload.platform_user_id,
+    ))).scalar_one_or_none()
+    if not setting or not setting.enabled or setting.trigger_mode != "incoming_draft" or not getattr(setting, "auto_send_enabled", False):
+        raise HTTPException(status_code=409, detail={"code": "AGENT_AUTOSEND_DISABLED"})
+    account = (await session.execute(select(XYAccount).where(
+        XYAccount.account_id == payload.account_id,
+        XYAccount.owner_id == payload.platform_user_id,
+    ))).scalar_one_or_none()
+    if account is None or account.status != "active":
+        raise HTTPException(status_code=409, detail={"code": "AGENT_ACCOUNT_UNAVAILABLE"})
+    draft_row = (await session.execute(select(AgentReplyDraft).where(
+        AgentReplyDraft.agent_run_id == run.id,
+    ))).scalar_one_or_none()
+    if draft_row is None:
+        raise HTTPException(status_code=409, detail={"code": "AGENT_AUTOSEND_DRAFT_MISSING"})
+    try:
+        sent, result, duplicate = await AgentDraftSendService(session).send(
+            platform_user_id=payload.platform_user_id,
+            draft=draft_row,
+            conversation=conversation,
+            actor_user_id=payload.platform_user_id,
+        )
+    except DraftSendError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code}) from exc
+    return {
+        "success": result.certainty == SendCertainty.CONFIRMED_SUCCESS,
+        "draft_id": sent.id,
+        "status": sent.status,
+        "duplicate": duplicate,
+        "certainty": result.certainty.value,
+        "error_code": result.safe_error_code,
+    }
 
 
 @router.get("/conversations/{conversation_id}/draft")
@@ -151,7 +301,13 @@ async def draft(conversation_id: int, current_user: User = Depends(deps.get_curr
 @router.post("/conversations/{conversation_id}/generate-draft")
 async def generate(conversation_id: int, payload: CurrentConversation | None = None, current_user: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
     c = await conversation_for_user(session, conversation_id, current_user)
-    return await _generate(session, c, current_user, bool(payload and payload.regenerate))
+    return await _generate(
+        session,
+        c,
+        current_user,
+        bool(payload and payload.regenerate),
+        _observed_source_ids(payload) or None if payload else None,
+    )
 
 
 @router.put("/drafts/{draft_id}")

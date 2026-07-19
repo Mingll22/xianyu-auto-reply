@@ -7,9 +7,11 @@ export interface DebugSessionRecovery {
   source: DebugSessionRecoverySource
 }
 
+const UUID_SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 const normalizeSessionId = (value: string | null | undefined) => {
   const normalized = value?.trim() || ''
-  return normalized || null
+  return UUID_SESSION_ID_PATTERN.test(normalized) ? normalized : null
 }
 
 export function getInitialDebugSession(search: string, storedSessionId: string | null): DebugSessionRecovery {

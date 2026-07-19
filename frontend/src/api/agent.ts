@@ -12,6 +12,7 @@ export interface AgentSettings {
   settings_version: number
   prompt_version: number
   enabled: boolean
+  auto_send_enabled: boolean
   provider_preset: 'deepseek_official'
   base_url: string
   active_credential_id: number | null
@@ -205,6 +206,8 @@ export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'o
 export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unknown'
 export interface DebugLinkedItem { catalog_id:number; item_id:string; title:string; status:string; image_url?:string|null; category?:string|null; linked_product_id?:string|null; detail_path:string; snapshot_hash:string }
 export interface DebugSourceConversation { id:number; buyer_name:string; account_name:string; item_title:string|null; last_message_preview:string|null; last_message_at:string|null; message_count:number; linked_item:DebugLinkedItem|null }
+export interface DebugPromptBlock { key:'BASE'|'CUSTOM'|'POLICY'|'SALES';title:string;version:string|number;content_visibility:'hash_only'|'safe_content';content_hash?:string;content?:string;character_count:number;rule_count?:number;summary:string }
+export interface DebugTraceMessage { message_id?:string|null;role:string;content?:string;origin?:string|null;source?:string|null;content_hash?:string;content_length?:number;content_recovered?:boolean;created_at?:string|null }
 export interface DebugStepDetail {
   phase?: string | null; provider?: string | null; model?: string | null; request_type?: string | null; run_source?: string | null; attempt?: number | null
   latency_ms?: number | null; prompt_tokens?: number | null; completion_tokens?: number | null; cached_prompt_tokens?:number|null; total_tokens?: number | null; finish_reason?: string | null; tool_call_count?: number | null; retry_index?: number | null; effective_prompt_hash?: string | null; resolved_config_hash?: string | null
@@ -213,15 +216,17 @@ export interface DebugStepDetail {
   history_message_count?: number | null; message_window_count?: number | null; historical_run_count?: number | null; grounded_evidence_count?: number | null; trusted_product_id_count?: number | null; truncated?: boolean | null; truncation_reason?: string | null; token_budget_summary?: string | null; token_budget?: number | null; allowed_tool_count?: number | null; settings_version?: number | null; credential_version?: number | null; source_id?: number | null; source_version?: number | null; source_hash?: string | null; item_attached?: boolean | null
   plain_text_check?: boolean; markdown_check?: boolean; product_limit_check?: boolean; price_wording_check?: boolean; inventory_commitment_check?: boolean; internal_field_leak_check?: boolean; correction_triggered?: boolean; correction_count?: number; validation_code?: string | null
   error?: AgentErrorInfo | null; retryable?: boolean; action?: string | null; event_type?: string | null; correlation_id?: string | null
-  user_message?: string; safe_history?: Array<{role:string;content:string}>; tool_names?: string[]; tool_schema_summary?: string; system_prompt_hash?: string; temperature?: number; max_tokens?: number; tool_choice?: string; timeout_seconds?: number
+  user_message?: string; safe_history?: DebugTraceMessage[]; tool_names?: string[]; tool_schema_summary?: string; system_prompt_hash?: string; temperature?: number; max_tokens?: number; tool_choice?: string; timeout_seconds?: number
   assistant_content?: string; tool_calls?: Array<{name:string;arguments:Record<string, string|number|boolean>}>; candidate_answer?: string; validation_rules?: Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';error_code?:string}>; correction_reason?: string; owner_isolation?: string; debug_mode?: boolean; price_intent?: boolean; quote_requested?: boolean
   validation?: string; context_hash?: string; event_sequence_start?: number; event_sequence_end?: number; raw_event_sequences?: number[]
   why?: string; data_flow?: {input?:string;process?:string;output?:string}; linked_item?:DebugLinkedItem|null; linked_item_snapshot_hash?:string|null; session_id?:string|null; request_id?:string|null; run_id?:number|null; received_at?:string|null
   business_prompt?:string; prompt_version?:number; platform_prompt_version?:string; credential_health?:string; max_tool_rounds?:number; pricing_status?:string
+  prompt_composition?:DebugPromptBlock[]; safety_policy_version?:number; safety_policy_hash?:string; sales_policy_version?:number; sales_policy_hash?:string
   sales_policy_public?:Record<string,unknown>; selected_reply_policies?:Array<{policy_id:number;version:number;instructions:string;safety_constraints:string[]}>
-  history_messages?:Array<{role:string;content:string;created_at?:string|null}>; role_counts?:Record<string,number>; intent_details?:Record<string, string|number|boolean|null>; decision_type?:'CALL_TOOL'|'ANSWER'|'CONTINUE'|'CORRECT_ANSWER'
+  history_messages?:DebugTraceMessage[]; role_counts?:Record<string,number>; intent_details?:Record<string, string|number|boolean|null>; decision_type?:'CALL_TOOL'|'ANSWER'|'CONTINUE'|'CORRECT_ANSWER'
   validation_checks?:Array<{name:string;status:'PASS'|'FAIL'|'NOT_APPLICABLE';check_object?:string;grounded_evidence?:string[];failure_fragment?:string|null;error_code?:string|null;allow_correction?:boolean}>; failure_fragment?:string|null; failure_evidence?:string|null; allow_correction?:boolean
   correction_instruction?:string|null; previous_candidate?:string|null; corrected_candidate?:string|null; operation_kind?:string; operation_index?:number; span_id?:string; parent_span_id?:string
+  terminal_inferred?:boolean; terminal_evidence?:string|null
   child_calls?:Array<{tool_call_id:string;tool_name:string;arguments:Record<string,unknown>;output:Record<string,unknown>;latency_ms:number;status:'success'|'failed';error_code?:string|null;span_id?:string;parent_span_id?:string}>
   client_submitted_at?:string|null;server_received_at?:string|null;processing_started_at?:string|null;completed_at?:string|null;client_to_server_latency_ms?:number|null;queue_duration_ms?:number|null;processing_duration_ms?:number|null;total_duration_ms?:number|null
 }

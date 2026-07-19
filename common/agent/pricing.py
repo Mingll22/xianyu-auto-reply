@@ -149,6 +149,12 @@ def target_price_fen(cost_fen: int, target_margin_bps: int) -> int:
 
 
 def validate_policy_values(policy: Any) -> None:
+    from common.agent.policies import validate_public_fulfillment_policy
+
+    try:
+        validate_public_fulfillment_policy(policy)
+    except ValueError as exc:
+        raise PricingError("pricing_policy_invalid") from exc
     if str(policy.currency) != _CURRENCY:
         raise PricingError("pricing_policy_invalid")
     if not 1 <= int(policy.quote_ttl_seconds) <= 86_400 or not 1 <= int(policy.price_freshness_seconds) <= 31_536_000 or int(policy.max_quantity) < 1:

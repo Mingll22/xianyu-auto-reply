@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
@@ -106,6 +107,8 @@ def safe_historical_debug_message_content(role: object, content: object) -> str:
     text = content if isinstance(content, str) else ""
     if role == "user":
         return text
+    if role == "tool":
+        return _safe_historical_tool_message_content(text)
     if _HISTORICAL_MESSAGE_SENSITIVE.search(text) or _HISTORICAL_NUMERIC_DESCRIPTION.search(text):
         return "旧版回复包含未验证价格信息，已隐藏" if role == "assistant" else "旧版商品记录已安全隐藏内部价格信息"
     return text
@@ -121,8 +124,7 @@ def safe_historical_product_projection(
     data = row if isinstance(row, dict) else {}
     keys = (
         "product_id", "brand", "model_or_sku", "category_path",
-        "availability_state", "stock_quantity", "unit",
-        "image_available", "updated_at",
+        "availability_state", "image_available", "updated_at",
     )
     safe = {key: data.get(key) for key in keys}
     safe["title"] = sanitize_historical_product_title(data.get("title"))
@@ -145,6 +147,77 @@ def safe_historical_product_projection(
             else None
         )
     return safe
+
+
+def _safe_historical_tool_message_content(text: str) -> str:
+    """Turn persisted tool messages into a bounded allowlisted JSON projection.
+
+    Older Execution Events can contain a JSON string truncated mid-object.  A
+    failed parse must never make the UI fall back to rendering that raw string.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if _HISTORICAL_MESSAGE_SENSITIVE.search(stripped):
+        return "旧版商品记录已安全隐藏内部价格信息"
+
+    parsed: object = None
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            parsed = None
+
+    rows: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        raw_rows = parsed.get("items")
+        if not isinstance(raw_rows, list):
+            raw_item = parsed.get("item")
+            raw_rows = [raw_item] if isinstance(raw_item, dict) else []
+        for raw in raw_rows[:10]:
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("category_id") and raw.get("category_name") and not raw.get("title"):
+                rows.append({
+                    "category_id": str(raw.get("category_id"))[:128],
+                    "category_name": str(raw.get("category_name"))[:200],
+                    "path": str(raw.get("path") or "")[:500] or None,
+                })
+            else:
+                rows.append(safe_historical_product_projection(raw))
+    elif isinstance(parsed, list):
+        for raw in parsed[:10]:
+            if isinstance(raw, dict):
+                rows.append(safe_historical_product_projection(raw))
+
+    if rows:
+        return json.dumps({"items": rows}, ensure_ascii=False, separators=(",", ":"))
+
+    # Recover only product titles from a legacy JSON string cut off by the old
+    # 1000/4000-character event limit.  No other fragment crosses this boundary.
+    titles: list[str] = []
+    for match in re.finditer(r'"(?:title|display_name)"\s*:\s*"((?:\\.|[^"\\])*)"', stripped):
+        try:
+            decoded = json.loads(f'"{match.group(1)}"')
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        title = sanitize_historical_product_title(decoded)
+        if title and title not in titles:
+            titles.append(title)
+        if len(titles) >= 3:
+            break
+    if titles:
+        return json.dumps(
+            {"items": [{"title": title} for title in titles], "historical_projection": "truncated"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    if stripped.startswith(("{", "[")) or any(
+        marker in stripped.casefold()
+        for marker in ("stock_quantity", "reported_quantity", '"unit"', "raw_json")
+    ):
+        return "旧版工具消息已按安全边界隐藏"
+    return stripped[:1000]
 
 
 class _ToolModel(BaseModel):
@@ -269,8 +342,6 @@ def _safe_product(row: InternalProductFacts) -> dict[str, Any]:
         primary_category=row.primary_category,
         secondary_category=row.secondary_category,
         availability_state=row.availability_state,
-        stock_quantity=row.stock_quantity,
-        unit=row.unit,
         image_available=row.image_available,
         updated_at=row.updated_at,
     ).model_dump()
@@ -407,10 +478,10 @@ class ProductToolRegistry:
 
     @classmethod
     def default(cls) -> "ProductToolRegistry":
-        product_fields = ("product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "primary_category", "secondary_category", "availability_state", "stock_quantity", "unit", "image_available", "updated_at")
+        product_fields = ("product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "primary_category", "secondary_category", "availability_state", "image_available", "updated_at")
         return cls((
             ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
-            ProductToolDefinition("product.search_products", "v1", "搜索当前用户已配置商品库；关键词用 query，类别文本用 category_re；最多返回 3 条，可返回已启用映射的库存数量与单位，不返回批发成本或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 3, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
+            ProductToolDefinition("product.search_products", "v1", "搜索当前用户已配置商品库；关键词用 query，类别文本用 category_re；最多返回 3 条，不返回库存数量、批发成本或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 3, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
             ProductToolDefinition("product.get_product_detail", "v1", "仅查询当前会话已搜索到且未过期的商品 ID。", ProductDetailInput, ModelSafeProductDetailResponse, 8, 1, _ERROR_CODES, "current_user.product_intelligence_enabled", _get_product_detail, (*product_fields, "specification", "description"), (*product_fields, "specification", "description")),
             ProductToolDefinition("pricing.propose_quote", "v1", "根据当前用户策略为已验证商品生成公开报价；不得自行计算或改写价格。", ProposeQuoteInput, PublicQuoteDTO, 8, 1, PRICING_ERROR_CODES, "current_user.product_intelligence_enabled_and_pricing_enabled", _propose_quote, ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"), ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")),
         ))

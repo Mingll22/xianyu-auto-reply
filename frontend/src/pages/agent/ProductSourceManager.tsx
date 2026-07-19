@@ -15,7 +15,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  activateProductSource,
   createProductSource,
   debugAgentTool,
   deleteProductSource,
@@ -311,6 +310,7 @@ export function ProductSourceManager() {
   const [openApiError, setOpenApiError] = useState<string | null>(null);
   const [sourceQuery, setSourceQuery] = useState("");
   const [toolQuery, setToolQuery] = useState("");
+  const [sourceAction, setSourceAction] = useState<{ id: number; kind: "toggle" | "delete" } | null>(null);
   const openApiFileRef = useRef<HTMLInputElement | null>(null);
   const load = useCallback(async () => {
     try {
@@ -325,10 +325,7 @@ export function ProductSourceManager() {
       setGroups(nextGroups);
       setSelectedSourceId(
         (current) =>
-          current ||
-          nextItems.find((item) => item.active)?.id ||
-          nextItems[0]?.id ||
-          null,
+          (current && nextItems.some((item) => item.id === current) ? current : nextItems[0]?.id) || null,
       );
       setError(null);
     } catch (cause) {
@@ -398,22 +395,27 @@ export function ProductSourceManager() {
     }
   };
   const action = async (
-    kind: "activate" | "toggle" | "delete",
+    kind: "toggle" | "delete",
     source: ProductSource,
   ) => {
+    if (sourceAction) return;
+    if (kind === "delete" && !window.confirm("删除该数据源？此操作不会影响其他数据源。")) return;
+    setSourceAction({ id: source.id, kind });
+    setError(null);
     try {
-      if (kind === "activate") await activateProductSource(source.id);
-      else if (kind === "toggle")
+      if (kind === "toggle")
         source.enabled
           ? await disableProductSource(source.id)
           : await enableProductSource(source.id);
       else {
-        if (!window.confirm("删除该数据源？激活状态必须先解除。")) return;
         await deleteProductSource(source.id);
       }
       await load();
+      setNotice(kind === "delete" ? "数据源已删除。" : source.enabled ? "数据源已停用，Agent 将不再访问其中的数据。" : "数据源已启动，Agent 现在可以访问其中的数据。");
     } catch (cause) {
       setError(getApiErrorMessage(cause, "操作未完成"));
+    } finally {
+      setSourceAction(null);
     }
   };
   const selectedSource =
@@ -566,9 +568,9 @@ export function ProductSourceManager() {
             </label>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
-            {visibleSources.map(source=>{const group=groups.find(item=>item.provider_source_id===source.id);const selected=source.id===selectedSourceId;return <button type="button" key={source.id} onClick={()=>{setSelectedSourceId(source.id);setSourceTab("overview");setToolQuery("");}} className={`mb-1.5 grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-lg border px-3 py-3 text-left transition ${selected?"border-emerald-300 bg-emerald-50 shadow-sm dark:border-emerald-800 dark:bg-emerald-950/30":"border-transparent hover:border-slate-200 hover:bg-slate-50 dark:hover:border-slate-700 dark:hover:bg-slate-800"}`}>
-              <span className="min-w-0"><strong className="block truncate text-sm font-semibold text-slate-950 dark:text-white">{source.name}</strong><span className="mt-0.5 block truncate text-[11px] text-slate-500">v{source.version} · {source.enabled?"已启用":"已停用"}</span></span>
-              <span className="flex flex-col items-end gap-1"><span className="text-xs font-semibold tabular-nums text-slate-700">{group?.tools.length||0} 个工具</span>{source.active&&<span className="rounded-full bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white">当前</span>}</span>
+            {visibleSources.map(source=>{const group=groups.find(item=>item.provider_source_id===source.id);const selected=source.id===selectedSourceId;return <button type="button" key={source.id} onClick={()=>{setSelectedSourceId(source.id);setSourceTab("overview");setToolQuery("");}} className={`mb-1.5 w-full rounded-lg border px-3 py-3 text-left transition ${selected?"border-emerald-300 bg-emerald-50 shadow-sm dark:border-emerald-800 dark:bg-emerald-950/30":"border-transparent hover:border-slate-200 hover:bg-slate-50 dark:hover:border-slate-700 dark:hover:bg-slate-800"}`}>
+              <span className="flex min-w-0 items-center gap-2"><span className={`h-2 w-2 shrink-0 rounded-full ${source.enabled?"bg-emerald-500":"bg-slate-300"}`}/><strong className="min-w-0 flex-1 truncate text-[15px] font-semibold tracking-tight text-slate-950 dark:text-white">{source.name}</strong></span>
+              <span className="mt-2 flex items-center justify-between gap-3 text-[11px] text-slate-500"><span className="tabular-nums">版本 v{source.version}</span><span className="font-semibold tabular-nums text-slate-700 dark:text-slate-300">{group?.tools.length||0} 个工具</span></span>
             </button>})}
             {!visibleSources.length&&<div className="px-4 py-10 text-center"><Database className="mx-auto text-slate-300" size={26}/><p className="mt-2 text-sm font-medium text-slate-600">{items.length?"没有匹配的数据源":"还没有数据源"}</p></div>}
           </div>
@@ -577,8 +579,8 @@ export function ProductSourceManager() {
           {selectedSource ? <>
             <header className="shrink-0 border-b border-slate-200 bg-white px-5 pt-4 dark:border-slate-700 dark:bg-slate-900">
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2"><h3 className="truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-white">{selectedSource.name}</h3><AgentStatusTag value={selectedSource.enabled?"enabled":"disabled"}/>{selectedSource.active&&<span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">当前生效</span>}</div>
-                <div className="flex shrink-0 gap-2"><button type="button" className={agentSecondaryButtonClass} onClick={()=>void action("toggle",selectedSource)}><Power size={15}/>{selectedSource.enabled?"停用":"启用"}</button>{!selectedSource.active&&<button type="button" className={agentPrimaryButtonClass} onClick={()=>void action("activate",selectedSource)}>设为当前</button>}</div>
+                <h3 className="min-w-0 truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-white">{selectedSource.name}</h3>
+                <div className="flex shrink-0 items-center gap-2"><AgentStatusTag value={selectedSource.enabled?"enabled":"disabled"}/><button type="button" disabled={sourceAction !== null} className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm font-semibold transition disabled:cursor-wait disabled:opacity-55 ${selectedSource.enabled?"border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100":"border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800"}`} onClick={()=>void action("toggle",selectedSource)}><Power size={15}/>{sourceAction?.id===selectedSource.id&&sourceAction.kind==="toggle"?(selectedSource.enabled?"正在停用…":"正在启动…"):(selectedSource.enabled?"停用":"启动")}</button></div>
               </div>
               <nav className="mt-4 flex gap-6 overflow-x-auto" role="tablist" aria-label="数据源详情标签">{([['overview','数据源介绍'],['tools','工具列表'],['settings','设置'],['health','健康测试']] as const).map(([key,label])=><button type="button" key={key} role="tab" aria-selected={sourceTab===key} className={`shrink-0 border-b-2 pb-3 text-sm font-semibold transition ${sourceTab===key?"border-emerald-600 text-emerald-800":"border-transparent text-slate-500 hover:text-slate-800"}`} onClick={()=>setSourceTab(key)}>{label}</button>)}</nav>
             </header>
@@ -586,13 +588,13 @@ export function ProductSourceManager() {
               {sourceTab === "overview" && <div className="w-full p-6"><h4 className="text-base font-semibold text-slate-950 dark:text-white">数据源介绍</h4><p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">该数据源通过当前工具的字段树映射向 Agent 提供只读商品能力；业务字段由管理员逐项决定是否映射，凭据和原始响应仍留在服务端边界内。</p><dl className="mt-6 divide-y divide-slate-200 border-y border-slate-200 dark:divide-slate-700 dark:border-slate-700">{[
                 ["Base URL",selectedSource.base_url,"font-mono break-all"],
                 ["工具数量",`${selectedTools.length} 个`,"font-semibold tabular-nums"],
-                ["访问方式","只读 GET · SSRF 防护",""],
+                ["访问方式","只读 GET",""],
                 ["认证方式",selectedSource.authentication_type==="none"?"无需认证":"受保护凭据引用",""],
                 ["请求超时",`${selectedSource.timeout_seconds} 秒`,"tabular-nums"],
               ].map(([label,value,className])=><div key={label} className="grid grid-cols-[minmax(110px,.32fr)_minmax(0,1fr)] items-baseline gap-4 py-3"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className={`text-[15px] font-semibold text-slate-950 dark:text-slate-100 ${className}`}>{value}</dd></div>)}</dl></div>}
-              {sourceTab === "tools" && <div className="flex h-full min-h-0 flex-col p-5">
-                <div className="mb-3 grid shrink-0 grid-cols-[minmax(0,1fr)_minmax(220px,320px)] items-center gap-3"><div className="flex min-w-0 items-baseline gap-2"><h4 className="text-base font-semibold text-slate-950 dark:text-white">工具列表</h4><span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-600">{selectedTools.length} 个</span></div><label className="relative block"><Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={14}/><input aria-label="搜索工具" className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" placeholder="搜索名称、ID 或路径" value={toolQuery} onChange={(event)=>setToolQuery(event.target.value)}/></label></div>
-                <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900" data-testid="tool-table">
+              {sourceTab === "tools" && <div className="flex h-full min-h-0 flex-col">
+                <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_minmax(220px,320px)] items-center gap-3 border-b border-slate-200 bg-white px-5 py-3 dark:border-slate-700 dark:bg-slate-900"><div className="flex min-w-0 items-baseline gap-2"><h4 className="text-base font-semibold text-slate-950 dark:text-white">工具列表</h4><span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-600">{selectedTools.length} 个</span></div><label className="relative block"><Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={14}/><input aria-label="搜索工具" className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" placeholder="搜索名称、ID 或路径" value={toolQuery} onChange={(event)=>setToolQuery(event.target.value)}/></label></div>
+                <div className="min-h-0 flex-1 overflow-auto bg-white dark:bg-slate-900" data-testid="tool-table">
                   <div className="min-w-[920px]">
                     <div className="grid h-10 grid-cols-[minmax(150px,1fr)_minmax(220px,1.35fr)_minmax(220px,1.35fr)_92px_150px] items-center gap-4 border-b border-slate-200 bg-slate-50 px-4 text-xs font-semibold text-slate-500 dark:border-slate-700 dark:bg-slate-800"><span>工具名称</span><span>稳定 ID</span><span>请求</span><span>状态</span><span className="text-right">操作</span></div>
                     <div className="divide-y divide-slate-100 dark:divide-slate-800">{visibleTools.map(tool=><div key={tool.id} className="grid h-14 grid-cols-[minmax(150px,1fr)_minmax(220px,1.35fr)_minmax(220px,1.35fr)_92px_150px] items-center gap-4 px-4 text-sm hover:bg-slate-50/80 dark:hover:bg-slate-800/60" data-testid="tool-row">
@@ -606,7 +608,7 @@ export function ProductSourceManager() {
                   </div>
                 </div>
               </div>}
-              {sourceTab === "settings" && <div className="w-full p-6"><div className="flex items-center justify-between gap-3"><h4 className="text-base font-semibold text-slate-950 dark:text-white">设置</h4><button type="button" className={agentPrimaryButtonClass} onClick={()=>open(selectedSource)}><Settings2 size={15}/>编辑设置</button></div><dl className="mt-5 divide-y divide-slate-200 border-y border-slate-200">{[["Base URL",selectedSource.base_url],["认证方式",selectedSource.authentication_type==="none"?"无需认证":"受保护凭据引用（不回显 secret）"],["请求超时",`${selectedSource.timeout_seconds} 秒`],["当前版本",`v${selectedSource.version}`]].map(([label,value])=><div key={label} className="grid grid-cols-[minmax(110px,.32fr)_minmax(0,1fr)] items-baseline gap-4 py-3"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className="break-all text-[15px] font-semibold text-slate-950">{value}</dd></div>)}</dl><button type="button" className="mt-6 inline-flex items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50" onClick={()=>void action("delete",selectedSource)}><Trash2 size={15}/>删除数据源</button></div>}
+              {sourceTab === "settings" && <div className="w-full p-6"><div className="flex items-center justify-between gap-3"><h4 className="text-base font-semibold text-slate-950 dark:text-white">设置</h4><button type="button" className={agentPrimaryButtonClass} onClick={()=>open(selectedSource)}><Settings2 size={15}/>编辑设置</button></div><dl className="mt-5 divide-y divide-slate-200 border-y border-slate-200">{[["Base URL",selectedSource.base_url],["认证方式",selectedSource.authentication_type==="none"?"无需认证":"受保护凭据引用（不回显 secret）"],["请求超时",`${selectedSource.timeout_seconds} 秒`],["当前版本",`v${selectedSource.version}`]].map(([label,value])=><div key={label} className="grid grid-cols-[minmax(110px,.32fr)_minmax(0,1fr)] items-baseline gap-4 py-3"><dt className="text-xs font-medium text-slate-500">{label}</dt><dd className="break-all text-[15px] font-semibold text-slate-950">{value}</dd></div>)}</dl><button type="button" disabled={sourceAction !== null} className="mt-6 inline-flex items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-wait disabled:opacity-55" onClick={()=>void action("delete",selectedSource)}><Trash2 size={15}/>{sourceAction?.id===selectedSource.id&&sourceAction.kind==="delete"?"正在删除…":"删除数据源"}</button></div>}
               {sourceTab === "health" && <div className="w-full p-6"><h4 className="text-base font-semibold text-slate-950 dark:text-white">健康测试</h4><div className="mt-5 flex items-center justify-between gap-4 border-y border-slate-200 py-4"><div className="flex items-center gap-3"><span className={`h-2.5 w-2.5 rounded-full ${selectedSource.last_test_status==="healthy"?"bg-emerald-500":"bg-slate-300"}`}/><span className="text-[15px] font-semibold text-slate-950">{selectedSource.last_test_status==="healthy"?"最近一次工具执行成功":"暂无工具执行记录"}</span></div><button type="button" className={agentSecondaryButtonClass} onClick={()=>setSourceTab("tools")}>查看工具</button></div></div>}
             </div>
           </> : <div className="flex h-full items-center justify-center text-sm font-medium text-slate-500">请选择或创建数据源</div>}

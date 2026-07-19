@@ -1,7 +1,7 @@
 """商品情报 DTO 分层。
 
-上游响应只在 adapter 内以 ``dict`` 短暂存在。库存数量与单位是可配置的
-对客商品事实；批发价仍只作为定价引擎输入，不能冒充最终销售价。
+上游响应只在 adapter 内以 ``dict`` 短暂存在。库存数量与单位只保留在
+内部事实及 owner-scoped 管理投影中，不进入模型或 Debug DTO。
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class StrictModel(BaseModel):
 class ProductSearchInput(StrictModel):
     query: str = Field(default="", max_length=100, description="买家提供的商品名称、型号或关键词，不得自行补全品牌")
     brand: str | None = Field(default=None, max_length=100, description="可选品牌过滤；只有上下文已有明确品牌事实时使用")
-    category_id: str | None = Field(default=None, max_length=64, description="分类树的稳定分类 ID")
+    category_id: str | None = Field(default=None, max_length=128, description="分类树的稳定分类 ID")
     category_re: str | None = Field(default=None, max_length=100, description="分类名称文本过滤")
     usercode: str | None = Field(default=None, max_length=200, description="完整或部分 SKU/usercode")
     fullname: str | None = Field(default=None, max_length=500, description="完整商品名称过滤")
@@ -55,14 +55,14 @@ class ProductSearchInput(StrictModel):
 class InternalProductFacts(StrictModel):
     """Server-internal mapped product facts parsed from a raw upstream row."""
 
-    product_id: str = Field(min_length=1, max_length=64, validation_alias=AliasChoices("product_id", "id"))
+    product_id: str = Field(min_length=1, max_length=128, validation_alias=AliasChoices("product_id", "id"))
     title: str = Field(min_length=1, max_length=500)
     display_name: str | None = Field(default=None, max_length=500)
     brand: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)
     sku: str | None = Field(default=None, max_length=200)
     model_or_sku: str | None = Field(default=None, max_length=200, validation_alias=AliasChoices("model_or_sku", "sku"))
-    category_id: str | None = Field(default=None, max_length=64)
+    category_id: str | None = Field(default=None, max_length=128)
     category_name: str | None = Field(default=None, max_length=200)
     category_path: str | None = Field(default=None, max_length=500)
     primary_category: str | None = Field(default=None, max_length=200)
@@ -92,9 +92,7 @@ class ModelSafeProduct(StrictModel):
     category_path: str | None = Field(default=None, description="从 matched_category_path_compact 派生的完整分类路径")
     primary_category: str | None = Field(default=None, description="完整分类路径的一级分类")
     secondary_category: str | None = Field(default=None, description="完整分类路径的二级分类")
-    availability_state: str = Field(default="unknown", description="根据已映射库存事实派生的可用性状态")
-    stock_quantity: float | None = Field(default=None, ge=0, description="当前数据源映射的库存数量")
-    unit: str | None = Field(default=None, max_length=40, description="库存单位")
+    availability_state: str = Field(default="unknown", description="根据已映射库存事实派生的非数值可用性状态")
     image_available: bool = Field(default=False, description="是否存在可用图片，不返回图片 URL")
     updated_at: str | None = Field(default=None, description="商品事实最近更新时间")
 
@@ -120,7 +118,7 @@ class ModelSafeCategoryPage(StrictModel):
 
 
 class ModelSafeProductSearchPage(StrictModel):
-    items: list[ModelSafeProduct] = Field(max_length=10, description="商品候选，可包含已启用映射的库存数量；不包含批发成本")
+    items: list[ModelSafeProduct] = Field(max_length=10, description="商品候选，不包含库存数量、批发成本或来源信息")
     next_cursor: str | None = Field(default=None, description="下一页安全游标")
     total_relation: str = Field(description="返回数量与完整结果集的关系")
 

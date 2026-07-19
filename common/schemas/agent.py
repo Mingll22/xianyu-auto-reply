@@ -18,6 +18,7 @@ ALLOWED_TOOL_NAMES = set(DEFAULT_ALLOWED_TOOLS)
 
 class AgentSettingsUpdate(BaseModel):
     enabled: bool | None = None
+    auto_send_enabled: bool | None = None
     provider_preset: Literal["deepseek_official"] | None = None
     base_url: str | None = Field(default=None, max_length=512)
     default_model: str | None = Field(default=None, min_length=1, max_length=120)
@@ -26,7 +27,7 @@ class AgentSettingsUpdate(BaseModel):
     thinking_enabled: bool | None = None
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     system_prompt: str | None = Field(default=None, max_length=20000)
-    # 保留旧字段兼容历史配置，但运行时始终不会自动发送。
+    # 保留旧字段兼容历史配置；发送只由 auto_send_enabled 决定。
     reply_mode: Literal["draft", "auto"] | None = None
     trigger_mode: Literal["manual", "incoming_draft"] | None = None
     max_tool_rounds: int | None = Field(default=None, ge=0, le=10)
@@ -67,6 +68,7 @@ class AgentSettingsAdminResponse(BaseModel):
     settings_version: int
     prompt_version: int
     enabled: bool
+    auto_send_enabled: bool
     provider_preset: str
     base_url: str
     active_credential_id: int | None
@@ -98,6 +100,7 @@ class AgentSettingsAdminResponse(BaseModel):
 
 class AgentRuntimeStatusResponse(BaseModel):
     enabled: bool
+    auto_send_enabled: bool
     configured: bool
     available: bool
     health_status: Literal["unconfigured", "unknown", "healthy", "degraded", "unavailable", "disabled"]

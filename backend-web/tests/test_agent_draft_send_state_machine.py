@@ -73,6 +73,51 @@ async def test_real_adapter_rejects_fixture_before_transport(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_real_adapter_sends_fullwidth_semicolon_segments_in_order(monkeypatch):
+    sent = []
+
+    async def transport(_self, account_id, chat_id, content, **kwargs):
+        sent.append((account_id, chat_id, content, kwargs))
+        return {"success": True, "data": {"send_status": "success", "message_id": f"m-{len(sent)}"}}
+
+    monkeypatch.setattr("app.services.agent_draft_send_service.WebSocketServiceClient.send_message", transport)
+    result = await RealXianyuSendAdapter().send(command(
+        fixture_namespace=None,
+        account_id="real-account",
+        buyer_id_ref="real-buyer",
+        final_text="第一句；第二句；第三句；第四句不会发送",
+    ))
+
+    assert [row[2] for row in sent] == ["第一句", "第二句", "第三句"]
+    assert all(row[3] == {"wait_result": True} for row in sent)
+    assert result.certainty is SendCertainty.CONFIRMED_SUCCESS
+    assert result.external_message_id == "m-1,m-2,m-3"
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_marks_partial_segment_delivery_unknown(monkeypatch):
+    calls = 0
+
+    async def transport(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"success": True, "data": {"send_status": "success"}}
+        return {"success": False}
+
+    monkeypatch.setattr("app.services.agent_draft_send_service.WebSocketServiceClient.send_message", transport)
+    result = await RealXianyuSendAdapter().send(command(
+        fixture_namespace=None,
+        account_id="real-account",
+        buyer_id_ref="real-buyer",
+        final_text="第一句；第二句",
+    ))
+
+    assert result.certainty is SendCertainty.UNKNOWN
+    assert result.safe_error_code == "AGENT_SEND_PARTIAL"
+
+
+@pytest.mark.asyncio
 async def test_transport_exception_becomes_safe_unknown_result():
     class BrokenAdapter:
         async def send(self, _command):

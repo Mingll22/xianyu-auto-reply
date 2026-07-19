@@ -6,8 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent import runtime as runtime_module
+from common.agent.output_policy import ChatReplyValidationError
 from common.agent.runtime import AgentRunResult, AgentRuntime, _policy_safety_constraints, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
-from common.models import AgentProviderCallLog, AgentReplyDraft, AgentRun
+from common.models import AgentExecutionEvent, AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
 
@@ -512,6 +513,51 @@ async def test_second_invalid_candidate_fails_after_single_correction_without_re
     assert "我保证有货。" not in "\n".join(str(message) for message in provider_requests[1][0])
     assert not any(getattr(value, "role", None) == "assistant" for value in session.added)
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+
+
+@pytest.mark.asyncio
+async def test_failed_fallback_validation_persists_a_terminal_event(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)
+    credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
+    runtime = AgentRuntime(session)
+    replies = ["第一次候选", "第二次候选"]
+
+    async def get_settings(_self): return settings
+    async def resolve(_session, _settings): return credential, None
+    async def conversation(*_args): return SimpleNamespace(id=106)
+    async def provider(_settings, _credential, _messages, **_kwargs):
+        return {"content": replies.pop(0)}, {}, 200, None, utc_now(), 1
+
+    def reject_every_candidate(_content, **_kwargs):
+        raise ChatReplyValidationError(
+            "CHAT_REPLY_TOO_LONG",
+            evidence="候选回复超过 160 字符",
+            check_object="候选回复总长度",
+        )
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime_module, "validate_final_chat_reply", reject_every_candidate)
+
+    result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:fallback-terminal", content="这款多少钱", force=True, debug=True)
+
+    events = [value for value in session.added if isinstance(value, AgentExecutionEvent)]
+    fallback_events = [
+        value for value in events
+        if value.safe_summary_json.get("operation_kind") == "price_confirmation_fallback_validation"
+    ]
+    assert result.status == "validation_failed"
+    assert [value.event_type for value in fallback_events] == [
+        "output_validation_started",
+        "output_validation_failed",
+    ]
+    assert fallback_events[-1].safe_summary_json["validation_code"] == "CHAT_REPLY_TOO_LONG"
+    assert fallback_events[-1].safe_summary_json["candidate_answer"] == "价格需要进一步确认；库存情况也需要人工确认；请告诉我具体想看的款式。"
+    assert fallback_events[-1].safe_summary_json["failure_evidence"] == "候选回复总长度"
 
 
 @pytest.mark.asyncio

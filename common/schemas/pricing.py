@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from common.agent.policies import validate_public_fulfillment_policy
 
 
 class PricingPolicyInput(BaseModel):
@@ -40,6 +41,7 @@ class PricingPolicyInput(BaseModel):
 
     @model_validator(mode="after")
     def ordering(self):
+        validate_public_fulfillment_policy(self)
         if self.pricing_basis_mode != "cost_markup_v1":
             if self.enabled:
                 raise ValueError("legacy_pricing_requires_explicit_upgrade")

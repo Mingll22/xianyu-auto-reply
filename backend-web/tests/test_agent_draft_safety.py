@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.services.agent_draft_send_service import AgentDraftSendService
+from app.api.routes.agent_drafts import CurrentConversation, ObservedBuyerMessage, _observed_source_ids
 from common.agent.runtime import stable_source_message_id
 from common.schemas.agent import AgentSettingsUpdate
 
@@ -50,5 +52,27 @@ def test_trigger_mode_accepts_only_safe_values():
 
 
 def test_reply_mode_auto_remains_a_legacy_configuration_value_only():
-    # 运行时不以 reply_mode 决定发送；该字段仅允许读取旧配置。
+    # 运行时只以新的 auto_send_enabled 决定发送；旧 reply_mode 不参与。
     assert AgentSettingsUpdate(reply_mode="auto").reply_mode == "auto"
+
+
+def test_observed_buyer_tail_has_stable_source_ids_for_one_merged_run():
+    payload = CurrentConversation(
+        cookie_id="account-1",
+        chat_id="chat-1",
+        buyer_id="buyer-1",
+        observed_buyer_messages=[
+            ObservedBuyerMessage(content="有现货吗", sent_at=datetime(2026, 7, 18, 2, 0, tzinfo=timezone.utc)),
+            ObservedBuyerMessage(source_message_id="remote-2", content="两支多少钱", sent_at=datetime(2026, 7, 18, 2, 1, tzinfo=timezone.utc)),
+        ],
+    )
+    first = _observed_source_ids(payload)
+    assert first == _observed_source_ids(payload)
+    assert "remote-2" in first
+    assert len(first) == 2
+
+
+def test_auto_send_flag_is_independent_from_legacy_reply_mode():
+    update = AgentSettingsUpdate(auto_send_enabled=True, reply_mode="draft")
+    assert update.auto_send_enabled is True
+    assert update.reply_mode == "draft"

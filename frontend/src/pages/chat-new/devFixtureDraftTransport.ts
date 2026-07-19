@@ -13,7 +13,7 @@ export type FixtureRetryOutcome = 'success' | 'failure'
 
 const STORAGE_KEY = 'xianyu:agent-draft-fixture:v1'
 const ACTIVE_STATES = new Set<DraftStatus>(['pending', 'edited'])
-const fixtureRuntime: AgentRuntimeStatus = { enabled: true, configured: true, available: true, health_status: 'fixture', default_model: 'fixture', trigger_mode: 'manual' }
+const fixtureRuntime: AgentRuntimeStatus = { enabled: true, auto_send_enabled: false, configured: true, available: true, health_status: 'fixture', default_model: 'fixture', trigger_mode: 'manual' }
 
 type FixtureStore = { version: 1; retryOutcome: FixtureRetryOutcome; drafts: Record<string, DraftView | null> }
 

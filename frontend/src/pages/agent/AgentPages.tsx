@@ -319,6 +319,7 @@ export function AgentOverviewPage() {
               ? "生成草稿"
               : "手动生成",
           ],
+          ["自动发送", settings?.auto_send_enabled ? "已启用" : "已关闭"],
           ["当前 Credential", active?.name || "未激活"],
           [
             "商品数据源",

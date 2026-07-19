@@ -10,9 +10,9 @@ ENV_FILE="$WORK_DIR/.env"
 RUNTIME_DIR="$WORK_DIR/.runtime"
 RUNTIME_MODE_FILE="$RUNTIME_DIR/docker-mode"
 PROJECT_NAME="xianyu-auto-reply"
-APP_SERVICES=(backend-web frontend websocket scheduler)
 CORE_SERVICES=(backend-web frontend)
-FULL_SERVICES=(backend-web frontend websocket scheduler)
+DEV_FULL_SERVICES=(inventory-reverse backend-web frontend websocket scheduler)
+PROD_FULL_SERVICES=(backend-web frontend websocket scheduler)
 . "$WORK_DIR/scripts/lib/frontend-network.sh"
 
 RED='\033[0;31m'
@@ -35,7 +35,7 @@ usage() {
 
 服务分组:
   core = mysql, redis, backend-web, frontend
-  full = core + websocket, scheduler
+  full = core + websocket, scheduler；dev 额外包含 inventory-reverse
 
 默认值:
   start 默认 prod full；start dev 默认 dev full；doctor 默认 full。
@@ -146,9 +146,17 @@ print_platform() {
 }
 
 services_for_group() {
-    case "$1" in
+    local mode="$1"
+    local group="$2"
+    case "$group" in
         core) printf '%s\n' "${CORE_SERVICES[@]}" ;;
-        full) printf '%s\n' "${FULL_SERVICES[@]}" ;;
+        full)
+            if [ "$mode" = dev ]; then
+                printf '%s\n' "${DEV_FULL_SERVICES[@]}"
+            else
+                printf '%s\n' "${PROD_FULL_SERVICES[@]}"
+            fi
+            ;;
     esac
 }
 
@@ -166,6 +174,7 @@ image_for() {
         dev:websocket) printf 'xianyu-auto-reply-websocket:dev' ;;
         dev:scheduler) printf 'xianyu-auto-reply-scheduler:dev' ;;
         dev:frontend) printf 'xianyu-auto-reply-frontend:dev' ;;
+        dev:inventory-reverse) printf 'xianyu-inventory-reverse:dev' ;;
         prod:backend-web) printf 'xianyu-auto-reply-backend-web:latest' ;;
         prod:websocket) printf 'xianyu-auto-reply-websocket:latest' ;;
         prod:scheduler) printf 'xianyu-auto-reply-scheduler:latest' ;;
@@ -277,7 +286,7 @@ check_service() {
         echo "错误：$service 标签 app.runtime_mode 与请求模式不一致。" >&2
         return 1
     fi
-    if ! environment_has "$container" "$expected_env"; then
+    if [ "$service" != inventory-reverse ] && ! environment_has "$container" "$expected_env"; then
         echo "错误：$service 未检测到 $expected_env。" >&2
         return 1
     fi
@@ -290,6 +299,7 @@ check_service() {
         backend-web) source_dir=/app/backend-web; host_port=8089; container_port=8089 ;;
         websocket) source_dir=/app/websocket; host_port=8090; container_port=8090 ;;
         scheduler) source_dir=/app/scheduler; host_port=8091; container_port=8091 ;;
+        inventory-reverse) source_dir=/app; host_port=18080; container_port=18080 ;;
         frontend)
             source_dir=/app
             container_port=$([ "$mode" = dev ] && printf 9000 || printf 80)
@@ -300,14 +310,29 @@ check_service() {
             ;;
         *) fail "内部错误：未知服务 $service" ;;
     esac
-    if ! port_is_published "$container" "$container_port" "$host_port"; then
+    if [ "$service" = inventory-reverse ]; then
+        if [ "$(wildcard_published_port "$container" "$container_port" 2>/dev/null || true)" != "$host_port" ] || \
+            ! curl --fail --silent --show-error --output /dev/null --max-time 5 "http://127.0.0.1:$host_port/api/health"; then
+            echo "错误：inventory-reverse 未检测到健康的宿主端口 $host_port。" >&2
+            return 1
+        fi
+    elif ! port_is_published "$container" "$container_port" "$host_port"; then
         echo "错误：$service 未检测到宿主端口 $host_port。" >&2
         return 1
     fi
 
     process="$(processes_for "$container")"
     if [ "$mode" = dev ]; then
-        if [ "$service" = frontend ]; then
+        if [ "$service" = inventory-reverse ]; then
+            if has_workspace_bind "$container"; then
+                echo "错误：inventory-reverse 检测到仓库源码 bind mount。" >&2
+                return 1
+            fi
+            if ! grep -q '[u]vicorn inventory_reverse.app:app' <<<"$process"; then
+                echo "错误：inventory-reverse 实际进程不是库存 API。" >&2
+                return 1
+            fi
+        elif [ "$service" = frontend ]; then
             if ! bind_source_is "$container" /app "$WORK_DIR/frontend"; then
                 echo "错误：frontend 未检测到 /app 前端源码挂载。" >&2
                 return 1
@@ -358,7 +383,7 @@ doctor() {
     "${DC[@]}" config -q || return 1
     while IFS= read -r service; do
         check_service "$mode" "$service" || failed=1
-    done < <(services_for_group "$group")
+    done < <(services_for_group "$mode" "$group")
     frontend_port="$(frontend_runtime_port "$mode" 2>/dev/null || true)"
     if [ "$mode" = dev ] && [ "$group" != "core" ]; then
         if ! curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$frontend_port/" | grep -q '/@vite'; then
@@ -423,7 +448,7 @@ start() {
     "${DC[@]}" config -q
     while IFS= read -r service; do
         ensure_image "$mode" "$service"
-    done < <(services_for_group "$group")
+    done < <(services_for_group "$mode" "$group")
     "${DC[@]}" up -d mysql redis
     wait_for_healthy mysql
     wait_for_healthy redis
@@ -434,7 +459,7 @@ start() {
     while IFS= read -r service; do
         "${DC[@]}" up -d --remove-orphans --no-deps "${force_recreate[@]}" "$service"
         wait_for_healthy "$service"
-    done < <(services_for_group "$group")
+    done < <(services_for_group "$mode" "$group")
     doctor "$mode" "$group"
     mkdir -p "$RUNTIME_DIR"
     printf '%s\n' "$mode" > "$RUNTIME_MODE_FILE"
@@ -452,7 +477,7 @@ status() {
         echo "生效 Compose 配置：$selected_mode（无效）"
     fi
     echo "实际容器状态："
-    for service in "${APP_SERVICES[@]}"; do
+    while IFS= read -r service; do
         container="$(container_for "$service")"
         if [ -z "$container" ]; then
             echo "$service：未运行"
@@ -464,7 +489,7 @@ status() {
         echo "  command=$(docker inspect --format '{{.Path}} {{join .Args " "}}' "$container")"
         echo "  environment=${environment_summary:-unavailable}"
         echo "  mounts=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{printf "%s->%s " .Source .Destination}}{{end}}{{end}}' "$container")"
-    done
+    done < <(services_for_group "$selected_mode" full)
     echo "数据卷：$(docker volume inspect --format '{{.Name}}' xianyu-auto-reply_mysql_data 2>/dev/null || printf missing)"
     print_frontend_access "$selected_mode" || true
 }
@@ -512,11 +537,12 @@ config() {
 }
 
 is_service() {
-    local expected="$1"
+    local mode="$1"
+    local expected="$2"
     local service
-    for service in "${APP_SERVICES[@]}"; do
+    while IFS= read -r service; do
         [ "$service" = "$expected" ] && return 0
-    done
+    done < <(services_for_group "$mode" full)
     return 1
 }
 
@@ -557,7 +583,7 @@ main() {
         restart|rebuild)
             mode="$(normalize_mode "${2:-prod}")"
             target="${3:-}"
-            is_service "$target" || fail "$command 需要一个应用服务：${APP_SERVICES[*]}"
+            is_service "$mode" "$target" || fail "$command 不支持 $mode 服务：$target"
             [ "$#" -eq 3 ] || fail "参数数量错误"
             load_compose "$mode"
             print_platform
@@ -585,9 +611,10 @@ main() {
             ;;
         logs)
             target="${2:-}"
-            is_service "$target" || fail "logs 需要一个应用服务：${APP_SERVICES[*]}"
             [ "$#" -eq 2 ] || fail "参数数量错误"
-            load_compose "$(last_mode)"
+            selected_mode="$(last_mode)"
+            is_service "$selected_mode" "$target" || fail "logs 不支持 $selected_mode 服务：$target"
+            load_compose "$selected_mode"
             "${DC[@]}" logs -f --tail=200 "$target"
             ;;
         status)

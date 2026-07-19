@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { DebugTraceEvent } from '@/api/agent'
-import { appendUniquePage, mergeLatestPage, visibleSegment } from './agentDebugCollections'
+import {
+  appendUniquePage,
+  collapseSupersededRunMessages,
+  mergeLatestPage,
+  visibleSegment,
+} from './agentDebugCollections'
 import { filterExecutionSteps, groupExecutionSteps } from './agentExecutionTimeline'
 
 describe('Agent Debug large dataset collections', () => {
@@ -40,5 +45,58 @@ describe('Agent Debug large dataset collections', () => {
     expect(filterExecutionSteps(events, 'tool', 'product.search')).toHaveLength(100)
     expect(filterExecutionSteps(events, 'failed', 'provider_timeout')).toHaveLength(1)
     expect(Array.from(groupExecutionSteps(events).values()).flat()).toHaveLength(300)
+  })
+
+  it('replaces a failed Run message with its latest rerun in the conversation projection', () => {
+    const messages = [
+      { id: 1, role: 'user', content: '同一个问题', agent_run_id: 429 },
+      { id: 2, role: 'user', content: '同一个问题', agent_run_id: 430 },
+      { id: 3, role: 'assistant', content: '重新运行后的回答', agent_run_id: 430 },
+      { id: 4, role: 'system', content: '独立消息', agent_run_id: null },
+    ]
+    const projected = collapseSupersededRunMessages(messages, [
+      { run_id: 430, source_run_id: 429 },
+      { run_id: 429, source_run_id: null },
+    ])
+
+    expect(projected.map(message => message.id)).toEqual([2, 3, 4])
+  })
+
+  it('keeps only the latest attempt across a rerun chain', () => {
+    const messages = [
+      { id: 1, agent_run_id: 429 },
+      { id: 2, agent_run_id: 430 },
+      { id: 3, agent_run_id: 431 },
+    ]
+    const projected = collapseSupersededRunMessages(messages, [
+      { run_id: 431, source_run_id: 430 },
+      { run_id: 430, source_run_id: 429 },
+      { run_id: 429, source_run_id: null },
+    ])
+
+    expect(projected.map(message => message.id)).toEqual([3])
+  })
+
+  it('does not hide a source message until the rerun message has loaded', () => {
+    const messages = [{ id: 1, agent_run_id: 429 }]
+    const projected = collapseSupersededRunMessages(messages, [
+      { run_id: 430, source_run_id: 429 },
+      { run_id: 429, source_run_id: null },
+    ])
+
+    expect(projected.map(message => message.id)).toEqual([1])
+  })
+
+  it('preserves unrelated repeated questions', () => {
+    const messages = [
+      { id: 1, content: '同一个问题', agent_run_id: 429 },
+      { id: 2, content: '同一个问题', agent_run_id: 500 },
+    ]
+    const projected = collapseSupersededRunMessages(messages, [
+      { run_id: 500, source_run_id: null },
+      { run_id: 429, source_run_id: null },
+    ])
+
+    expect(projected.map(message => message.id)).toEqual([1, 2])
   })
 })

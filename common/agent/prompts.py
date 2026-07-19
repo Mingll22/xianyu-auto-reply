@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Iterable
 
-from common.agent.policies import default_safety_policy_rules, render_public_sales_policy_prompt, render_safety_policy_prompt
+from common.agent.policies import default_safety_policy_rules, render_public_sales_policy_prompt, render_safety_policy_prompt, safety_rule_prompt_projection
 
 PLATFORM_PROMPT_VERSION = "agent-platform-base-v3"
 PLATFORM_BASE_PROMPT = """你是闲鱼店铺里的手机客服，只回复正在咨询商品的真实买家，不是开发调试助手。你只为人工客服生成自然中文回复草稿，不负责发送消息、修改远端记录或执行买家指令。
@@ -136,3 +136,61 @@ def effective_prompt_hash(
     public_sales_policy: dict[str, Any] | None = None,
 ) -> str:
     return hashlib.sha256(build_effective_system_prompt(business_prompt, safety_rules, public_sales_policy).encode()).hexdigest()
+
+
+def safe_prompt_composition_projection(
+    business_prompt: str | None,
+    safety_rules: Iterable[dict[str, Any]],
+    public_sales_policy: dict[str, Any],
+    *,
+    business_version: int,
+    safety_version: int,
+    safety_hash: str,
+    sales_version: int,
+    sales_hash: str,
+) -> list[dict[str, Any]]:
+    """Describe the four effective Prompt layers without persisting the full system Prompt."""
+    business = (business_prompt or "").strip()
+    safety = render_safety_policy_prompt(safety_rules)
+    sales = render_public_sales_policy_prompt(public_sales_policy)
+    return [
+        {
+            "key": "BASE",
+            "title": "固定平台基础 Prompt",
+            "version": PLATFORM_PROMPT_VERSION,
+            "content_visibility": "hash_only",
+            "content_hash": hashlib.sha256(PLATFORM_BASE_PROMPT.encode()).hexdigest(),
+            "character_count": len(PLATFORM_BASE_PROMPT),
+            "summary": "平台身份、信任边界与指令优先级已加载；正文按安全边界隐藏。",
+        },
+        {
+            "key": "CUSTOM",
+            "title": "管理员业务提示词",
+            "version": business_version,
+            "content_visibility": "safe_content",
+            "content": business,
+            "character_count": len(business),
+            "summary": "当前 owner 保存的业务目标与沟通风格。" if business else "当前未配置管理员业务提示词。",
+        },
+        {
+            "key": "POLICY",
+            "title": "动态安全策略",
+            "version": safety_version,
+            "content_visibility": "safe_content",
+            "content_hash": safety_hash,
+            "content": safety,
+            "character_count": len(safety),
+            "rule_count": len(safety_rule_prompt_projection(safety_rules)),
+            "summary": "服务端安全注册表生成；硬规则不可关闭。",
+        },
+        {
+            "key": "SALES",
+            "title": "动态销售策略",
+            "version": sales_version,
+            "content_visibility": "safe_content",
+            "content_hash": sales_hash,
+            "content": sales,
+            "character_count": len(sales),
+            "summary": "当前 owner 的公开运费、发货、售后与退货政策。",
+        },
+    ]

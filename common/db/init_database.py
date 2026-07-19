@@ -1353,6 +1353,7 @@ class DatabaseInitializer:
             CREATE TABLE IF NOT EXISTS xy_agent_user_settings (
                 id BIGINT NOT NULL AUTO_INCREMENT, platform_user_id BIGINT NOT NULL,
                 enabled TINYINT(1) NOT NULL DEFAULT 0, trigger_mode VARCHAR(32) NOT NULL DEFAULT 'manual',
+                auto_send_enabled TINYINT(1) NOT NULL DEFAULT 0,
                 provider VARCHAR(64) NOT NULL DEFAULT 'deepseek_official', base_url VARCHAR(512) NOT NULL DEFAULT 'https://api.deepseek.com',
                 model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash', temperature DOUBLE NOT NULL DEFAULT 0.7, max_tokens INT NOT NULL DEFAULT 1024, business_prompt TEXT NOT NULL,
                 prompt_version INT NOT NULL DEFAULT 1, product_intelligence_enabled TINYINT(1) NOT NULL DEFAULT 0,
@@ -2011,6 +2012,7 @@ class DatabaseInitializer:
             ("platform_user_id", "BIGINT DEFAULT NULL", "id"),
         ],
         "xy_agent_user_settings": [
+            ("auto_send_enabled", "TINYINT(1) NOT NULL DEFAULT 0", "trigger_mode"),
             ("temperature", "DOUBLE NOT NULL DEFAULT 0.7", "model"),
             ("max_tokens", "INT NOT NULL DEFAULT 1024", "temperature"),
             ("max_tool_rounds", "INT NOT NULL DEFAULT 3", "allowed_tools_json"),

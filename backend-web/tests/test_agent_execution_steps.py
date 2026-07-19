@@ -1,5 +1,6 @@
 """Execution step projection keeps historical debug diagnostics safe and ordered."""
 
+import hashlib
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -113,6 +114,74 @@ def test_historical_title_keeps_legitimate_model_numbers():
     assert detail["products"][0]["title"] == "Clash V3 100L 2025款 16×19"
 
 
+def test_persisted_parallel_tool_children_keep_safe_product_evidence_only():
+    def event(sequence, event_type, status, summary):
+        return SimpleNamespace(
+            id=sequence, run_id=433, sequence=sequence, event_type=event_type,
+            phase="tool", status=status, safe_summary_json=summary,
+            started_at=NOW, completed_at=NOW, latency_ms=8, error_code=None,
+        )
+
+    child_calls = [{
+        "tool_call_id": "call-1",
+        "tool_name": "search_products",
+        "arguments": {"query": "Clash V3", "barcode": "private"},
+        "output": {
+            "result_count": 1,
+            "products": [{
+                "product_id": "safe-1",
+                "title": "Wilson Clash V3",
+                "availability_state": "in_stock",
+                "stock_quantity": 56,
+                "unit": "支",
+                "preprice": 100,
+                "raw_json": {"token": "private"},
+            }],
+        },
+        "latency_ms": "invalid-history-value",
+        "status": "success",
+    }]
+    steps = build_persisted_execution_steps([
+        event(10, "tool_group_started", "running", {
+            "span_id": "run-433:tool:1:1", "child_calls": child_calls,
+        }),
+        event(11, "tool_group_completed", "success", {
+            "span_id": "run-433:tool:1:1", "child_calls": child_calls,
+        }),
+    ], _safe_error)
+
+    detail = steps[0]["detail"]
+    assert detail["child_calls"][0]["tool_name"] == "product.search_products"
+    assert detail["child_calls"][0]["arguments"] == {"query": "Clash V3"}
+    assert detail["child_calls"][0]["latency_ms"] == 0
+    assert detail["child_calls"][0]["output"]["products"][0]["title"] == "Wilson Clash V3"
+    rendered = repr(detail)
+    assert "stock_quantity" not in rendered and "'unit'" not in rendered
+    assert "preprice" not in rendered and "raw_json" not in rendered
+
+
+def test_persisted_provider_history_summarizes_truncated_legacy_tool_json():
+    event = SimpleNamespace(
+        id=1, run_id=433, sequence=1, event_type="provider_final_completed",
+        phase="final_generation", status="success",
+        safe_summary_json={
+            "safe_history": [{
+                "role": "tool",
+                "content": '{"items":[{"product_id":"safe-1","title":"Wilson Clash V3","stock_quantity":56,"unit":"支"}',
+            }],
+            "assistant_content": "候选回答",
+        },
+        started_at=NOW, completed_at=NOW, latency_ms=8, error_code=None,
+    )
+
+    steps = build_persisted_execution_steps([event], _safe_error)
+    content = steps[0]["detail"]["safe_history"][0]["content"]
+
+    assert "Wilson Clash V3" in content
+    assert "stock_quantity" not in content and '"unit"' not in content
+    assert "56" not in content
+
+
 def test_errors_are_lowercase_and_unknown_errors_use_safe_fallback():
     assert _safe_error("PRODUCT_INTELLIGENCE_TIMEOUT")["code"] == "product_timeout"
     assert _safe_error("OUTPUT_VALIDATION_FAILED")["message"] == "回复未通过安全输出校验"
@@ -206,6 +275,36 @@ def test_span_pairing_produces_one_failed_step_with_duration_and_parent() -> Non
     assert steps[0]["detail"]["parent_span_id"] == "run-501:environment_load:1:1"
 
 
+def test_run_failure_closes_a_dangling_validation_start_as_inferred_failure() -> None:
+    def event(sequence, event_type, status, *, summary=None, error_code=None):
+        return SimpleNamespace(
+            id=sequence, run_id=433, sequence=sequence, event_type=event_type,
+            phase="output_revalidation" if event_type.startswith("output_validation") else None,
+            status=status, safe_summary_json=summary or {},
+            started_at=NOW + timedelta(milliseconds=sequence * 20),
+            completed_at=NOW + timedelta(milliseconds=sequence * 20 + 10),
+            latency_ms=None, error_code=error_code,
+        )
+
+    steps = build_persisted_execution_steps([
+        event(30, "output_validation_started", "running", summary={
+            "attempt": 3,
+            "operation_index": 3,
+            "operation_kind": "grounded_fallback_validation",
+            "candidate_answer": "价格需要进一步确认。",
+        }),
+        event(31, "run_failed", "failed", summary={"error": "output_validation_failed"}, error_code="output_validation_failed"),
+    ], _safe_error)
+
+    assert len(steps) == 1
+    assert steps[0]["status"] == "failed"
+    assert steps[0]["title"] == "回复安全复验"
+    assert steps[0]["error_code"] == "output_validation_failed"
+    assert steps[0]["detail"]["candidate_answer"] == "价格需要进一步确认。"
+    assert steps[0]["detail"]["terminal_inferred"] is True
+    assert "Run 已结束为失败" in steps[0]["detail"]["terminal_evidence"]
+
+
 def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() -> None:
     def event(sequence, event_type, *, phase=None, status="success", summary=None, error_code=None, latency=10):
         return SimpleNamespace(
@@ -253,3 +352,75 @@ def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() ->
     assert steps[-1]["status"] == "failed"
     assert steps[-1]["title"] == "回复安全复验"
     assert all(step["title"] != "Run 失败" for step in steps)
+
+
+def test_environment_and_context_steps_keep_safe_trace_essentials() -> None:
+    def event(sequence, event_type, summary):
+        return SimpleNamespace(
+            id=sequence, run_id=700, sequence=sequence, event_type=event_type,
+            phase=None, status="success", safe_summary_json=summary,
+            started_at=NOW, completed_at=NOW, latency_ms=1, error_code=None,
+        )
+
+    prompt_composition = [
+        {"key": "BASE", "content_visibility": "hash_only", "content_hash": "base-hash"},
+        {"key": "CUSTOM", "content_visibility": "safe_content", "content": "简洁回复"},
+        {"key": "POLICY", "content_visibility": "safe_content", "content": "商品事实必须有依据"},
+        {"key": "SALES", "content_visibility": "safe_content", "content": "固定运费：12元"},
+    ]
+    steps = build_persisted_execution_steps([
+        event(1, "user_scope_resolved", {"owner_isolation": "platform_user:7"}),
+        event(2, "configuration_resolved", {"prompt_composition": prompt_composition, "sales_policy_version": 9}),
+        event(3, "context_built", {"user_message": "运费多少？", "history_messages": [{"role": "assistant", "content": "已确认型号", "source": "debug_session"}]}),
+    ], _safe_error)
+
+    environment = next(step for step in steps if step["title"] == "运行环境加载")
+    context = next(step for step in steps if step["title"] == "上下文封装")
+    assert environment["detail"]["prompt_composition"] == prompt_composition
+    assert environment["detail"]["sales_policy_version"] == 9
+    assert context["detail"]["history_messages"][0]["content"] == "已确认型号"
+    assert "system_prompt" not in repr(steps)
+
+
+def test_legacy_context_message_body_is_recovered_only_by_matching_hash() -> None:
+    content = "上一轮已经确认 Wilson 成人拍"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    event = SimpleNamespace(
+        id=1,
+        run_id=701,
+        sequence=1,
+        event_type="context_built",
+        phase=None,
+        status="success",
+        safe_summary_json={
+            "history_messages": [
+                {
+                    "role": "assistant",
+                    "content_hash": digest,
+                    "content_length": len(content),
+                    "source": "debug_session",
+                },
+                {
+                    "role": "user",
+                    "content_hash": "not-a-match",
+                    "content_length": 4,
+                    "source": "debug_session",
+                },
+            ],
+        },
+        started_at=NOW,
+        completed_at=NOW,
+        latency_ms=1,
+        error_code=None,
+    )
+
+    steps = build_persisted_execution_steps(
+        [event],
+        _safe_error,
+        historical_messages=[SimpleNamespace(role="assistant", content=content)],
+    )
+    messages = steps[0]["detail"]["history_messages"]
+
+    assert messages[0]["content"] == content
+    assert messages[0]["content_recovered"] is True
+    assert "content" not in messages[1]

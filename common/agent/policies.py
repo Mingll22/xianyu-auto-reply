@@ -194,6 +194,40 @@ _PRIVATE_SALES_KEYS = {
 }
 
 
+def validate_public_fulfillment_policy(policy: dict[str, Any] | object) -> None:
+    """Reject contradictory public shipping settings at every write/runtime boundary."""
+    source = policy if isinstance(policy, dict) else vars(policy)
+    shipping_policy = str(source.get("shipping_policy") or "unconfirmed")
+    expected_bearer = {
+        "unconfirmed": "unconfirmed",
+        "free_shipping": "seller",
+        "buyer_paid": "buyer",
+        "seller_paid": "seller",
+    }.get(shipping_policy)
+    if expected_bearer is None or str(source.get("shipping_bearer") or "unconfirmed") != expected_bearer:
+        raise ValueError("sales_shipping_policy_inconsistent")
+    expected_included = shipping_policy in {"free_shipping", "seller_paid"}
+    if bool(source.get("shipping_included", False)) != expected_included:
+        raise ValueError("sales_shipping_policy_inconsistent")
+    fixed_shipping_fen = source.get("fixed_shipping_fen")
+    if fixed_shipping_fen not in (None, 0) and shipping_policy != "buyer_paid":
+        raise ValueError("sales_shipping_policy_inconsistent")
+
+
+def _public_money_text(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    try:
+        fen = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sales_shipping_fee_invalid") from exc
+    if fen <= 0:
+        return None
+    yuan, cents = divmod(fen, 100)
+    amount = str(yuan) if not cents else f"{yuan}.{cents:02d}".rstrip("0")
+    return f"{amount}元"
+
+
 def public_sales_policy_snapshot(policy: dict[str, Any] | object) -> dict[str, Any]:
     source = policy if isinstance(policy, dict) else vars(policy)
     allowed = (
@@ -213,6 +247,15 @@ def public_sales_policy_snapshot(policy: dict[str, Any] | object) -> dict[str, A
         for key, value in snapshot.items()
         if key in labels
     }
+    fixed_shipping = _public_money_text(source.get("fixed_shipping_fen"))
+    existing_policy_text = source.get("policy_text") if isinstance(source.get("policy_text"), dict) else {}
+    existing_fixed_shipping = str(existing_policy_text.get("fixed_shipping_fee") or "").strip()
+    if not fixed_shipping and re.fullmatch(r"固定运费(?:0|[1-9]\d*)(?:\.\d{1,2})?元", existing_fixed_shipping):
+        fixed_shipping = existing_fixed_shipping.removeprefix("固定运费")
+    if snapshot.get("shipping_policy") == "buyer_paid" and fixed_shipping:
+        # The exact buyer-visible fee is public business policy. Keep the raw
+        # integer field private and expose only a formatted display sentence.
+        snapshot["policy_text"]["fixed_shipping_fee"] = f"固定运费{fixed_shipping}"
     if any(key in snapshot for key in _PRIVATE_SALES_KEYS):  # defensive future-proofing
         raise ValueError("private_sales_policy_projection")
     return snapshot
@@ -223,13 +266,19 @@ def render_public_sales_policy_prompt(policy: dict[str, Any] | object) -> str:
     snapshot = public_sales_policy_snapshot(policy)
     policy_text = snapshot.get("policy_text") if isinstance(snapshot.get("policy_text"), dict) else {}
     labels = (
-        ("运费", policy_text.get("shipping_policy")),
-        ("运费承担", policy_text.get("shipping_bearer")),
+        ("运费政策", policy_text.get("shipping_policy")),
+        ("固定运费", policy_text.get("fixed_shipping_fee")),
         ("发货时效", policy_text.get("dispatch_policy")),
         ("售后", policy_text.get("after_sales_policy")),
         ("退货", policy_text.get("return_policy")),
     )
-    lines = [f"{name}：{value or '待人工确认'}" for name, value in labels]
+    lines = [
+        f"固定运费：{str(value).removeprefix('固定运费')}"
+        if name == "固定运费"
+        else f"{name}：{value}"
+        for name, value in labels
+        if value
+    ]
     return "\n".join([
         "以下公开销售策略由服务端按当前用户已发布版本动态注入，可直接用于回答运费、发货、售后与退货问题。",
         *lines,

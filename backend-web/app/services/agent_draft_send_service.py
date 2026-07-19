@@ -102,15 +102,27 @@ class RealXianyuSendAdapter:
     async def send(self, command: SendCommand) -> SendResult:
         if command.fixture_namespace or command.account_id.startswith("fixture:") or command.buyer_id_ref and command.buyer_id_ref.startswith("fixture:"):
             raise DraftSendError("AGENT_FIXTURE_REAL_SEND_FORBIDDEN")
-        response = await WebSocketServiceClient().send_message(command.account_id, command.chat_id, command.final_text, wait_result=True)
-        if not isinstance(response, dict) or not response.get("success"):
-            return SendResult(SendCertainty.UNKNOWN, "AGENT_SEND_UNAVAILABLE")
-        data = response.get("data") if isinstance(response.get("data"), dict) else {}
-        if data.get("send_status") == "success":
-            return SendResult(SendCertainty.CONFIRMED_SUCCESS, external_message_id=str(data.get("message_id")) if data.get("message_id") else None)
-        if data.get("send_status") == "failed":
-            return SendResult(SendCertainty.CONFIRMED_FAILURE, "AGENT_SEND_REJECTED")
-        return SendResult(SendCertainty.UNKNOWN, "AGENT_SEND_UNCONFIRMED")
+        segments = [part.strip() for part in command.final_text.split("；") if part.strip()][:3] or [command.final_text]
+        message_ids: list[str] = []
+        sent_count = 0
+        for segment in segments:
+            response = await WebSocketServiceClient().send_message(
+                command.account_id, command.chat_id, segment, wait_result=True,
+            )
+            if not isinstance(response, dict) or not response.get("success"):
+                return SendResult(SendCertainty.UNKNOWN, "AGENT_SEND_PARTIAL" if sent_count else "AGENT_SEND_UNAVAILABLE")
+            data = response.get("data") if isinstance(response.get("data"), dict) else {}
+            if data.get("send_status") == "failed":
+                return SendResult(SendCertainty.UNKNOWN if sent_count else SendCertainty.CONFIRMED_FAILURE, "AGENT_SEND_PARTIAL" if sent_count else "AGENT_SEND_REJECTED")
+            if data.get("send_status") != "success":
+                return SendResult(SendCertainty.UNKNOWN, "AGENT_SEND_UNCONFIRMED")
+            sent_count += 1
+            if data.get("message_id"):
+                message_ids.append(str(data["message_id"]))
+        return SendResult(
+            SendCertainty.CONFIRMED_SUCCESS,
+            external_message_id=",".join(message_ids)[:160] or None,
+        )
 
 
 class LocalMockSendAdapter:

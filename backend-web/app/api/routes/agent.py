@@ -761,7 +761,8 @@ async def delete_product_source(source_id: int, current: User = Depends(deps.get
     source = await _owned_product_source(session, source_id, current.id)
     setting = await AgentUserConfigResolver(session).get_or_create_settings(current.id)
     if setting.active_product_source_id == source.id:
-        raise HTTPException(409, "active_source_must_be_deactivated")
+        setting.active_product_source_id = None
+        setting.settings_version += 1
     group = (await session.execute(select(AgentToolGroup).where(
         AgentToolGroup.platform_user_id == current.id,
         AgentToolGroup.provider_source_id == source.id,
@@ -1671,6 +1672,22 @@ async def list_debug_sessions(
     return {"items": items, "page": page, "page_size": page_size, "total": total}
 
 
+async def _debug_trace_history_messages(
+    session: AsyncSession,
+    run: AgentRun,
+) -> list[AgentConversationMessage]:
+    """Load bounded owner-scoped candidates for hash-only legacy trace rows."""
+    return list((await session.execute(
+        select(AgentConversationMessage).where(
+            AgentConversationMessage.conversation_id == run.conversation_id,
+            AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE,
+        ).order_by(
+            AgentConversationMessage.created_at.desc(),
+            AgentConversationMessage.id.desc(),
+        ).limit(200)
+    )).scalars())
+
+
 async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
     if not result.run_id:
         error = _safe_error(result.error_code)
@@ -1686,7 +1703,13 @@ async def _build_debug_trace(session: AsyncSession, result) -> list[dict]:
         AgentConversationMessage.source_message_id == run.source_message_id,
     ).limit(1))).scalar_one_or_none()
     if events:
-        return build_persisted_execution_steps(events, _safe_error, run=run, request_message=request_message)
+        return build_persisted_execution_steps(
+            events,
+            _safe_error,
+            run=run,
+            request_message=request_message,
+            historical_messages=await _debug_trace_history_messages(session, run),
+        )
     return build_execution_steps(
         run, calls, tools, _safe_error,
         history_message_count=result.history_message_count,
@@ -1910,7 +1933,13 @@ async def get_debug_run_trace(run_id: int, current: User = Depends(deps.get_curr
         AgentConversationMessage.conversation_id == run.conversation_id,
         AgentConversationMessage.source_message_id == run.source_message_id,
     ).limit(1))).scalar_one_or_none()
-    trace = build_persisted_execution_steps(events, _safe_error, run=run, request_message=request_message) if events else build_execution_steps(run, providers, tools, _safe_error)
+    trace = build_persisted_execution_steps(
+        events,
+        _safe_error,
+        run=run,
+        request_message=request_message,
+        historical_messages=await _debug_trace_history_messages(session, run),
+    ) if events else build_execution_steps(run, providers, tools, _safe_error)
     error = _safe_error(run.error_code)
     elapsed = run.total_duration_ms if run.total_duration_ms is not None else (round((run.finished_at - run.started_at).total_seconds() * 1000) if run.finished_at and run.started_at else None)
     correlation_id = next((event.safe_summary_json.get("correlation_id") for event in events if isinstance(event.safe_summary_json, dict) and event.safe_summary_json.get("correlation_id")), f"AR-{run.id:08X}")
@@ -1992,6 +2021,7 @@ async def _current_settings(session: AsyncSession, user: User) -> AgentUserSetti
 def _settings_response(setting: AgentUserSettings) -> AgentSettingsAdminResponse:
     return AgentSettingsAdminResponse(
         id=setting.id, settings_version=setting.settings_version, prompt_version=setting.prompt_version, enabled=setting.enabled,
+        auto_send_enabled=bool(getattr(setting, "auto_send_enabled", False)),
         provider_preset=setting.provider, base_url=setting.base_url,
         active_credential_id=setting.active_credential_id, active_product_source_id=setting.active_product_source_id, default_model=setting.model,
         temperature=setting.temperature, max_tokens=setting.max_tokens,
@@ -2273,6 +2303,13 @@ async def update_agent_settings(
     if not update_data:
         raise HTTPException(status_code=422, detail="请至少提交一项 Agent 设置")
     setting = await _current_settings(session, current_admin)
+    next_enabled = bool(update_data.get("enabled", setting.enabled))
+    next_trigger = str(update_data.get("trigger_mode", setting.trigger_mode))
+    next_auto_send = bool(update_data.get("auto_send_enabled", getattr(setting, "auto_send_enabled", False)))
+    if next_auto_send and (not next_enabled or next_trigger != "incoming_draft"):
+        raise HTTPException(status_code=422, detail="自动发送前必须启用消息草稿")
+    if not next_enabled or next_trigger != "incoming_draft":
+        update_data["auto_send_enabled"] = False
     mapping = {"provider_preset": "provider", "default_model": "model", "system_prompt": "business_prompt"}
     ignored = {"thinking_enabled", "reasoning_effort", "reply_mode"}
     changed = False
@@ -2519,7 +2556,7 @@ async def get_agent_status(
     config = await AgentUserConfigResolver(session).resolve(current.id, request_source="status")
     configured = bool(config.credential)
     return AgentRuntimeStatusResponse(
-        enabled=config.enabled, configured=configured,
+        enabled=config.enabled, auto_send_enabled=config.auto_send_enabled, configured=configured,
         available=config.enabled and configured,
         health_status="disabled" if not config.enabled else ("unknown" if configured else "unconfigured"),
         default_model=config.model,

@@ -69,10 +69,15 @@ async def test_fixture_initialize_modes_owner_isolation_and_cleanup(db):
         router = ProductSourceRouter(session, 92001)
         categories = await router.category_tree()
         products, _ = await router.search_page(__import__("common.schemas.product_intelligence", fromlist=["ProductSearchInput"]).ProductSearchInput(query="网球拍", limit=3))
-        detail = await router.product("debug-racket-100")
+        source_id = initialized["product_source"]["id"]
+        expected_product_ids = [
+            f"src:{source_id}:debug-racket-100",
+            f"src:{source_id}:debug-racket-98",
+        ]
+        detail = await router.product(expected_product_ids[0])
         assert [row.name for row in categories] == ["网球", "运动配件"]
-        assert [row.product_id for row in products] == ["debug-racket-100", "debug-racket-98"]
-        assert detail.product_id == "debug-racket-100"
+        assert [row.product_id for row in products] == expected_product_ids
+        assert detail.product_id == expected_product_ids[0]
 
         await manager.set_mode(platform_user_id=92001, namespace="mysql-debug", mode="timeout")
         router.source = None

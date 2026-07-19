@@ -11,6 +11,7 @@ from common.agent.policies import (
     default_safety_policy_rules,
     normalize_reply_group,
     public_sales_policy_snapshot,
+    render_public_sales_policy_prompt,
     upgrade_safety_policy_rules,
     validate_safety_policy_rules,
     render_safety_policy_prompt,
@@ -334,6 +335,7 @@ def test_sales_policy_choices_are_runtime_visible_as_business_text() -> None:
         max_quantity=1,
         shipping_policy="free_shipping",
         shipping_bearer="seller",
+        shipping_included=True,
         dispatch_policy="within_48h",
         after_sales_policy="standard_support",
         return_policy="quality_issue_only",
@@ -346,6 +348,51 @@ def test_sales_policy_choices_are_runtime_visible_as_business_text() -> None:
         "after_sales_policy": "支持标准售后",
         "return_policy": "仅质量问题支持退货",
     }
+
+
+def test_buyer_fixed_shipping_is_public_text_without_exposing_raw_pricing_fields() -> None:
+    snapshot = public_sales_policy_snapshot({
+        "version": 9,
+        "shipping_policy": "buyer_paid",
+        "shipping_bearer": "buyer",
+        "shipping_included": False,
+        "fixed_shipping_fen": 1_200,
+        "shipping_cost_fen": 9_900,
+        "dispatch_policy": "within_24h",
+        "after_sales_policy": "warranty_support",
+        "return_policy": "quality_issue_only",
+    })
+    rendered = render_public_sales_policy_prompt(snapshot)
+
+    assert snapshot["policy_text"]["fixed_shipping_fee"] == "固定运费12元"
+    assert "fixed_shipping_fen" not in snapshot
+    assert "shipping_cost_fen" not in snapshot
+    assert "运费政策：运费由买家承担" in rendered
+    assert "固定运费：12元" in rendered
+    assert "运费承担：买家承担运费" not in rendered
+    assert "24小时内发货" in rendered
+    assert "支持质保售后" in rendered
+    assert "仅质量问题支持退货" in rendered
+
+
+@pytest.mark.parametrize("updates", [
+    {"shipping_policy": "buyer_paid", "shipping_bearer": "seller"},
+    {"shipping_policy": "free_shipping", "shipping_bearer": "seller", "shipping_included": False},
+    {"shipping_policy": "seller_paid", "shipping_bearer": "seller", "shipping_included": True, "fixed_shipping_fen": 1_200},
+])
+def test_sales_policy_rejects_inconsistent_shipping_configuration(updates: dict) -> None:
+    values = {
+        "min_absolute_profit_fen": 0,
+        "initial_target_margin_bps": 0,
+        "counter_target_margin_bps": 0,
+        "final_target_margin_bps": 0,
+        "quote_ttl_seconds": 900,
+        "price_freshness_seconds": 86_400,
+        "max_quantity": 1,
+        **updates,
+    }
+    with pytest.raises(ValueError, match="sales_shipping_policy_inconsistent"):
+        PricingPolicyInput(**values)
 
 
 def test_reply_group_is_one_canonical_turn_with_bounded_segments() -> None:

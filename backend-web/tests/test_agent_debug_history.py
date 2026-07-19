@@ -1,5 +1,6 @@
 """Debug history response helpers must remain privacy-safe and deterministic."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -92,7 +93,8 @@ def test_product_grounding_projects_only_safe_fields():
         }],
     })
     assert query == "Clash V3"
-    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "stock_quantity": 5, "unit": "件", "image_available": True, "updated_at": None, "specification": None}]
+    assert matches == [{"product_id": "safe", "title": "Wilson Clash V3", "brand": "Wilson", "model_or_sku": "SKU-3", "category_path": "球拍", "availability_state": "unknown", "image_available": True, "updated_at": None, "specification": None}]
+    assert "stock_quantity" not in repr(matches) and "unit" not in repr(matches)
 
 
 def test_history_product_grounding_drops_price_derived_title_without_dropping_model_digits():
@@ -140,3 +142,22 @@ def test_historical_debug_message_projection_fails_closed_for_legacy_tool_and_un
     assert safe_historical_debug_message_content("tool", "reference_price=1999; preprice=1800") == "旧版商品记录已安全隐藏内部价格信息"
     assert safe_historical_debug_message_content("legacy", "recprice 1999") == "旧版商品记录已安全隐藏内部价格信息"
     assert safe_historical_debug_message_content("assistant", "Clash V3 100L 2025款 16×19") == "Clash V3 100L 2025款 16×19"
+
+
+def test_historical_tool_message_projection_keeps_titles_but_removes_inventory_from_valid_and_truncated_json():
+    raw = json.dumps({"items": [{
+        "product_id": "safe-1",
+        "title": "Wilson Clash V3",
+        "availability_state": "in_stock",
+        "stock_quantity": 56,
+        "unit": "支",
+    }]}, ensure_ascii=False)
+
+    valid = safe_historical_debug_message_content("tool", raw)
+    truncated = safe_historical_debug_message_content("tool", raw[:-12])
+
+    assert json.loads(valid)["items"][0]["title"] == "Wilson Clash V3"
+    assert json.loads(truncated)["items"][0]["title"] == "Wilson Clash V3"
+    for projection in (valid, truncated):
+        assert "stock_quantity" not in projection and '"unit"' not in projection
+        assert "56" not in projection

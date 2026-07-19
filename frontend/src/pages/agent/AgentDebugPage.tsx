@@ -77,6 +77,7 @@ import { runAfterAuthHydration } from "./agentDebugHydrationPolicy";
 import { shouldSubmitDebugComposer } from "./agentDebugComposer";
 import {
   appendUniquePage,
+  collapseSupersededRunMessages,
   mergeLatestPage,
   visibleSegment,
 } from "./agentDebugCollections";
@@ -889,7 +890,7 @@ export function AgentDebugPage() {
           refreshSessions(1, ""),
         ]);
         setNotice(
-          `已创建 Run #${result.run_id}，原 Run #${run.run_id} 保持不变。`,
+          `已用 Run #${result.run_id} 更新本次对话；原 Run #${run.run_id} 仍保留在执行追踪中。`,
         );
       } catch (cause) {
         setError(getApiErrorMessage(cause, "重新运行未完成"));
@@ -1001,6 +1002,10 @@ export function AgentDebugPage() {
   const current = useMemo(
     () => runs.find((item) => item.run_id === selectedRun) || null,
     [runs, selectedRun],
+  );
+  const visibleMessages = useMemo(
+    () => collapseSupersededRunMessages(history?.messages || [], runs),
+    [history?.messages, runs],
   );
   const visibleTrace = useMemo(
     () => visibleSegment(trace?.trace || [], traceVisible),
@@ -1359,7 +1364,7 @@ export function AgentDebugPage() {
               className="min-h-0 flex-1 overflow-y-auto bg-[var(--agent-page)] px-5 py-4"
               aria-label="会话消息区域"
             >
-              {history?.messages.map((message) => (
+              {visibleMessages.map((message) => (
                 <article
                   key={message.id}
                   className={`group mb-5 flex ${message.role === "user" ? "justify-end" : "justify-start"}`}
@@ -1987,6 +1992,8 @@ export function AgentDebugPage() {
         </div>
         <AgentExecutionStepDrawer
           step={selectedStep}
+          steps={trace?.trace || []}
+          onSelectStep={setSelectedStep}
           onClose={() => setSelectedStep(null)}
         />
       </div>

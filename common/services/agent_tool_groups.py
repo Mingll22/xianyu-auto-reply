@@ -43,7 +43,9 @@ async def ensure_product_source_tool_group(
         AgentToolGroup.group_type == "product_source_v1",
         AgentToolGroup.provider_source_id == source.id,
     ))).scalar_one_or_none()
-    active = bool(setting and setting.active_product_source_id == source.id)
+    # Every enabled owner-scoped source participates in Runtime. The legacy
+    # active source remains only a preferred ordering hint for old clients.
+    active = bool(source.enabled)
     if group is None:
         group = AgentToolGroup(
             platform_user_id=source.platform_user_id,
@@ -150,31 +152,32 @@ async def sync_owner_product_tool_groups(session: AsyncSession, platform_user_id
 
 async def resolve_managed_tool_names(session: AsyncSession, platform_user_id: int) -> set[str] | None:
     """Return approved active permissions, or ``None`` for pre-migration fallback."""
-    group = (await session.execute(select(AgentToolGroup).where(
+    groups = list((await session.execute(select(AgentToolGroup).where(
         AgentToolGroup.platform_user_id == platform_user_id,
         AgentToolGroup.active.is_(True),
         AgentToolGroup.enabled.is_(True),
-    ).order_by(AgentToolGroup.id.desc()).limit(1))).scalar_one_or_none()
-    if group is None:
+    ).order_by(AgentToolGroup.id.asc()))).scalars())
+    if not groups:
         return None
-    permission = (await session.execute(select(AgentToolPermission).where(
-        AgentToolPermission.platform_user_id == platform_user_id,
-        AgentToolPermission.group_id == group.id,
-    ))).scalar_one_or_none()
-    if permission is None:
-        return set()
-    definitions = list((await session.execute(select(AgentToolDefinition).where(
-        AgentToolDefinition.group_id == group.id,
-        AgentToolDefinition.enabled.is_(True),
-    ))).scalars())
-    overrides = permission.tool_overrides_json if isinstance(permission.tool_overrides_json, dict) else {}
     allowed: set[str] = set()
-    for definition in definitions:
-        if definition.tool_kind not in APPROVED_TOOL_KINDS or not definition.read_only or definition.method != "GET":
+    for group in groups:
+        permission = (await session.execute(select(AgentToolPermission).where(
+            AgentToolPermission.platform_user_id == platform_user_id,
+            AgentToolPermission.group_id == group.id,
+        ))).scalar_one_or_none()
+        if permission is None:
             continue
-        enabled = bool(permission.allow_all)
-        if definition.stable_tool_name in overrides:
-            enabled = bool(overrides[definition.stable_tool_name])
-        if enabled:
-            allowed.add(definition.stable_tool_name)
+        definitions = list((await session.execute(select(AgentToolDefinition).where(
+            AgentToolDefinition.group_id == group.id,
+            AgentToolDefinition.enabled.is_(True),
+        ))).scalars())
+        overrides = permission.tool_overrides_json if isinstance(permission.tool_overrides_json, dict) else {}
+        for definition in definitions:
+            if definition.tool_kind not in APPROVED_TOOL_KINDS or not definition.read_only or definition.method != "GET":
+                continue
+            enabled = bool(permission.allow_all)
+            if definition.stable_tool_name in overrides:
+                enabled = bool(overrides[definition.stable_tool_name])
+            if enabled:
+                allowed.add(definition.stable_tool_name)
     return allowed

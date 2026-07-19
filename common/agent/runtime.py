@@ -3,7 +3,7 @@ import asyncio, hashlib, json, re, time, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
 from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, CanonicalConversation, PricingQuoteDecision, AgentToolDefinition, AgentToolGroup, AgentProductSource
@@ -12,7 +12,7 @@ from common.services.agent_global_service import AgentProviderCallRecorder, utc_
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
 from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
-from common.agent.prompts import PLATFORM_PROMPT_VERSION
+from common.agent.prompts import PLATFORM_PROMPT_VERSION, safe_prompt_composition_projection
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts, public_quote_reply, requested_quantity
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
 from common.agent.context_builder import CanonicalHistoryWindow, ContextBuilder, ContextHistoryMessage, load_canonical_history, merge_context_history
@@ -160,7 +160,7 @@ class AgentRuntime:
             conv.source_canonical_conversation_id = source_canonical_conversation_id
         return conv
 
-    async def record_incoming_message(self, *, platform_user_id: int | None = None, cookie_id: str, chat_id: str, buyer_id: str | None, item_id: str | None, source_message_id: str, content: str) -> AgentConversation:
+    async def record_incoming_message(self, *, platform_user_id: int | None = None, cookie_id: str, chat_id: str, buyer_id: str | None, item_id: str | None, source_message_id: str, content: str, sent_at: datetime | None = None) -> AgentConversation:
         """保存真实买家消息，manual 模式只保存而不启动 Provider。"""
         conv = await self._conversation(cookie_id, chat_id, buyer_id, item_id)
         exists = (await self.session.execute(select(AgentConversationMessage.id).where(
@@ -170,9 +170,14 @@ class AgentRuntime:
         if exists is None:
             self.session.add(AgentConversationMessage(
                 conversation_id=conv.id, source_message_id=source_message_id, role="user",
-                content=content[:2000], message_type="text",
+                content=content[:2000], message_type="text", sent_at=sent_at,
             ))
-            conv.last_message_at = utc_now()
+            observed_at = sent_at or utc_now()
+            previous_at = conv.last_message_at
+            if previous_at is not None and previous_at.tzinfo is None:
+                previous_at = previous_at.replace(tzinfo=timezone.utc)
+            if previous_at is None or previous_at < observed_at:
+                conv.last_message_at = observed_at
             await self.session.flush()
         if platform_user_id is not None and source_message_id and not source_message_id.startswith("fallback:"):
             from common.services.conversation_sync import record_remote_incoming_observation
@@ -184,23 +189,39 @@ class AgentRuntime:
                 platform_message_id=source_message_id,
                 sender_platform_id=buyer_id,
                 content=content[:2000],
+                observed_at=sent_at,
             )
         return conv
 
-    async def _absorb_pending_user_messages(self, conversation_id: int, run_id: int) -> list[AgentConversationMessage]:
+    async def _absorb_pending_user_messages(
+        self,
+        conversation_id: int,
+        run_id: int,
+        *,
+        after_message_id: int,
+        eligible_source_message_ids: set[str] | None,
+        run_started_at: datetime,
+    ) -> list[AgentConversationMessage]:
         """Claim committed buyer messages that arrived while this conversation was running."""
         # Lightweight unit-test sessions intentionally provide only the SQL
         # result order needed by their scenario.  Claiming is a transactional
         # production concern and therefore runs only on a real AsyncSession.
         if not isinstance(self.session, AsyncSession):
             return []
-        rows = list((await self.session.execute(
-            select(AgentConversationMessage).where(
+        filters = [
                 AgentConversationMessage.conversation_id == conversation_id,
                 AgentConversationMessage.role == "user",
                 AgentConversationMessage.agent_run_id.is_(None),
                 AgentConversationMessage.message_type != "debug_session_title",
-            ).order_by(
+                AgentConversationMessage.id > after_message_id,
+        ]
+        if eligible_source_message_ids is not None:
+            filters.append(or_(
+                AgentConversationMessage.source_message_id.in_(eligible_source_message_ids),
+                AgentConversationMessage.created_at >= run_started_at,
+            ))
+        rows = list((await self.session.execute(
+            select(AgentConversationMessage).where(*filters).order_by(
                 AgentConversationMessage.sent_at.asc(),
                 AgentConversationMessage.created_at.asc(),
                 AgentConversationMessage.id.asc(),
@@ -223,10 +244,6 @@ class AgentRuntime:
                 "image_available": row.image_available,
                 "updated_at": row.updated_at,
             }
-            if row.stock_quantity is not None:
-                item["stock_quantity"] = row.stock_quantity
-            if row.unit is not None:
-                item["unit"] = row.unit
             safe.append(item)
         assert_safe_product_payload(safe)
         return safe
@@ -285,7 +302,13 @@ class AgentRuntime:
     @staticmethod
     def _safe_history_projection(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
         return [
-            {"role": str(row.get("role") or "user"), "content": str(row.get("content") or "")[:1000]}
+            {
+                "role": str(row.get("role") or "user"),
+                "content": safe_historical_debug_message_content(
+                    str(row.get("role") or "user"),
+                    str(row.get("content") or ""),
+                )[:1000],
+            }
             for row in messages if row.get("role") in {"user", "assistant", "tool"}
         ][-12:]
 
@@ -413,7 +436,7 @@ class AgentRuntime:
                 products.append({
                     key: match.get(key) for key in (
                         "product_id", "title", "brand", "model_or_sku", "category_path",
-                        "availability_state", "stock_quantity", "unit",
+                        "availability_state",
                         "image_available", "updated_at",
                     )
                 })
@@ -556,7 +579,7 @@ class AgentRuntime:
             return validate_final_chat_reply(content, confirmed_user_messages=confirmed_user_messages or [], tool_summaries=tool_summaries or [])
         except ChatReplyValidationError:
             return None
-    async def generate(self, *, platform_user_id:int|None=None, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False, resolved_config: ResolvedAgentConfig|None=None, client_submitted_at:datetime|None=None, server_received_at:datetime|None=None, source_canonical_conversation_id:int|None=None)->AgentRunResult:
+    async def generate(self, *, platform_user_id:int|None=None, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False, resolved_config: ResolvedAgentConfig|None=None, client_submitted_at:datetime|None=None, server_received_at:datetime|None=None, source_canonical_conversation_id:int|None=None, pending_source_message_ids:set[str]|None=None)->AgentRunResult:
         overall_timer=time.perf_counter()
         server_received_at = server_received_at or utc_now()
         try:
@@ -575,18 +598,11 @@ class AgentRuntime:
             return AgentRunResult(None,"disabled",error_code="agent_disabled", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
         credential = config.credential
         if credential is None:return AgentRunResult(None,"provider_failed",error_code="agent_no_active_credential", elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
-        # New managed sources always go through the Router.  The narrow branch
-        # below exists only for pre-7B callers whose value object predates the
-        # explicit source field; persisted modern settings never take it.
+        # Every enabled owner-scoped source participates in one Router view.
+        # ``active_product_source_id`` is retained only as a legacy ordering
+        # hint, never as an authorization or availability gate.
         has_source_field = hasattr(config, "active_product_source_id")
-        active_source_id = getattr(config, "active_product_source_id", None)
         router = ProductSourceRouter(self.session, config.platform_user_id)
-        if active_source_id is not None:
-            self.product_service = router
-            async def resolve_protected_price(*, source, product_id):
-                del source
-                return await router.protected_price(product_id)
-            self.pricing_engine.price_resolver = resolve_protected_price
         lock=AgentConversationLock(cookie_id,chat_id,item_id)
         try:
             wait_seconds = min(max(float(config.request_timeout_seconds) + 5.0, 10.0), 75.0)
@@ -611,7 +627,13 @@ class AgentRuntime:
                     return AgentRunResult(absorbed_run.id,absorbed_run.status,absorbed_run.final_reply,absorbed_run.provider_call_count,absorbed_run.tool_call_count,absorbed_run.prompt_tokens,absorbed_run.completion_tokens,absorbed_run.total_tokens,absorbed_run.error_code, elapsed_ms=round((time.perf_counter()-overall_timer)*1000))
             processing_started_at = utc_now()
             run=AgentRun(conversation_id=conv.id,source_message_id=source_message_id,idempotency_key=key if not force else key+":"+uuid.uuid4().hex,status="running",run_source="debug_console" if debug else "message",model=config.model,platform_user_id=config.platform_user_id,agent_settings_id=config.settings_id,settings_version=config.settings_version,credential_id=config.credential_id,credential_version=credential.credential_version,effective_prompt_hash=config.effective_prompt_hash,resolved_config_hash=config.resolved_config_hash,started_at=processing_started_at,client_submitted_at=client_submitted_at,server_received_at=server_received_at,processing_started_at=processing_started_at,client_to_server_latency_ms=max(0, round((server_received_at-client_submitted_at).total_seconds()*1000)) if client_submitted_at else None,queue_duration_ms=max(0, round((processing_started_at-server_received_at).total_seconds()*1000))); self.session.add(run); await self.session.flush()
-            source_snapshot = await router.snapshot() if active_source_id is not None else None
+            source_snapshot = await router.snapshot() if hasattr(self.session, "get") else None
+            if source_snapshot is not None:
+                self.product_service = router
+                async def resolve_protected_price(*, source, product_id):
+                    del source
+                    return await router.protected_price(product_id)
+                self.pricing_engine.price_resolver = resolve_protected_price
             # Lightweight unit-test sessions intentionally implement only the
             # SQL methods needed by the legacy runtime.  Real AsyncSession has
             # ``get`` and therefore executes the owner-scoped snapshot path.
@@ -638,6 +660,16 @@ class AgentRuntime:
             business_prompt = str(getattr(settings_row, "business_prompt", "") or "")[:4000]
             business_prompt_observation = self._safe_business_prompt_observation(business_prompt)
             prompt_version = int(getattr(settings_row, "prompt_version", 0) or 0)
+            prompt_composition = safe_prompt_composition_projection(
+                business_prompt_observation,
+                safety_rules,
+                public_sales,
+                business_version=prompt_version,
+                safety_version=self._current_safety_policy_version,
+                safety_hash=safety_digest,
+                sales_version=int(getattr(config, "sales_policy_version", 0)),
+                sales_hash=str(getattr(config, "sales_policy_hash", "")),
+            )
             self._event_writer = ExecutionEventWriter(self.session, platform_user_id=config.platform_user_id, run_id=run.id, debug_session_id=chat_id if debug else None, config_snapshot_hash=config.resolved_config_hash, context_hash=None)
             request_span_id = f"run-{run.id}:request:1:1"
             environment_span_id = f"run-{run.id}:environment_load:1:1"
@@ -647,7 +679,16 @@ class AgentRuntime:
                 message_row = AgentConversationMessage(conversation_id=conv.id,source_message_id=source_message_id,role="user",content=content[:2000],message_type="text",agent_run_id=run.id,sent_at=server_received_at,external_message_id=source_message_id); self.session.add(message_row); await self.session.flush()
             elif message_row.agent_run_id is None:
                 message_row.agent_run_id=run.id; await self.session.flush()
-            pending_batch = await self._absorb_pending_user_messages(conv.id, run.id)
+            pending_batch = await self._absorb_pending_user_messages(
+                conv.id,
+                run.id,
+                after_message_id=message_row.id,
+                eligible_source_message_ids=pending_source_message_ids,
+                run_started_at=processing_started_at,
+            )
+            last_claimed_message_id = max(
+                [int(message_row.id or 0), *(int(row.id or 0) for row in pending_batch)],
+            )
             current_turn_ids = {getattr(message_row, "id", None), *(getattr(row, "id", None) for row in pending_batch)} - {None}
             batch_parts = [str(message_row.content or "").strip(), *(str(row.content or "").strip() for row in pending_batch)]
             content = "\n".join(part for part in batch_parts if part)[:4000]
@@ -755,7 +796,7 @@ class AgentRuntime:
                     ),
                 })
             messages.append({"role": "user", "content": content[:2000]})
-            history_message_count=len(merged_history.messages); source_selected = active_source_id is not None; legacy_compat = not has_source_field; product_configured = source_selected or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured)
+            history_message_count=len(merged_history.messages); legacy_compat = not has_source_field; product_configured = source_snapshot is not None or (legacy_compat and config.product_intelligence_enabled); allowed=self.tool_registry.authorized_names(config.allowed_tools, product_configured=product_configured)
             if hasattr(self.session, "get"):
                 managed_allowed = await resolve_managed_tool_names(self.session, config.platform_user_id)
                 if managed_allowed is not None:
@@ -853,13 +894,14 @@ class AgentRuntime:
                 "linked_item_snapshot_hash": linked_item.get("snapshot_hash") if linked_item else None,
             }
             self._event_writer.context_hash = context.hash
-            await self._event_writer.emit("configuration_resolved", status="success", summary={"settings_version": config.settings_version, "prompt_version": prompt_version, "credential_version": config.credential_version, "credential_health": "healthy", "allowed_tool_count": len(allowed), "tool_names": sorted(allowed), "source_id": source_snapshot.source_id if source_snapshot else None, "source_version": source_snapshot.version if source_snapshot else None, "source_hash": source_snapshot.config_hash if source_snapshot else None, "business_prompt": business_prompt_observation, "sales_policy_public": public_sales, "selected_reply_policies": [{"policy_id": policy.id, "version": policy.version, "instructions": policy.instructions[:4000], "safety_constraints": _policy_safety_constraints(policy.safety_constraints_json)} for policy in selected_policies], "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "provider_name": config.provider, "model": config.model, "temperature": config.temperature, "max_tokens": config.max_tokens, "max_tool_rounds": config.max_tool_rounds, "timeout_seconds": config.request_timeout_seconds, "pricing_status": "enabled" if "pricing.propose_quote" in allowed else "disabled", "span_id": environment_span_id, "parent_span_id": request_span_id, "operation_kind": "environment_load", "operation_index": 1})
+            await self._event_writer.emit("configuration_resolved", status="success", summary={"settings_version": config.settings_version, "prompt_version": prompt_version, "credential_version": config.credential_version, "credential_health": "healthy", "allowed_tool_count": len(allowed), "tool_names": sorted(allowed), "source_id": source_snapshot.source_id if source_snapshot else None, "source_version": source_snapshot.version if source_snapshot else None, "source_hash": source_snapshot.config_hash if source_snapshot else None, "business_prompt": business_prompt_observation, "sales_policy_public": public_sales, "selected_reply_policies": [{"policy_id": policy.id, "version": policy.version, "instructions": policy.instructions[:4000], "safety_constraints": _policy_safety_constraints(policy.safety_constraints_json)} for policy in selected_policies], "prompt_composition": prompt_composition, "safety_policy_version": self._current_safety_policy_version, "safety_policy_hash": safety_digest, "sales_policy_version": int(getattr(config, "sales_policy_version", 0)), "sales_policy_hash": str(getattr(config, "sales_policy_hash", "")), "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "provider_name": config.provider, "model": config.model, "temperature": config.temperature, "max_tokens": config.max_tokens, "max_tool_rounds": config.max_tool_rounds, "timeout_seconds": config.request_timeout_seconds, "pricing_status": "enabled" if "pricing.propose_quote" in allowed else "disabled", "span_id": environment_span_id, "parent_span_id": request_span_id, "operation_kind": "environment_load", "operation_index": 1})
             history_messages = [
                 {
                     "message_id": x.external_message_id,
                     "role": x.role,
                     "origin": x.origin,
                     "source": x.source,
+                    "content": safe_historical_debug_message_content(x.role, x.content)[:1000],
                     "content_hash": hashlib.sha256(x.content.encode("utf-8")).hexdigest(),
                     "content_length": len(x.content),
                     "created_at": x.sent_at.isoformat(),
@@ -903,9 +945,18 @@ class AgentRuntime:
                 nonlocal content, price_intent, required_product_tool, intent_details
                 nonlocal forced_tool_decision, forced_argument_decision, forced_quote_decision
                 nonlocal force_final_generation, final_instruction_added
+                nonlocal last_claimed_message_id
                 if tool_round_count >= max_tool_rounds or final_reply_retry or force_final_generation:
                     return False
-                rows = await self._absorb_pending_user_messages(conv.id, run.id)
+                rows = await self._absorb_pending_user_messages(
+                    conv.id,
+                    run.id,
+                    after_message_id=last_claimed_message_id,
+                    eligible_source_message_ids=pending_source_message_ids,
+                    run_started_at=processing_started_at,
+                )
+                if rows:
+                    last_claimed_message_id = max(row.id for row in rows)
                 extra = "\n".join(str(row.content or "").strip() for row in rows if str(row.content or "").strip())[:2000]
                 if not extra:
                     return False
@@ -962,7 +1013,7 @@ class AgentRuntime:
                 completed_event = "provider_decision_completed" if phase == "decision" else "provider_final_completed"
                 failed_event = "provider_decision_failed" if phase == "decision" else "provider_final_failed"
                 for provider_attempt in range(1, 3):
-                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
+                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
                     message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=request_tools,allowed_tools=allowed); prompt_tokens,completion_tokens,cached_prompt_tokens,cache_miss_prompt_tokens,total_tokens=self._usage_breakdown(usage); run.provider_call_count+=1; run.prompt_tokens+=prompt_tokens;run.completion_tokens+=completion_tokens;run.cached_prompt_tokens=(run.cached_prompt_tokens or 0)+cached_prompt_tokens;run.total_tokens+=total_tokens
                     calls = message.get("tool_calls") or []
                     await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=prompt_tokens,completion_tokens=completion_tokens,total_tokens=total_tokens,cached_prompt_tokens=cached_prompt_tokens,cache_miss_prompt_tokens=cache_miss_prompt_tokens,tool_call_count=len(calls),phase=phase,attempt=provider_attempt)
@@ -1342,7 +1393,36 @@ class AgentRuntime:
                                     public_sales_policy=public_sales,
                                     safety_rules=safety_rules,
                                 )
-                            except ChatReplyValidationError:
+                            except ChatReplyValidationError as fallback_exc:
+                                fallback_checks = self._validation_checks(
+                                    code=fallback_exc.code,
+                                    evidence=fallback_exc.evidence,
+                                    grounded_product_ids=known_product_ids,
+                                    price_intent=price_intent,
+                                    quote_present=quote_present,
+                                )
+                                await self._event_writer.emit(
+                                    "output_validation_failed",
+                                    phase=validation_phase,
+                                    status="failed",
+                                    summary={
+                                        "validation": "failed",
+                                        "attempt": validation_attempt,
+                                        "operation_index": validation_attempt,
+                                        "operation_kind": validation_operation,
+                                        "validation_code": fallback_exc.code,
+                                        "candidate_answer": self._safe_assistant_observation(fallback),
+                                        "validation_rules": fallback_checks,
+                                        "validation_checks": fallback_checks,
+                                        "failure_fragment": fallback_exc.evidence,
+                                        "failure_evidence": fallback_exc.check_object,
+                                        "allow_correction": False,
+                                        "grounded_product_ids": sorted(known_product_ids),
+                                        "parent_span_id": environment_span_id,
+                                    },
+                                    latency_ms=round((time.perf_counter() - validation_timer) * 1000),
+                                    error_code="output_validation_failed",
+                                )
                                 run.status="validation_failed";run.error_code="output_validation_failed";break
                         else:
                             correction_count += 1

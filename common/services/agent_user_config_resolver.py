@@ -82,6 +82,7 @@ class ResolvedAgentConfig:
     settings_version: int
     enabled: bool
     trigger_mode: str
+    auto_send_enabled: bool
     provider: str
     base_url: str
     model: str
@@ -210,6 +211,7 @@ class AgentUserConfigResolver:
             "user": platform_user_id,
             "settings": settings.id,
             "settings_version": settings.settings_version,
+            "auto_send_enabled": bool(getattr(settings, "auto_send_enabled", False)),
             "provider": settings.provider,
             "base_url": settings.base_url,
             "model": settings.model,
@@ -240,6 +242,7 @@ class AgentUserConfigResolver:
             settings_version=settings.settings_version,
             enabled=bool(settings.enabled),
             trigger_mode=settings.trigger_mode,
+            auto_send_enabled=bool(getattr(settings, "auto_send_enabled", False)),
             provider=settings.provider,
             base_url=settings.base_url,
             model=settings.model,

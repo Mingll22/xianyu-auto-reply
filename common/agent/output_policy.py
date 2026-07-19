@@ -83,6 +83,10 @@ _UNSUPPORTED_PRODUCT_PATTERNS = (
     re.compile(r"(?:整支装|整支拍|完整拍|\d+号拍)", re.IGNORECASE),
     re.compile(r"(?:库存|现货).{0,4}(?:充足|紧张|不多|很多|很少)", re.IGNORECASE),
 )
+_INVENTORY_QUANTITY_RE = re.compile(
+    r"(?:库存|现货|剩余|还(?:有|剩))[^，。！？\d]{0,8}\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?",
+    re.IGNORECASE,
+)
 _PRODUCT_SPEC_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:平方英寸|英寸|克|公斤|kg|mm|毫米|cm|厘米|g)(?![A-Za-z])",
     re.IGNORECASE,
@@ -192,8 +196,7 @@ def final_reply_instruction(
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
-        "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、未经当前商品工具确认的库存数字或实现说明。"
-        "当前商品工具已返回 stock_quantity 和 unit 时，可以用自然中文准确回答库存数量与单位。最多展示 3 个已验证商品，每个商品最多两行说明；"
+        "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
         "先回答问题，再补充必要说明；默认 1–3 个短段落、40–160 个中文字符，复杂对比最多 220 个中文字符。"
         "不要重复‘您好’‘亲’等套话；库存只陈述当前已验证事实，不保证未来库存；成交价必须使用有效公开 Quote；"
@@ -253,11 +256,9 @@ def grounded_product_list_fallback(
 ) -> str | None:
     """Return a plain-text, current-evidence product list after failed repair.
 
-    Preserve requested stock facts when they are present in the current safe
-    DTO. Missing specifications remain explicit instead of being inferred from
-    a product title.
+    Inventory numbers are deliberately absent from the model-safe DTO. Missing
+    specifications remain explicit instead of being inferred from a title.
     """
-    wants_stock = any(word in str(question or "") for word in ("库存", "有货", "现货", "还有多少", "剩多少", "多少支", "多少件"))
     wants_spec = any(word in str(question or "") for word in ("规格", "参数", "拍面", "重量", "型号"))
     products: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -279,11 +280,6 @@ def grounded_product_list_fallback(
             break
         title = str(product.get("title") or "").strip()
         fact = title
-        stock = product.get("stock_quantity")
-        unit = str(product.get("unit") or "件").strip()
-        if wants_stock and stock is not None:
-            stock_text = str(int(stock)) if isinstance(stock, (int, float)) and float(stock).is_integer() else str(stock)
-            fact += f"，当前查到库存{stock_text}{unit}"
         candidate = "；".join([*facts, fact])
         if len(candidate) > DEFAULT_CHAT_REPLY_LENGTH - (18 if wants_spec else 0):
             break
@@ -340,8 +336,9 @@ def price_confirmation_fallback(
     )
     if any(word in question for word in ("包邮", "运费", "邮费")):
         shipping = str(policy_text.get("shipping_policy") or "").strip()
+        fixed_shipping = str(policy_text.get("fixed_shipping_fee") or "").strip()
         if shipping:
-            parts.append(shipping)
+            parts.append("，".join(filter(None, (shipping, fixed_shipping))))
     if any(word in question for word in ("发货", "多久")):
         dispatch = str(policy_text.get("dispatch_policy") or "").strip()
         if dispatch:
@@ -358,17 +355,27 @@ def public_sales_policy_fallback(
     """Answer each explicitly requested public policy from the current snapshot."""
     policy_text = public_sales_policy.get("policy_text", {}) if isinstance(public_sales_policy, dict) else {}
     requests = (
-        (("运费", "邮费", "包邮"), "shipping_policy"),
-        (("发货", "多久"), "dispatch_policy"),
-        (("售后", "质保"), "after_sales_policy"),
-        (("退货", "能退", "退款"), "return_policy"),
+        (("运费", "邮费", "包邮"), ("shipping_policy", "fixed_shipping_fee")),
+        (("发货", "多久"), ("dispatch_policy",)),
+        (("售后", "质保"), ("after_sales_policy",)),
+        (("退货", "能退", "退款"), ("return_policy",)),
     )
     parts: list[str] = []
-    for terms, key in requests:
-        phrase = str(policy_text.get(key) or "").strip()
-        if phrase and any(term in str(question or "") for term in terms) and phrase not in parts:
-            parts.append(phrase)
-    return "；".join(parts[:3]) or None
+    for terms, keys in requests:
+        if not any(term in str(question or "") for term in terms):
+            continue
+        requested_phrases: list[str] = []
+        for key in keys:
+            phrase = str(policy_text.get(key) or "").strip()
+            if phrase:
+                requested_phrases.append(phrase)
+        if requested_phrases:
+            phrase = "，".join(requested_phrases)
+            if phrase not in parts:
+                parts.append(phrase)
+    if len(parts) > 3:
+        parts = [*parts[:2], "，".join(parts[2:])]
+    return "；".join(parts) or None
 
 
 def validate_final_chat_reply(
@@ -429,6 +436,9 @@ def validate_final_chat_reply(
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
         raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明")
+    inventory_quantity = _INVENTORY_QUANTITY_RE.search(text)
+    if inventory_quantity:
+        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", check_object="候选回复库存数字")
     policy_promise = next((pattern.search(text) for pattern in _UNAUTHORIZED_POLICY_PROMISES if pattern.search(text)), None)
     policy_text = (
         public_sales_policy.get("policy_text", {})
@@ -440,6 +450,7 @@ def validate_final_chat_reply(
         for key in (
             "shipping_policy",
             "shipping_bearer",
+            "fixed_shipping_fee",
             "dispatch_policy",
             "after_sales_policy",
             "return_policy",
@@ -456,7 +467,11 @@ def validate_final_chat_reply(
         missing_policy = next((phrase for phrase in required_policy_reply.split("；") if phrase not in text), None)
         if missing_policy:
             raise ChatReplyValidationError("CHAT_REPLY_MISSING_POLICY_FACT", check_object="买家明确询问的公开销售政策")
-    if not price_intent and extract_price_amounts(text):
+    non_policy_price_text = text
+    fixed_shipping_phrase = str(policy_text.get("fixed_shipping_fee") or "").strip()
+    if fixed_shipping_phrase:
+        non_policy_price_text = non_policy_price_text.replace(fixed_shipping_phrase, "")
+    if not price_intent and extract_price_amounts(non_policy_price_text):
         raise ChatReplyValidationError("CHAT_REPLY_UNREQUESTED_PRICE", check_object="买家未询问的价格")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
@@ -492,7 +507,7 @@ def validate_final_chat_reply(
             str(match.get(key) or "")
             for key in (
                 "title", "brand", "model_or_sku", "category_path",
-                "availability_state", "stock_quantity", "unit", "specification", "description",
+                "availability_state", "specification", "description",
             )
         )
     for summary in fact_summaries:
@@ -587,7 +602,7 @@ def validate_final_chat_reply(
         raise ChatReplyValidationError("CHAT_REPLY_AMBIGUOUS_RESULT")
     try:
         QuoteBoundOutputValidator.validate(
-            text,
+            non_policy_price_text,
             price_intent=price_intent,
             quote=pricing_quote,
             allow_reviewed_price_policy=allow_reviewed_price_policy,

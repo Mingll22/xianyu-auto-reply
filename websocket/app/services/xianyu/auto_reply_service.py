@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import aiohttp
 import os
 import time
 import traceback
@@ -1155,11 +1156,28 @@ class AutoReplyService:
                 else:
                     result = None
                 await session.commit()
+                auto_send_result = None
+                if (
+                    result is not None
+                    and result.status == "draft_pending"
+                    and config.auto_send_enabled
+                    and result.run_id is not None
+                ):
+                    auto_send_result = await self._request_agent_auto_send(
+                        run_id=result.run_id,
+                        platform_user_id=account.owner_id,
+                    )
                 if reply_trace is not None:
+                    auto_sent = bool(auto_send_result and auto_send_result.get("success"))
                     reply_trace["process_status"] = "success" if result is None or result.status == "draft_pending" else "failed"
-                    reply_trace["decision_reason"] = "agent_manual_waiting" if config.trigger_mode == "manual" else ("agent_draft_generated" if result and result.status == "draft_pending" else (getattr(result, "error_code", None) or "agent_disabled"))
-                    reply_trace["reply_strategy"] = "agent_draft"
-                # incoming_draft only makes a Draft; there is never a send path.
+                    reply_trace["decision_reason"] = (
+                        "agent_auto_sent" if auto_sent else
+                        "agent_auto_send_pending_review" if config.auto_send_enabled and result and result.status == "draft_pending" else
+                        "agent_manual_waiting" if config.trigger_mode == "manual" else
+                        "agent_draft_generated" if result and result.status == "draft_pending" else
+                        (getattr(result, "error_code", None) or "agent_disabled")
+                    )
+                    reply_trace["reply_strategy"] = "agent_auto_send" if config.auto_send_enabled else "agent_draft"
                 return None
                 
                 ai_reply = await self.get_ai_reply(
@@ -1183,13 +1201,40 @@ class AutoReplyService:
                 reply_trace["process_status"] = "skipped"
                 reply_trace["decision_reason"] = "no_rule_matched"
             return None
-            
+
         except Exception as e:
             logger.error(f"【{self.cookie_id}】获取自动回复失败: {e}")
             if reply_trace is not None:
                 reply_trace["process_status"] = "failed"
                 reply_trace["decision_reason"] = "failed"
                 reply_trace["error_message"] = str(e)
+            return None
+
+    async def _request_agent_auto_send(self, *, run_id: int, platform_user_id: int) -> dict[str, Any] | None:
+        """Delegate delivery to the backend's single Quote/Draft send authority."""
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        token = settings.agent_autosend_service_token
+        if not token:
+            logger.warning("【{}】自动发送令牌未配置，草稿保持待确认", self.cookie_id)
+            return None
+        url = f"{settings.backend_web_service_url.rstrip('/')}/api/v1/agent/drafts/internal/auto-send"
+        try:
+            timeout = aiohttp.ClientTimeout(total=45)
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as client:
+                async with client.post(
+                    url,
+                    json={"run_id": run_id, "platform_user_id": platform_user_id, "account_id": self.cookie_id},
+                    headers={"X-Agent-Autosend-Token": token},
+                ) as response:
+                    payload = await response.json(content_type=None)
+                    if response.status >= 400:
+                        logger.warning("【{}】自动发送按安全边界回退为待确认: status={}", self.cookie_id, response.status)
+                        return payload if isinstance(payload, dict) else None
+                    return payload if isinstance(payload, dict) else None
+        except Exception as exc:
+            logger.warning("【{}】自动发送服务不可用，草稿保持待确认: {}", self.cookie_id, type(exc).__name__)
             return None
     
     async def get_keyword_reply(

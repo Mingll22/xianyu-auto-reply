@@ -346,12 +346,22 @@ class ProductSourceRouter:
         self.platform_user_id = platform_user_id
         self.source: AgentProductSource | None = None
 
-    async def resolve(self) -> AgentProductSource:
-        setting = (await self.session.execute(select(AgentUserSettings).where(AgentUserSettings.platform_user_id == self.platform_user_id))).scalar_one_or_none()
-        if not setting or not setting.active_product_source_id:
-            raise ProductSourceError("source_not_configured")
-        source = (await self.session.execute(select(AgentProductSource).where(AgentProductSource.id == setting.active_product_source_id, AgentProductSource.platform_user_id == self.platform_user_id))).scalar_one_or_none()
-        if source is None:
+    @staticmethod
+    def _scoped_id(source_id: int, value: str) -> str:
+        return f"src:{source_id}:{value}"
+
+    @staticmethod
+    def _parse_scoped_id(value: str) -> tuple[int | None, str]:
+        match = re.match(r"^src:(\d+):(.*)$", value)
+        return (int(match.group(1)), match.group(2)) if match else (None, value)
+
+    def _child(self, source: AgentProductSource) -> "ProductSourceRouter":
+        child = ProductSourceRouter(self.session, self.platform_user_id)
+        child.source = source
+        return child
+
+    def _validate_resolved_source(self, source: AgentProductSource) -> AgentProductSource:
+        if source.platform_user_id != self.platform_user_id:
             raise ProductSourceError("source_not_configured")
         if not source.enabled:
             raise ProductSourceError("source_disabled")
@@ -365,15 +375,44 @@ class ProductSourceRouter:
         validate_endpoint_path(source.search_endpoint)
         validate_endpoint_path(source.detail_endpoint, needs_product_id=True)
         validate_source_mapping(source.parameter_mapping_json, source.response_mapping_json)
-        self.source = source
         return source
+
+    async def resolve_all(self) -> list[AgentProductSource]:
+        setting = (await self.session.execute(select(AgentUserSettings).where(
+            AgentUserSettings.platform_user_id == self.platform_user_id,
+        ))).scalar_one_or_none()
+        active_id = getattr(setting, "active_product_source_id", None) if setting else None
+        rows = list((await self.session.execute(select(AgentProductSource).where(
+            AgentProductSource.platform_user_id == self.platform_user_id,
+            AgentProductSource.enabled.is_(True),
+        ).order_by(AgentProductSource.id.asc()))).scalars())
+        rows.sort(key=lambda row: (row.id != active_id, row.id))
+        valid: list[AgentProductSource] = []
+        for row in rows:
+            try:
+                valid.append(self._validate_resolved_source(row))
+            except ProductSourceError:
+                continue
+        if not valid:
+            raise ProductSourceError("source_not_configured")
+        return valid
+
+    async def resolve(self) -> AgentProductSource:
+        if self.source is not None:
+            return self._validate_resolved_source(self.source)
+        self.source = (await self.resolve_all())[0]
+        return self.source
 
     async def snapshot(self) -> ProductSourceSnapshot | None:
         try:
-            source = await self.resolve()
+            sources = await self.resolve_all() if self.source is None else [await self.resolve()]
         except ProductSourceError:
             return None
-        return ProductSourceSnapshot(source.id, source.version, source_config_hash(source), source.name)
+        if len(sources) == 1:
+            source = sources[0]
+            return ProductSourceSnapshot(source.id, source.version, source_config_hash(source), source.name)
+        digest = hashlib.sha256("|".join(source_config_hash(row) for row in sources).encode()).hexdigest()
+        return ProductSourceSnapshot(0, max(row.version for row in sources), digest, f"{len(sources)} 个商品数据源")
 
     async def _request(self, capability: str, values: dict[str, Any]) -> tuple[Any, int, int]:
         source = self.source or await self.resolve()
@@ -427,6 +466,20 @@ class ProductSourceRouter:
         return ({"data": row} if row else {"data": {}}, 200, 1)
 
     async def category_tree(self) -> list[CategoryOut]:
+        if self.source is None:
+            sources = await self.resolve_all()
+            combined: list[CategoryOut] = []
+            for source in sources:
+                for row in await self._child(source).category_tree():
+                    def scope_category(item: CategoryOut) -> CategoryOut:
+                        return item.model_copy(update={
+                            "id": self._scoped_id(source.id, item.id),
+                            "type_id": self._scoped_id(source.id, item.type_id or item.id),
+                            "parent_id": self._scoped_id(source.id, item.parent_id) if item.parent_id else None,
+                            "children": [scope_category(child) for child in item.children],
+                        })
+                    combined.append(scope_category(row))
+            return combined
         raw, _, _ = await self._request("categories", {})
         _, mappings = validate_source_mapping((self.source or await self.resolve()).parameter_mapping_json, (self.source or await self.resolve()).response_mapping_json)
         entries = _walk_path(raw, mappings["categories"]["items_path"])
@@ -470,6 +523,29 @@ class ProductSourceRouter:
         return [row for entry in entries if (row := convert(entry, 1)) is not None]
 
     async def search_page(self, payload: ProductSearchInput) -> tuple[list[InternalProductFacts], str]:
+        if self.source is None:
+            sources = await self.resolve_all()
+            scoped_source_id, raw_category_id = self._parse_scoped_id(payload.category_id or "")
+            if scoped_source_id is not None:
+                sources = [source for source in sources if source.id == scoped_source_id]
+                if not sources:
+                    raise ProductSourceError("source_not_configured")
+            combined: list[InternalProductFacts] = []
+            exact = True
+            per_source = min(100, max(payload.limit + payload.offset, payload.limit))
+            for source in sources:
+                child_payload = payload.model_copy(update={
+                    "category_id": raw_category_id or None,
+                    "offset": 0,
+                    "limit": per_source,
+                })
+                rows, total_mode = await self._child(source).search_page(child_payload)
+                exact = exact and total_mode == "exact"
+                combined.extend(row.model_copy(update={
+                    "product_id": self._scoped_id(source.id, row.product_id),
+                    "category_id": self._scoped_id(source.id, row.category_id) if row.category_id else None,
+                }) for row in rows)
+            return combined[payload.offset:payload.offset + payload.limit], "exact" if exact else "unknown"
         raw, _, _ = await self._request("search", payload.model_dump())
         rows = await self._products_from("search", raw, payload.limit)
         _, mappings = validate_source_mapping((self.source or await self.resolve()).parameter_mapping_json, (self.source or await self.resolve()).response_mapping_json)
@@ -477,6 +553,29 @@ class ProductSourceRouter:
         return rows, "exact" if isinstance(total, int) else "unknown"
 
     async def catalog_page(self, payload: ProductSearchInput) -> AdminSafeProductPage:
+        if self.source is None:
+            sources = await self.resolve_all()
+            scoped_source_id, raw_category_id = self._parse_scoped_id(payload.category_id or "")
+            if scoped_source_id is not None:
+                sources = [source for source in sources if source.id == scoped_source_id]
+                if not sources:
+                    raise ProductSourceError("source_not_configured")
+            collected: list[AdminSafeProduct] = []
+            total = 0
+            fetch_limit = min(100, max(payload.limit + payload.offset, payload.limit))
+            for source in sources:
+                page = await self._child(source).catalog_page(payload.model_copy(update={
+                    "category_id": raw_category_id or None,
+                    "offset": 0,
+                    "limit": fetch_limit,
+                }))
+                total += page.total
+                collected.extend(item.model_copy(update={
+                    "product_id": self._scoped_id(source.id, item.product_id),
+                    "category_id": self._scoped_id(source.id, item.category_id) if item.category_id else None,
+                }) for item in page.items)
+            items = collected[payload.offset:payload.offset + payload.limit]
+            return AdminSafeProductPage(items=items, total=total, limit=payload.limit, offset=payload.offset, has_more=payload.offset + len(items) < total)
         raw, _, _ = await self._request("search", payload.model_dump())
         rows = await self._products_from("search", raw, payload.limit)
         # The live inventory API exposes a ``brand`` filter, but legacy rows
@@ -556,6 +655,24 @@ class ProductSourceRouter:
         )
 
     async def product(self, product_id: str) -> InternalProductFacts:
+        if self.source is None:
+            sources = await self.resolve_all()
+            scoped_source_id, raw_product_id = self._parse_scoped_id(product_id)
+            if scoped_source_id is not None:
+                sources = [source for source in sources if source.id == scoped_source_id]
+                if not sources:
+                    raise ProductSourceError("source_not_configured")
+            for source in sources:
+                try:
+                    row = await self._child(source).product(raw_product_id)
+                    return row.model_copy(update={
+                        "product_id": self._scoped_id(source.id, row.product_id),
+                        "category_id": self._scoped_id(source.id, row.category_id) if row.category_id else None,
+                    })
+                except ProductSourceError as exc:
+                    if exc.code not in {"product_not_found", "source_schema_invalid"}:
+                        raise
+            raise ProductSourceError("product_not_found")
         raw, _, _ = await self._request("detail", {"product_id": product_id})
         rows = await self._products_from("detail", raw, 1)
         if not rows:
@@ -564,6 +681,24 @@ class ProductSourceRouter:
 
     async def catalog_product(self, product_id: str) -> AdminSafeProduct:
         """Owner-admin detail projection with stock and mapped wholesale price."""
+        if self.source is None:
+            sources = await self.resolve_all()
+            scoped_source_id, raw_product_id = self._parse_scoped_id(product_id)
+            if scoped_source_id is not None:
+                sources = [source for source in sources if source.id == scoped_source_id]
+                if not sources:
+                    raise ProductSourceError("source_not_configured")
+            for source in sources:
+                try:
+                    row = await self._child(source).catalog_product(raw_product_id)
+                    return row.model_copy(update={
+                        "product_id": self._scoped_id(source.id, row.product_id),
+                        "category_id": self._scoped_id(source.id, row.category_id) if row.category_id else None,
+                    })
+                except ProductSourceError as exc:
+                    if exc.code not in {"product_not_found", "source_schema_invalid"}:
+                        raise
+            raise ProductSourceError("product_not_found")
         raw, _, _ = await self._request("detail", {"product_id": product_id})
         rows = await self._products_from("detail", raw, 1)
         if not rows:
@@ -589,6 +724,20 @@ class ProductSourceRouter:
 
     async def protected_price(self, product_id: str) -> dict[str, Any]:
         """Resolve only the server-side cost mapping; never return raw response."""
+        if self.source is None:
+            sources = await self.resolve_all()
+            scoped_source_id, raw_product_id = self._parse_scoped_id(product_id)
+            if scoped_source_id is not None:
+                sources = [source for source in sources if source.id == scoped_source_id]
+                if not sources:
+                    raise ProductSourceError("source_not_configured")
+            for source in sources:
+                try:
+                    return await self._child(source).protected_price(raw_product_id)
+                except ProductSourceError as exc:
+                    if exc.code not in {"product_not_found", "source_schema_invalid"}:
+                        raise
+            raise ProductSourceError("product_not_found")
         source = self.source or await self.resolve()
         mapping = validate_protected_price_mapping(
             getattr(source, "protected_price_mapping_json", {}) or {}

@@ -4,7 +4,7 @@
  * 三栏布局：左侧账号列表 | 中间会话列表 | 右侧聊天记录
  * 支持多账号切换，基于WebSocket API获取数据
  */
-import { useEffect, useState, useRef, useCallback } from 'react'
+import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { Loader2, LogIn, LogOut, MessageCircle, RefreshCw, User, ChevronUp, X, Send, AlertCircle, Ban, ImagePlus } from 'lucide-react'
 import { useUIStore } from '@/store/uiStore'
 import {
@@ -597,6 +597,22 @@ function ChatNewWorkspace() {
   }
 
   const activeConversation = conversations.find((c) => c.cid === activeCid)
+  const recentBuyerTail = useMemo(() => {
+    const ordered = [...messages].sort((left, right) => toTimestampMs(left.time) - toTimestampMs(right.time))
+    const substantive = ordered.filter((message) => message.type !== 'system')
+    const latest = substantive.at(-1)
+    if (!latest || latest.isSelf || Date.now() - toTimestampMs(latest.time) > 86_400_000) return []
+    const lastSellerIndex = substantive.map((message) => message.isSelf).lastIndexOf(true)
+    return substantive
+      .slice(lastSellerIndex + 1)
+      .filter((message) => !message.isSelf && message.type === 'text' && message.text.trim() && Date.now() - toTimestampMs(message.time) <= 86_400_000)
+      .slice(-20)
+      .map((message) => ({
+        source_message_id: message.messageId || undefined,
+        content: message.text.trim(),
+        sent_at: new Date(toTimestampMs(message.time)).toISOString(),
+      }))
+  }, [messages])
 
   useEffect(() => {
     let cancelled = false
@@ -1497,7 +1513,7 @@ function ChatNewWorkspace() {
       </div>
       {/* 图片预览弹窗 */}
       {/* 右侧工作区：客户订单 + 快捷短语 */}
-      <div className={`${mobileTab === 'tools' ? 'flex' : 'hidden'} md:flex w-full md:w-80 flex-shrink-0 min-h-0 flex-col gap-3 overflow-y-auto md:overflow-visible`}>
+      <div className={`${mobileTab === 'tools' ? 'flex' : 'hidden'} md:flex w-full md:w-80 flex-shrink-0 min-h-0 flex-col gap-3 overflow-hidden`}>
         <CustomerOrdersPanel
           activeCid={activeCid}
           orders={customerOrders}
@@ -1532,6 +1548,7 @@ function ChatNewWorkspace() {
             accountId={activeAccountId}
             chatId={activeCid}
             buyerId={activeConversation?.otherUserId}
+            recentBuyerMessages={recentBuyerTail}
             onSelectConversation={(cid) => setActiveCid(cid)}
             onSent={(text) => setMessages(prev => [...prev, { messageId: `agent-draft:${Date.now()}`, senderId: activeAccountId, senderName: '', isSelf: true, type: 'text', text, images: [], time: Date.now() }])}
           />}

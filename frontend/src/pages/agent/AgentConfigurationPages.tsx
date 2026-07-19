@@ -128,6 +128,9 @@ export function AgentModelPage() {
     default_model: "",
     temperature: 0.2,
     max_tokens: 1000,
+    enabled: false,
+    trigger_mode: "manual" as AgentSettings["trigger_mode"],
+    auto_send_enabled: false,
   });
   const [message, setMessage] = useState<string | null>(null);
   useEffect(() => {
@@ -137,6 +140,9 @@ export function AgentModelPage() {
         default_model: state.settings.default_model,
         temperature: state.settings.temperature,
         max_tokens: state.settings.max_tokens,
+        enabled: state.settings.enabled,
+        trigger_mode: state.settings.trigger_mode,
+        auto_send_enabled: state.settings.auto_send_enabled,
       });
   }, [state.settings]);
   const save = async () => {
@@ -193,6 +199,11 @@ export function AgentModelPage() {
               <Save size={16} />
               保存模型设置
             </button>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-5 border-y border-slate-200 py-3">
+            <label className="inline-flex items-center gap-2 text-sm font-semibold"><input type="checkbox" checked={form.enabled && form.trigger_mode === 'incoming_draft'} onChange={(event)=>setForm(value=>({...value,enabled:event.target.checked,trigger_mode:event.target.checked?'incoming_draft':'manual',auto_send_enabled:event.target.checked?value.auto_send_enabled:false}))} className="h-4 w-4 accent-emerald-700"/>启用草稿</label>
+            <label className="inline-flex items-center gap-2 text-sm font-semibold"><input type="checkbox" checked={form.auto_send_enabled} onChange={(event)=>setForm(value=>({...value,enabled:event.target.checked?true:value.enabled,trigger_mode:event.target.checked?'incoming_draft':value.trigger_mode,auto_send_enabled:event.target.checked}))} className="h-4 w-4 accent-emerald-700"/>自动发送</label>
+            <span className="text-xs text-slate-500">与在线聊天和 Agent 概览共用当前平台用户配置。</span>
           </div>
           <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
             <label className="text-sm font-medium">

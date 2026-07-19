@@ -153,3 +153,26 @@ def test_safe_event_summary_rejects_prompt_raw_response_and_credentials():
         "authorization": "secret", "cookie": "secret",
     })
     assert summary == {"correlation_id": "AR-00000001", "attempt": 2, "retryable": True}
+
+
+def test_safe_event_summary_recursively_removes_inventory_numbers_from_child_calls():
+    summary = safe_event_summary({
+        "child_calls": [{
+            "tool_name": "product.search_products",
+            "output": {
+                "result_count": 1,
+                "products": [{
+                    "product_id": "safe-1",
+                    "title": "Wilson Clash V3",
+                    "availability_state": "in_stock",
+                    "stock_quantity": 56,
+                    "unit": "支",
+                }],
+            },
+        }],
+    })
+
+    rendered = repr(summary)
+    assert "Wilson Clash V3" in rendered
+    assert "stock_quantity" not in rendered and "'unit'" not in rendered
+    assert "56" not in rendered

@@ -12,6 +12,7 @@ class AgentUserSettings(Base):
     platform_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     trigger_mode: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
+    auto_send_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     provider: Mapped[str] = mapped_column(String(64), default="deepseek_official", nullable=False)
     base_url: Mapped[str] = mapped_column(String(512), default="https://api.deepseek.com", nullable=False)
     model: Mapped[str] = mapped_column(String(120), default="deepseek-v4-flash", nullable=False)

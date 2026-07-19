@@ -30,8 +30,14 @@ _SAFE_KEYS = frozenset({
     "linked_item", "linked_item_snapshot_hash", "session_id", "request_id",
     "business_prompt", "prompt_version", "platform_prompt_version",
     "sales_policy_public", "selected_reply_policies",
+    "prompt_composition", "safety_policy_version", "safety_policy_hash",
+    "sales_policy_version", "sales_policy_hash",
     "credential_health", "max_tool_rounds", "pricing_status",
     "history_messages", "role_counts", "grounded_product_ids", "truncated",
+    "summary_until_message_id", "recent_message_ids", "retrieved_history_message_ids",
+    "message_origin_counts", "high_trust_commitment_message_ids",
+    "external_history_count", "session_history_count", "deduplicated_count",
+    "reply_group_count", "source_conversation",
     "truncation_reason", "intent_details", "decision_type", "provider_request_id",
     "validation_checks", "failure_fragment", "failure_evidence", "allow_correction",
     "correction_instruction", "product_source_name", "source_version_hash",
@@ -77,7 +83,7 @@ def safe_event_summary(value: dict[str, Any] | None) -> dict[str, Any]:
     # Stored JSON must remain a projection, never a pass-through container for
     # a Provider payload.  Drop forbidden nested keys recursively as a second
     # line of defence against future call sites.
-    forbidden = {"reasoning_content", "authorization", "cookie", "api_key", "raw_response", "raw_json", "system_prompt", "cost_price", "reference_price"}
+    forbidden = {"reasoning_content", "authorization", "cookie", "api_key", "raw_response", "raw_json", "system_prompt", "cost_price", "reference_price", "reported_quantity", "stock_quantity", "unit"}
     def sanitize(item: Any) -> Any:
         if isinstance(item, dict):
             return {str(key): sanitize(value) for key, value in item.items() if str(key).casefold() not in forbidden}
