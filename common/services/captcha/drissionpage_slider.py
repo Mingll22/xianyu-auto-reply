@@ -21,7 +21,11 @@ from typing import Any, Dict, Optional, Tuple
 
 from loguru import logger
 
-from common.services.captcha.concurrency import concurrency_manager, account_browser_lock_manager
+from common.services.captcha.concurrency import (
+    account_browser_lock_manager,
+    concurrency_manager,
+    register_browser_process,
+)
 from common.services.captcha.drissionpage_tracks import generate_tracks
 from common.services.captcha.drissionpage_motion import calculate_slide_distance, execute_tracks
 from common.utils.browser_utils import ensure_playwright_browser_path, get_chromium_executable_path
@@ -171,6 +175,7 @@ class DrissionPageSliderService:
         logger.info(f"【{self.pure_user_id}】DrissionPage 启动浏览器（无头={self.headless}）...")
         self.browser = Chromium(co)
         self.page = self.browser.latest_tab
+        register_browser_process(self.browser.process_id)
         logger.info(f"【{self.pure_user_id}】DrissionPage 浏览器启动成功")
 
     def _clean_singleton_lock_files(self) -> None:

@@ -8,6 +8,7 @@
 
 - `frontend/` 为 Vite/React 管理界面；`backend-web/` 提供 FastAPI 管理 API。
 - `common/` 承载共享模型、Agent Runtime、配置 Resolver 和商品服务 adapter。
+- `websocket` 的滑块主引擎与 DrissionPage 兜底均由 `run_isolated_browser_task()` 放入独立 worker/process group；入口只传递可序列化标量，并在 worker 内重建链接过期重取 provider。监督进程在正常、超时和取消路径等待 worker，Linux 以 child-subreaper + `waitpid()` 回收被收养的 Chromium 后代，Compose `init: true` 仅作为孤儿进程防线；不再使用跨线程 Timer 或按 `user-data-dir` 命令行匹配强杀浏览器。
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 聚合当前 owner 全部已启用数据源，并幂等映射为受管理的数据源工具组；跨源商品与分类使用稳定 source-scoped ID，旧 `active_product_source_id` 只作为排序提示。HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。

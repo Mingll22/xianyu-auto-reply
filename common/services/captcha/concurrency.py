@@ -13,6 +13,7 @@ import os
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -543,55 +544,411 @@ class BrowserTaskTimeoutError(TimeoutError):
     """A browser process exceeded its assigned wall-clock budget."""
 
 
-def _isolated_browser_process_entry(result_queue, func, args, kwargs) -> None:
+class _BrowserWorkerTermination(BaseException):
+    """Internal signal used to unwind browser code in the worker thread."""
+
+
+_subreaper_lock = threading.Lock()
+_subreaper_enabled: Optional[bool] = None
+_browser_process_report_queue = None
+_registered_browser_processes: Dict[int, int] = {}
+
+
+def _enable_child_subreaper() -> bool:
+    """Make the service process adopt orphaned browser grandchildren on Linux.
+
+    Chromium is spawned by Playwright/DrissionPage inside the isolated worker,
+    so after a forced worker exit its processes are grandchildren of Uvicorn.
+    Linux normally reparents them to PID 1.  Becoming a child subreaper keeps
+    those descendants attached to this supervisor long enough for explicit
+    ``waitpid`` calls below.  Compose ``init: true`` remains a second line of
+    defence for processes which deliberately create a new ancestry boundary.
+    """
+    global _subreaper_enabled
+    if _subreaper_enabled is not None:
+        return _subreaper_enabled
+    with _subreaper_lock:
+        if _subreaper_enabled is not None:
+            return _subreaper_enabled
+        if sys.platform != "linux":
+            _subreaper_enabled = False
+            return False
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            # Linux prctl(PR_SET_CHILD_SUBREAPER, 1)
+            if libc.prctl(36, 1, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+            _subreaper_enabled = True
+            logger.info("浏览器任务监督进程已启用 child-subreaper")
+        except Exception as exc:
+            _subreaper_enabled = False
+            logger.warning(f"启用浏览器 child-subreaper 失败: {type(exc).__name__}")
+        return _subreaper_enabled
+
+
+def _read_proc_process(pid: int) -> Optional[tuple[str, int, int, int]]:
+    """Return ``(state, ppid, process_group, starttime)`` from Linux procfs."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as stat_file:
+            stat = stat_file.read()
+        fields = stat.rsplit(")", 1)[1].strip().split()
+        return fields[0], int(fields[1]), int(fields[2]), int(fields[19])
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+        return None
+
+
+def _process_group_members(process_group_id: int) -> Dict[int, str]:
+    """Return every Linux process still belonging to one isolated task group."""
+    if sys.platform != "linux" or not os.path.isdir("/proc"):
+        return {}
+    members: Dict[int, str] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        process = _read_proc_process(pid)
+        if process is not None and process[2] == process_group_id:
+            members[pid] = process[0]
+    return members
+
+
+def _descendant_processes(root_pid: int) -> Dict[int, int]:
+    """Snapshot every Linux descendant as ``pid -> starttime`` across groups."""
+    if sys.platform != "linux" or not os.path.isdir("/proc"):
+        return {}
+    processes: Dict[int, tuple[str, int, int, int]] = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and (process := _read_proc_process(int(entry))) is not None:
+            processes[int(entry)] = process
+    descendants: Dict[int, int] = {}
+    parents = {root_pid}
+    while parents:
+        children = {
+            pid
+            for pid, process in processes.items()
+            if process[1] in parents and pid not in descendants
+        }
+        if not children:
+            break
+        for pid in children:
+            descendants[pid] = processes[pid][3]
+        parents = children
+    return descendants
+
+
+def register_browser_process(process_id: int) -> None:
+    """Register a browser root PID with the current isolated-task supervisor."""
+    try:
+        pid = int(process_id)
+    except (TypeError, ValueError):
+        return
+    process = _read_proc_process(pid)
+    if process is None:
+        return
+    tracked = {pid: process[3]}
+    tracked.update(_descendant_processes(pid))
+    _registered_browser_processes.update(tracked)
+    if _browser_process_report_queue is not None:
+        try:
+            _browser_process_report_queue.put_nowait(tracked)
+        except Exception:
+            pass
+
+
+def _remaining_tracked_processes(tracked_processes: Dict[int, int]) -> Dict[int, int]:
+    """Filter a PID snapshot without confusing PID reuse for an old browser."""
+    remaining: Dict[int, int] = {}
+    for pid, starttime in tracked_processes.items():
+        process = _read_proc_process(pid)
+        if process is not None and process[3] == starttime:
+            remaining[pid] = starttime
+    return remaining
+
+
+def _signal_tracked_processes(tracked_processes: Dict[int, int], signum: int) -> None:
+    """Signal a previously identified browser tree, including new process groups."""
+    for pid in _remaining_tracked_processes(tracked_processes):
+        try:
+            os.kill(pid, signum)
+        except (OSError, ProcessLookupError, PermissionError):
+            pass
+
+
+def _reap_adopted_processes(
+    tracked_processes: Dict[int, int],
+    timeout: float = 5.0,
+) -> None:
+    """Wait for known descendants after they are adopted by this subreaper."""
+    if not _subreaper_enabled or os.name != "posix":
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        for pid in list(_remaining_tracked_processes(tracked_processes)):
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                pass
+        if not _remaining_tracked_processes(tracked_processes) or time.monotonic() >= deadline:
+            return
+        time.sleep(0.02)
+
+
+def _refresh_worker_descendants(tracked: Dict[int, int]) -> None:
+    """Continuously discover descendants created during Chromium shutdown."""
+    discovered = _descendant_processes(os.getpid())
+    for pid in tuple(tracked):
+        discovered.update(_descendant_processes(pid))
+    new_processes = {
+        pid: starttime
+        for pid, starttime in discovered.items()
+        if _registered_browser_processes.get(pid) != starttime
+    }
+    tracked.update(discovered)
+    _registered_browser_processes.update(discovered)
+    if new_processes and _browser_process_report_queue is not None:
+        try:
+            _browser_process_report_queue.put_nowait(new_processes)
+        except Exception:
+            pass
+
+
+def _reap_worker_children() -> None:
+    """Reap every exited direct child currently adopted by the worker."""
+    while True:
+        try:
+            reaped_pid, _status = os.waitpid(-1, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            return
+        if reaped_pid <= 0:
+            return
+
+
+def _shutdown_and_reap_worker_descendants(timeout: float = 10.0) -> Dict[int, int]:
+    """Drain browser children while their original worker parent is still alive.
+
+    Chromium may create or reparent helpers while it is shutting down.  An
+    empty first snapshot is therefore not completion: require a short quiet
+    window with no live registered PID and no newly discovered descendant.
+    """
+    if os.name != "posix":
+        return {}
+    tracked = dict(_registered_browser_processes)
+    phase_deadline = time.monotonic() + min(2.0, max(0.5, timeout / 2))
+    quiet_since: Optional[float] = None
+    while time.monotonic() < phase_deadline:
+        _refresh_worker_descendants(tracked)
+        _signal_tracked_processes(tracked, signal.SIGTERM)
+        _reap_worker_children()
+        _refresh_worker_descendants(tracked)
+        if not _remaining_tracked_processes(tracked):
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= 1.0:
+                return {}
+        else:
+            quiet_since = None
+        time.sleep(0.02)
+
+    phase_deadline = time.monotonic() + max(0.5, timeout - 2.0)
+    quiet_since = None
+    while time.monotonic() < phase_deadline:
+        _refresh_worker_descendants(tracked)
+        _signal_tracked_processes(tracked, signal.SIGKILL)
+        _reap_worker_children()
+        _refresh_worker_descendants(tracked)
+        if not _remaining_tracked_processes(tracked):
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= 1.0:
+                return {}
+        else:
+            quiet_since = None
+        time.sleep(0.02)
+    return _remaining_tracked_processes(tracked)
+
+
+def _reap_adopted_process_group(process_group_id: int, timeout: float = 2.0) -> None:
+    """Explicitly wait for browser descendants adopted by the subreaper."""
+    if not _subreaper_enabled or os.name != "posix":
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        while True:
+            try:
+                reaped_pid, _status = os.waitpid(-process_group_id, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                break
+            if reaped_pid <= 0:
+                break
+        if not _process_group_members(process_group_id) or time.monotonic() >= deadline:
+            return
+        time.sleep(0.02)
+
+
+def _publish_isolated_worker_result(
+    result_queue,
+    process_report_queue,
+    payload: tuple[str, Any, Dict[int, int]],
+) -> None:
+    """Flush the result, then bypass third-party interpreter-exit hooks.
+
+    DrissionPage can leave daemon threads alive after ``Chromium.quit()``.
+    Normal interpreter shutdown gives those threads a window to relaunch Chrome
+    after success was already reported.  Browser descendants have been stopped
+    and waited before this point, so POSIX workers flush both queues and exit
+    without running those third-party hooks.
+    """
+    result_queue.put(payload)
+    result_queue.close()
+    result_queue.join_thread()
+    process_report_queue.close()
+    process_report_queue.join_thread()
+    if os.name == "posix":
+        os._exit(0)
+
+
+def _isolated_browser_process_entry(
+    result_queue,
+    process_report_queue,
+    func,
+    args,
+    kwargs,
+) -> None:
     """Run one browser task in its own process group.
 
     The caller may terminate this process group without relying on Python thread
     cancellation.  This function must stay module-level so the ``spawn`` start
     method can import it on every supported platform.
     """
+    global _browser_process_report_queue, _registered_browser_processes
+    _browser_process_report_queue = process_report_queue
+    _registered_browser_processes = {}
     if os.name == "posix":
         try:
             os.setsid()
         except OSError:
             pass
+        # Chromium helpers may double-fork or create their own process groups.
+        # Keeping this worker as a subreaper preserves PPID ancestry until the
+        # parent supervisor has recorded and reclaimed the complete tree.
+        _enable_child_subreaper()
+
+        def _request_worker_shutdown(signum, _frame):
+            raise _BrowserWorkerTermination(f"browser worker received signal {signum}")
+
+        # First-stage termination unwinds the browser function in its creating
+        # thread, allowing Playwright/DrissionPage finally blocks to close and
+        # wait for Chromium before the supervisor escalates to a process-tree kill.
+        signal.signal(signal.SIGTERM, _request_worker_shutdown)
+        signal.signal(signal.SIGINT, _request_worker_shutdown)
     try:
-        result_queue.put(("ok", func(*args, **kwargs)))
+        result = func(*args, **kwargs)
     except BaseException as exc:
         # Do not marshal traceback text: browser libraries can include URLs or
         # headers in exceptions.  The parent only needs a stable failure kind.
-        result_queue.put(("error", type(exc).__name__))
+        _shutdown_and_reap_worker_descendants()
+        _publish_isolated_worker_result(
+            result_queue,
+            process_report_queue,
+            ("error", type(exc).__name__, dict(_registered_browser_processes)),
+        )
+    else:
+        _shutdown_and_reap_worker_descendants()
+        _publish_isolated_worker_result(
+            result_queue,
+            process_report_queue,
+            ("ok", result, dict(_registered_browser_processes)),
+        )
 
 
-def _terminate_isolated_browser_process(process: multiprocessing.Process) -> None:
-    """Terminate the worker and any browser children it started."""
-    if not process.is_alive():
-        return
-    if os.name == "posix":
+def _drain_browser_process_reports(process_report_queue) -> Dict[int, int]:
+    """Drain non-blocking PID identity reports emitted by browser adapters."""
+    reported: Dict[int, int] = {}
+    while True:
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.join(timeout=0.5)
-        except (OSError, ProcessLookupError):
-            pass
+            payload = process_report_queue.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(payload, dict):
+            reported.update(payload)
+    return reported
+
+
+def _terminate_isolated_browser_process(
+    process: multiprocessing.Process,
+    tracked_processes: Optional[Dict[int, int]] = None,
+) -> None:
+    """Stop, join, and reap the worker plus its complete browser process group."""
+    process_group_id = process.pid
+    tracked = dict(tracked_processes or {})
+    tracked.update(_descendant_processes(process.pid))
+    if os.name == "posix":
+        # Give the worker's SIGTERM handler a chance to unwind browser objects
+        # on their owning thread.  This is the only path that lets the browser
+        # driver perform its own child waits after an external timeout/cancel.
         if process.is_alive():
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                process.terminate()
+            except (OSError, ProcessLookupError):
+                pass
+            process.join(timeout=2.0)
+
+        if process.is_alive():
+            tracked.update(_descendant_processes(process.pid))
+
+        # If graceful cleanup did not empty the group, terminate the whole tree
+        # by process-group identity.  No command-line/user-data-dir matching is
+        # involved, so renderer, utility and crashpad descendants are covered.
+        if _process_group_members(process_group_id) or _remaining_tracked_processes(tracked):
+            _signal_tracked_processes(tracked, signal.SIGTERM)
+            try:
+                os.killpg(process_group_id, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+            process.join(timeout=0.5)
+        if _process_group_members(process_group_id) or _remaining_tracked_processes(tracked):
+            _signal_tracked_processes(tracked, signal.SIGKILL)
+            try:
+                os.killpg(process_group_id, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
     else:
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except Exception:
-            process.terminate()
-    process.join(timeout=0.5)
+        if process.is_alive():
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                process.terminate()
+    process.join(timeout=1.0)
     if process.is_alive():
         process.kill()
-        process.join(timeout=0.2)
+        process.join(timeout=1.0)
+    _reap_adopted_processes(tracked)
+    _reap_adopted_process_group(process_group_id)
+
+
+def _finish_isolated_browser_process(
+    process: multiprocessing.Process,
+    tracked_processes: Optional[Dict[int, int]] = None,
+) -> None:
+    """Wait for a completed worker and clean any browser descendants it leaked."""
+    process_group_id = process.pid
+    tracked = dict(tracked_processes or {})
+    tracked.update(_descendant_processes(process.pid))
+    process.join(timeout=2.0)
+    if (
+        process.is_alive()
+        or _process_group_members(process_group_id)
+        or _remaining_tracked_processes(tracked)
+    ):
+        _terminate_isolated_browser_process(process, tracked)
+    else:
+        _reap_adopted_processes(tracked)
+        _reap_adopted_process_group(process_group_id)
 
 
 async def run_isolated_browser_task(
@@ -630,17 +987,32 @@ async def run_isolated_browser_task(
                 raise BrowserTaskTimeoutError("browser slot timed out")
             await asyncio.sleep(0.05)
 
+        _enable_child_subreaper()
         context = multiprocessing.get_context("spawn")
         result_queue = context.Queue(maxsize=1)
+        process_report_queue = context.Queue()
         process = context.Process(
             target=_isolated_browser_process_entry,
-            args=(result_queue, func, args, kwargs),
-            daemon=True,
+            args=(result_queue, process_report_queue, func, args, kwargs),
+            daemon=False,
         )
+        process_finished = False
+        observed_processes: Dict[int, int] = {}
+        next_process_snapshot = 0.0
         process.start()
         while True:
+            observed_processes.update(
+                _drain_browser_process_reports(process_report_queue)
+            )
+            now = time.monotonic()
+            if now >= next_process_snapshot:
+                observed_processes.update(_descendant_processes(process.pid))
+                next_process_snapshot = now + 0.2
             try:
-                status, payload = result_queue.get_nowait()
+                status, payload, reported_processes = result_queue.get_nowait()
+                observed_processes.update(reported_processes)
+                _finish_isolated_browser_process(process, observed_processes)
+                process_finished = True
                 if status == "ok":
                     return payload
                 raise RuntimeError(f"browser_worker_{payload}")
@@ -649,23 +1021,46 @@ async def run_isolated_browser_task(
 
             if not process.is_alive():
                 try:
-                    status, payload = result_queue.get(timeout=0.2)
+                    status, payload, reported_processes = result_queue.get(timeout=0.2)
                 except queue.Empty:
+                    _terminate_isolated_browser_process(process, observed_processes)
+                    process_finished = True
                     raise RuntimeError("browser_worker_exited_without_result")
+                observed_processes.update(reported_processes)
+                _finish_isolated_browser_process(process, observed_processes)
+                process_finished = True
                 if status == "ok":
                     return payload
                 raise RuntimeError(f"browser_worker_{payload}")
 
             if time.monotonic() >= deadline:
-                _terminate_isolated_browser_process(process)
+                _terminate_isolated_browser_process(process, observed_processes)
+                process_finished = True
                 raise BrowserTaskTimeoutError("browser task timed out")
             await asyncio.sleep(0.05)
     finally:
         if "process" in locals():
-            if process.is_alive():
-                _terminate_isolated_browser_process(process)
-            result_queue.close()
-            result_queue.join_thread()
+            if process.pid is not None and "process_report_queue" in locals():
+                observed_processes.update(
+                    _drain_browser_process_reports(process_report_queue)
+                )
+            if process.pid is not None and not locals().get("process_finished", False):
+                _terminate_isolated_browser_process(
+                    process,
+                    locals().get("observed_processes", {}),
+                )
+            if "result_queue" in locals():
+                result_queue.close()
+                result_queue.join_thread()
+            if "process_report_queue" in locals():
+                if process.pid is not None:
+                    observed_processes.update(
+                        _drain_browser_process_reports(process_report_queue)
+                    )
+                    if _remaining_tracked_processes(observed_processes):
+                        _terminate_isolated_browser_process(process, observed_processes)
+                process_report_queue.close()
+                process_report_queue.join_thread()
             process.close()
         if slot_acquired:
             release_browser_slot(account_id)
