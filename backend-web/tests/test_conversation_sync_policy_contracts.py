@@ -109,6 +109,14 @@ def test_candidate_dedup_is_structural_and_deterministic():
         source_message_ids=(1,),
     )
     assert candidate_dedup_key(candidate) == candidate_dedup_key(candidate)
+    presentation_variant = ExtractedCandidate(
+        **{
+            **candidate.__dict__,
+            "scope": {"account_id": " A-1 "},
+            "proposed_rule": "先核实发货时效 再向买家承诺",
+        }
+    )
+    assert candidate_dedup_key(candidate) == candidate_dedup_key(presentation_variant)
     changed = ExtractedCandidate(**{**candidate.__dict__, "proposed_rule": "不得承诺未确认的发货时间。"})
     assert candidate_dedup_key(candidate) != candidate_dedup_key(changed)
 

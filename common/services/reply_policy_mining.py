@@ -5,12 +5,12 @@ import hashlib
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any, Protocol
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models import (
@@ -94,19 +94,68 @@ def human_edit_delta(original: str, final: str) -> str:
     return " ".join(dict.fromkeys(after))[:300]
 
 
-def candidate_dedup_key(candidate: ExtractedCandidate) -> str:
+def _normalized_policy_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _normalized_policy_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalized_policy_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalized_policy_value(item) for item in value)
+    if isinstance(value, str):
+        return re.sub(r"\s+", " ", value.strip()).casefold()
+    return value
+
+
+def _normalized_rule(value: str) -> str:
+    return re.sub(r"[\W_]+", "", str(value or "").casefold(), flags=re.UNICODE)
+
+
+def _candidate_dedup_key(candidate: ExtractedCandidate, *, normalized: bool) -> str:
     material = json.dumps(
         {
             "type": candidate.candidate_type,
             "intent": candidate.intent.strip().casefold(),
-            "scope": candidate.scope,
-            "rule": re.sub(r"\s+", " ", candidate.proposed_rule.strip()).casefold(),
+            "scope": _normalized_policy_value(candidate.scope) if normalized else candidate.scope,
+            "rule": (
+                _normalized_rule(candidate.proposed_rule)
+                if normalized
+                else re.sub(r"\s+", " ", candidate.proposed_rule.strip()).casefold()
+            ),
         },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def candidate_dedup_key(candidate: ExtractedCandidate) -> str:
+    """Return the canonical key while ignoring presentation-only differences."""
+    return _candidate_dedup_key(candidate, normalized=True)
+
+
+def candidate_dedup_keys(candidate: ExtractedCandidate) -> tuple[str, ...]:
+    """Return canonical and legacy keys so existing candidates remain deduplicated."""
+    keys = (candidate_dedup_key(candidate), _candidate_dedup_key(candidate, normalized=False))
+    return tuple(dict.fromkeys(keys))
+
+
+def _stored_candidate_dedup_key(row: ReplyPolicyCandidate) -> str:
+    """Rebuild the canonical key for rows persisted before key normalization."""
+    return candidate_dedup_key(
+        ExtractedCandidate(
+            candidate_type=row.candidate_type,
+            intent=row.intent,
+            trigger_conditions=row.trigger_conditions_json,
+            scope=row.scope_json,
+            proposed_rule=row.proposed_rule,
+            response_guideline=row.response_guideline,
+            prohibited_behavior=tuple(row.prohibited_behavior_json),
+            required_tools=tuple(row.required_tools_json),
+            manual_review_conditions=tuple(row.manual_review_conditions_json),
+            source_message_ids=tuple(row.source_message_ids_json),
+        )
+    )
 
 
 def decode_candidate_rows(content: str) -> list[Any]:
@@ -256,23 +305,87 @@ class ReplyPolicyMiningService:
         for row in rows:
             if not is_safe_policy_sample(row.content):
                 continue
-            buyer_question = (
+            previous_seller = (
                 await self.session.execute(
-                    select(CanonicalConversationMessage.content)
+                    select(
+                        CanonicalConversationMessage.remote_created_at,
+                        CanonicalConversationMessage.id,
+                    )
                     .where(
                         CanonicalConversationMessage.platform_user_id == self.platform_user_id,
                         CanonicalConversationMessage.conversation_id == row.conversation_id,
-                        CanonicalConversationMessage.sender_role == "buyer",
+                        CanonicalConversationMessage.sender_role == "seller",
                         CanonicalConversationMessage.is_recalled.is_(False),
-                        CanonicalConversationMessage.remote_created_at <= row.remote_created_at,
+                        or_(
+                            CanonicalConversationMessage.remote_created_at < row.remote_created_at,
+                            and_(
+                                CanonicalConversationMessage.remote_created_at == row.remote_created_at,
+                                CanonicalConversationMessage.id < row.id,
+                            ),
+                        ),
                     )
                     .order_by(desc(CanonicalConversationMessage.remote_created_at), desc(CanonicalConversationMessage.id))
                     .limit(1)
                 )
-            ).scalar_one_or_none()
-            question = redact_policy_text(buyer_question or "") if is_safe_policy_sample(buyer_question or "") else ""
+            ).one_or_none()
+            buyer_conditions = [
+                CanonicalConversationMessage.platform_user_id == self.platform_user_id,
+                CanonicalConversationMessage.conversation_id == row.conversation_id,
+                CanonicalConversationMessage.sender_role == "buyer",
+                CanonicalConversationMessage.is_recalled.is_(False),
+                or_(
+                    CanonicalConversationMessage.remote_created_at < row.remote_created_at,
+                    and_(
+                        CanonicalConversationMessage.remote_created_at == row.remote_created_at,
+                        CanonicalConversationMessage.id < row.id,
+                    ),
+                ),
+            ]
+            if previous_seller is not None:
+                previous_at, previous_id = previous_seller
+                buyer_conditions.append(
+                    or_(
+                        CanonicalConversationMessage.remote_created_at > previous_at,
+                        and_(
+                            CanonicalConversationMessage.remote_created_at == previous_at,
+                            CanonicalConversationMessage.id > previous_id,
+                        ),
+                    )
+                )
+            buyer_questions = list(
+                (
+                    await self.session.execute(
+                        select(CanonicalConversationMessage.content)
+                        .where(*buyer_conditions)
+                        .order_by(
+                            desc(CanonicalConversationMessage.remote_created_at),
+                            desc(CanonicalConversationMessage.id),
+                        )
+                        .limit(5)
+                    )
+                ).scalars().all()
+            )
+            questions = [
+                redact_policy_text(value)
+                for value in reversed(buyer_questions)
+                if is_safe_policy_sample(value)
+            ]
+            question = "\n".join(questions)
+            if not question:
+                self._audit(
+                    "source_message_skipped",
+                    details={"reason": "buyer_context_missing", "message_id": row.id},
+                )
+                continue
             if row.content_origin == "human":
-                output.append(PolicySample(row.id, "human_reply", f"买家问题：{question or '未提供'}\n卖家人工回复：{row.content}", row.conversation_id))
+                output.append(
+                    PolicySample(
+                        row.id,
+                        "human_reply",
+                        f"买家连续咨询：{question}\n卖家人工回复：{redact_policy_text(row.content)}",
+                        row.conversation_id,
+                    )
+                )
                 continue
             if not row.agent_draft_id:
                 continue
@@ -281,7 +394,18 @@ class ReplyPolicyMiningService:
             if draft and substantial_human_edit(draft.content, final):
                 delta = human_edit_delta(draft.content, final)
                 if delta and is_safe_policy_sample(delta):
-                    output.append(PolicySample(row.id, "human_edit_delta", f"买家问题：{question or '未提供'}\n人工实质修改：{delta}", row.conversation_id))
+                    output.append(
+                        PolicySample(
+                            row.id,
+                            "human_edit_delta",
+                            (
+                                f"买家连续咨询：{question}\n"
+                                f"人工最终回复：{redact_policy_text(row.content)}\n"
+                                f"相对初稿的修改重点：{redact_policy_text(delta)}"
+                            ),
+                            row.conversation_id,
+                        )
+                    )
         return tuple(output)
 
     async def generate_candidates(
@@ -296,20 +420,97 @@ class ReplyPolicyMiningService:
         if not samples:
             return []
         extracted = await extractor.extract(samples)
+        allowed_source_ids = {sample.message_id for sample in samples}
         created: list[ReplyPolicyCandidate] = []
-        for candidate in extracted:
-            key = candidate_dedup_key(candidate)
-            existing = (
-                await self.session.execute(
-                    select(ReplyPolicyCandidate).where(
-                        ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
-                        ReplyPolicyCandidate.dedup_key == key,
-                    )
+        for raw_candidate in extracted:
+            source_ids = tuple(
+                dict.fromkeys(
+                    value
+                    for value in raw_candidate.source_message_ids
+                    if isinstance(value, int) and value in allowed_source_ids
                 )
-            ).scalar_one_or_none()
+            )
+            if not source_ids:
+                self._audit("candidate_dropped", details={"reason": "source_evidence_invalid"})
+                continue
+            safety_material = json.dumps(
+                {
+                    "trigger_conditions": raw_candidate.trigger_conditions,
+                    "scope": raw_candidate.scope,
+                    "proposed_rule": raw_candidate.proposed_rule,
+                    "response_guideline": raw_candidate.response_guideline,
+                    "prohibited_behavior": raw_candidate.prohibited_behavior,
+                    "required_tools": raw_candidate.required_tools,
+                    "manual_review_conditions": raw_candidate.manual_review_conditions,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if not is_safe_policy_sample(safety_material):
+                self._audit("candidate_dropped", details={"reason": "unsafe_candidate_material"})
+                continue
+            candidate = replace(raw_candidate, source_message_ids=source_ids)
+            dedup_keys = candidate_dedup_keys(candidate)
+            key = dedup_keys[0]
+            exact_matches = list(
+                (
+                    await self.session.execute(
+                        select(ReplyPolicyCandidate).where(
+                            ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
+                            ReplyPolicyCandidate.dedup_key.in_(dedup_keys),
+                        )
+                    )
+                ).scalars()
+            )
+            existing = next(
+                (row for row in exact_matches if row.dedup_key == key),
+                None,
+            )
+            if existing is None:
+                existing = next(iter(exact_matches), None)
+            if existing is None:
+                legacy_rows = (
+                    await self.session.execute(
+                        select(ReplyPolicyCandidate)
+                        .where(
+                            ReplyPolicyCandidate.platform_user_id == self.platform_user_id,
+                            ReplyPolicyCandidate.candidate_type == candidate.candidate_type,
+                            func.lower(ReplyPolicyCandidate.intent) == candidate.intent.strip().casefold(),
+                        )
+                        .order_by(desc(ReplyPolicyCandidate.id))
+                        .limit(200)
+                    )
+                ).scalars()
+                existing = next(
+                    (row for row in legacy_rows if _stored_candidate_dedup_key(row) == key),
+                    None,
+                )
             if existing:
-                existing.support_count = max(existing.support_count, len(candidate.source_message_ids))
-                self._audit("candidate_deduplicated", candidate=existing, details={"support_count": existing.support_count})
+                merged_source_ids = list(
+                    dict.fromkeys(
+                        [
+                            *(
+                                value
+                                for value in existing.source_message_ids_json
+                                if isinstance(value, int)
+                            ),
+                            *candidate.source_message_ids,
+                        ]
+                    )
+                )[:200]
+                existing.source_message_ids_json = merged_source_ids
+                existing.support_count = len(merged_source_ids)
+                existing.confidence = 0.9 if existing.support_count >= 3 else 0.7
+                existing.dedup_key = key
+                self._audit(
+                    "candidate_deduplicated",
+                    candidate=existing,
+                    details={
+                        "support_count": existing.support_count,
+                        "evidence_count": len(merged_source_ids),
+                    },
+                )
                 continue
             conflicts = (
                 await self.session.execute(

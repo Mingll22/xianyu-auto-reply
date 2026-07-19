@@ -112,7 +112,13 @@ async def test_incremental_idempotency_unknown_origin_and_cursor_rollback(db):
 @pytest.mark.asyncio
 async def test_summary_window_policy_filter_review_and_owner_isolation(db):
     provider = FakeProvider()
-    provider.messages = [remote_message(i, seller=i % 2 == 0, content=("库存需要先核实" if i == 14 else f"历史消息 {i}")) for i in range(1, 17)]
+    provider.messages = [
+        *[remote_message(i, seller=i % 2 == 0) for i in range(1, 13)],
+        remote_message(13, content="这款现在有库存吗"),
+        remote_message(14, content="如果有的话今天能发吗"),
+        remote_message(15, seller=True, content="库存需要先核实"),
+        remote_message(16),
+    ]
     async with db() as session:
         service = ConversationSyncService(session, platform_user_id=91001, account_id="a-1", provider=provider)
         await service.sync_conversations(); await service.sync_messages(platform_conversation_id="c-1")
@@ -136,16 +142,26 @@ async def test_summary_window_policy_filter_review_and_owner_isolation(db):
         mining = ReplyPolicyMiningService(session, platform_user_id=91001)
         samples = await mining.select_samples(conversation_ids=(conversation.id,))
         assert [sample.message_id for sample in samples] == [trusted.id]
+        assert "买家连续咨询：这款现在有库存吗\n如果有的话今天能发吗" in samples[0].text
 
         class Extractor:
             model_name = "synthetic"
             model_version = "v1"
 
             async def extract(self, selected):
-                return (ExtractedCandidate("reply_guideline", "inventory", {"intent": "inventory"}, {"account_id": "a-1"}, "库存问题先核实工具事实", "调用商品工具确认后再回复，不承诺历史库存", ("不得虚构库存",), ("product.search_products",), ("工具与人工承诺冲突时人工复核",), tuple(row.message_id for row in selected)),)
+                return (ExtractedCandidate("reply_guideline", "inventory", {"intent": "inventory"}, {"account_id": "a-1"}, "库存问题先核实工具事实", "调用商品工具确认后再回复，不承诺历史库存", ("不得虚构库存",), ("product.search_products",), ("工具与人工承诺冲突时人工复核",), (*tuple(row.message_id for row in selected), 999999)),)
 
         created = await mining.generate_candidates(extractor=Extractor(), conversation_ids=(conversation.id,))
         assert len(created) == 1 and created[0].status == "pending"
+        assert created[0].source_message_ids_json == [trusted.id]
+        additional = sellers[-2]
+        additional.content_origin = "human"; additional.dispatch_origin = "human_action"; additional.reply_type = "human"; additional.origin_confidence = "high"
+        await session.flush()
+        duplicate = await mining.generate_candidates(extractor=Extractor(), conversation_ids=(conversation.id,))
+        assert duplicate == []
+        await session.refresh(created[0])
+        assert set(created[0].source_message_ids_json) == {trusted.id, additional.id}
+        assert created[0].support_count == 2
         assert await select_runtime_policies(session, platform_user_id=91001, account_id="a-1", intent="inventory", product_id=None, trigger_mode="manual") == []
         policy = await mining.approve(candidate_id=created[0].id, actor_user_id=91001)
         assert policy.scope_json == {"account_id": "a-1", "intent": "inventory"}
