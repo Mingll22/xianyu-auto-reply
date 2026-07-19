@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ProductSourceManager } from './ProductSourceManager'
+import type { AgentToolDefinition } from '@/api/agent'
+import { buildToolDebugArguments, createToolDebugValues, getToolDebugSchema, ProductSourceManager } from './ProductSourceManager'
 
 describe('ProductSourceManager security surface', () => {
   afterEach(() => {
@@ -26,6 +27,8 @@ describe('ProductSourceManager security surface', () => {
     expect(markup).not.toContain('验证当前数据源')
     expect(markup).not.toContain('value="comment"')
     expect(markup).not.toContain('任意 Header')
+    expect(markup).not.toContain('安全格式化')
+    expect(markup).not.toContain('安全输出 Schema')
   })
 
   it('removes the source column and keeps the expand control in the detail panel when collapsed', () => {
@@ -41,5 +44,77 @@ describe('ProductSourceManager security surface', () => {
     expect(markup).not.toContain('data-testid="product-source-list-panel"')
     expect(markup).toContain('data-testid="product-source-detail-panel"')
     expect(markup).toContain('aria-label="展开数据源列表"')
+  })
+
+  it('validates required debug fields and coerces values from the field form', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        product_id: { type: 'string', description: '商品 ID' },
+        limit: { type: 'integer', default: 3 },
+        only_in_stock: { type: 'boolean', default: true },
+      },
+      required: ['product_id'],
+    }
+    const values = createToolDebugValues(schema)
+    expect(values).toEqual({ product_id: '', limit: '3', only_in_stock: 'true' })
+    expect(buildToolDebugArguments(schema, values)).toEqual({
+      argumentsJson: { limit: 3, only_in_stock: true },
+      errors: { product_id: '此字段为必填项' },
+    })
+    expect(buildToolDebugArguments(schema, { ...values, product_id: 'SKU-1' })).toEqual({
+      argumentsJson: { product_id: 'SKU-1', limit: 3, only_in_stock: true },
+      errors: {},
+    })
+  })
+
+  it('uses restricted OpenAPI mapping names for debug arguments', () => {
+    const tool = {
+      tool_kind: 'openapi_http_get_v1',
+      input_schema_json: {
+        type: 'object',
+        properties: { q: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['q'],
+      },
+      field_mapping_json: {
+        input: {
+          q: { internal_name: 'query', mapped: true, mappable: true },
+          limit: { internal_name: 'page_size', mapped: false, mappable: true },
+        },
+      },
+    } as unknown as AgentToolDefinition
+
+    expect(getToolDebugSchema(tool)).toEqual({
+      type: 'object',
+      properties: { query: { type: 'string' } },
+      required: ['query'],
+    })
+  })
+
+  it('prefers the backend runtime schema for imported stable product tools', () => {
+    const tool = {
+      tool_kind: 'product_http_get_v1',
+      imported_from: 'openapi',
+      input_schema_json: {
+        type: 'object',
+        properties: { q: { type: 'string' }, limit: { type: 'string', default: '50' } },
+      },
+      debug_input_schema_json: {
+        type: 'object',
+        properties: { query: { type: 'string' }, limit: { type: 'integer', default: 3, maximum: 3 } },
+      },
+      field_mapping_json: {
+        input: {
+          q: { internal_name: 'query', mapped: true, mappable: true },
+          limit: { internal_name: 'limit', mapped: true, mappable: true },
+        },
+      },
+    } as unknown as AgentToolDefinition
+
+    expect(getToolDebugSchema(tool)).toEqual(tool.debug_input_schema_json)
+    expect(buildToolDebugArguments(getToolDebugSchema(tool), createToolDebugValues(getToolDebugSchema(tool)))).toEqual({
+      argumentsJson: { limit: 3 },
+      errors: {},
+    })
   })
 })

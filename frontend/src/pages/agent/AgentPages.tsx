@@ -50,6 +50,7 @@ import {
   AgentPageShell,
   AgentScopeHeader,
   AgentSectionCard,
+  AgentFeedbackNotice,
   AgentStatusTag,
   CompactEmpty,
   ReadinessIcon,
@@ -559,11 +560,7 @@ function ModelSettings({
           )}
           保存模型设置
         </button>
-        {message && (
-          <p className="text-sm text-slate-600 dark:text-slate-300">
-            {message}
-          </p>
-        )}
+        <AgentFeedbackNotice message={message} />
       </div>
     </AgentSectionCard>
   );

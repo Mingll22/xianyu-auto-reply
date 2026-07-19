@@ -22,6 +22,7 @@ class AgentToolDefinitionResponse(BaseModel):
     response_mapping_json: dict
     safe_output_schema_json: dict
     input_schema_json: dict = Field(default_factory=dict)
+    debug_input_schema_json: dict = Field(default_factory=dict)
     output_schema_json: dict = Field(default_factory=dict)
     model_visible_fields: list[str] = Field(default_factory=list)
     debug_visible_fields: list[str] = Field(default_factory=list)

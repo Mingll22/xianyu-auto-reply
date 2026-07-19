@@ -22,6 +22,7 @@ import {
   AgentPageHeader,
   AgentPageShell,
   AgentSectionCard,
+  AgentFeedbackNotice,
   AgentStatusTag,
   CompactEmpty,
   SafeErrorPanel,
@@ -182,19 +183,13 @@ export function CredentialManager() {
         </div>
       </div>
       {error && (
-        <div className="p-5 pb-0">
-          <SafeErrorPanel
-            title={error.title}
-            detail={error.detail}
-            code={error.code}
-          />
-        </div>
+        <SafeErrorPanel
+          title={error.title}
+          detail={error.detail}
+          code={error.code}
+        />
       )}
-      {notice && (
-        <p className="mx-5 mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100">
-          {notice}
-        </p>
-      )}
+      <AgentFeedbackNotice message={notice} />
       <div className="overflow-x-auto">
         {loading ? (
           <p className="p-6 text-sm text-slate-600 dark:text-slate-300">

@@ -15,7 +15,7 @@
 - `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
 - `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
 - IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
-- Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip，异常和未就绪状态显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
+- Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip。操作成功、失败和暂态刷新提示统一进入页面顶部的悬浮横幅并自动关闭，不占用内容布局；需要持续阅读的业务状态和审计证据仍显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为独立路由，旧配置 URL 保留兼容重定向。
 
@@ -33,7 +33,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 - Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
 - Product Source Manager 允许当前用户创建、测试、启动和停用 HTTP 商品源；全部已启用源均可被 Agent 访问，不再要求“设为当前”。输入/输出映射按导入接口的原始 Schema 路径、类型和核心能力最低要求由服务端复验，不再依赖消费者侧固定字段表，认证只使用部署拥有的 opaque credential reference。
-- 工具定义详情将原始请求和响应 Schema、字段说明及技术映射合并为可折叠树；每个叶子字段是一行，显示原始路径、类型、必填、默认值、说明、示例与范围，并可独立编辑目标字段名和映射开关。owner-scoped 工具调试复用 `ProductToolRegistry` / `ProductSourceRouter`，输入与格式化输出上下排列。
+- 工具定义详情将原始请求和响应 Schema、字段说明与受限映射合并为可折叠树；非叶子结构使用淡绿色，叶子行保持白色。必填标记和类型收入字段名一列，映射开关与目标名合并为一列，不再维护独立的默认值、示例或“安全格式化”配置。owner-scoped 工具调试使用服务端下发的 `debug_input_schema_json` 按字段生成表单，执行前校验必填并完成类型转换；稳定 `product.*` 使用 `ProductToolRegistry` Schema，额外 `openapi.*` 使用与 Runtime 相同的受限映射 Schema，不再手填 JSON。
 - Product Source Manager 支持受控 `openapi.json` 导入：仅解析 GET 元数据，管理员可为每个数据源选择不同数量的只读工具，并必须从已选工具中分别映射获取类别、搜索商品、商品详情三个互不重复的核心能力。三个核心能力保持稳定 `product.*` ID，其余已选接口保存为受管理的 `openapi.*` 工具；服务端不保存原始文档、凭据或任意代码。
 - Product Source Manager 使用固定高度的“数据源列表 → 详情区”布局；详情区统一提供数据源介绍、动态工具列表、设置和健康测试标签。工具列表标题、表头和表体为同级竖直区块，表格无外边距和圆角并贴合工具列表 Tab 的左右、下边界；每个工具独立进入树形字段映射和 owner-scoped 调试，不再保留独立的“技术映射”页签或重复的数据源级验证流程。启停按钮在请求期间禁用，并与实时状态相邻展示。
 - 现有 Product Source 幂等映射为一个数据源工具组、三个稳定 `product.*` 定义以及该数据源额外选择的受管理只读工具。OpenAPI 替换会同步重建本数据源工具集合和权限覆盖；Runtime 继续按 owner scope 动态解析，只允许服务端批准的 GET 工具类型，不允许浏览器提供执行代码、任意请求方法或秘密 Header。

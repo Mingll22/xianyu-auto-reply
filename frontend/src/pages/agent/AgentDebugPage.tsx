@@ -10,7 +10,6 @@ import {
 import { useNavigate } from "react-router-dom";
 import {
   Archive,
-  Check,
   ChevronDown,
   ChevronRight,
   Clipboard,
@@ -60,6 +59,7 @@ import { presentAgentError } from "./agentErrorPresentation";
 import { AgentExecutionStepDrawer } from "./AgentExecutionStepDrawer";
 import { AgentExecutionStepTimeline } from "./AgentExecutionStepTimeline";
 import {
+  AgentFeedbackNotice,
   AgentPageShell,
   AgentStatusTag,
   CompactEmpty,
@@ -1109,20 +1109,10 @@ export function AgentDebugPage() {
           </section>
         </header>
 
-        <div className="shrink-0" aria-live="polite">
-          {error ? (
-            <SafeErrorPanel
-              title="操作未完成"
-              detail={error}
-              code="agent_debug_request_failed"
-            />
-          ) : notice ? (
-            <p className="flex items-center gap-2 border-l-2 border-emerald-500 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-100">
-              <Check size={14} />
-              {notice}
-            </p>
-          ) : null}
-        </div>
+        {error && <SafeErrorPanel title="操作未完成" detail={error} code="agent_debug_request_failed" />}
+        <AgentFeedbackNotice message={sessionState === "stale" ? "Session 刷新失败，继续显示上次数据。" : null} type="warning" />
+        <AgentFeedbackNotice message={traceState === "stale" ? "执行轨迹刷新失败，继续显示上次成功数据。" : null} type="warning" />
+        <AgentFeedbackNotice message={notice} />
 
         <div
           className="agent-workspace-grid"
@@ -1291,11 +1281,6 @@ export function AgentDebugPage() {
                     }
                   />
                 </div>
-              )}
-              {sessionState === "stale" && (
-                <p className="p-2 text-center text-xs text-amber-700 dark:text-amber-300">
-                  刷新失败，继续显示上次数据
-                </p>
               )}
               {sessionTotal > sessions.length && (
                 <button
@@ -1982,11 +1967,6 @@ export function AgentDebugPage() {
                     description="从中间对话轮次选择一次运行。"
                   />
                 </div>
-              )}
-              {traceState === "stale" && (
-                <p className="border-l-2 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-100">
-                  刷新失败，继续显示上次成功的执行轨迹。
-                </p>
               )}
             </div>
           </aside>

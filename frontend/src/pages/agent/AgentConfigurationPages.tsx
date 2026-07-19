@@ -61,6 +61,7 @@ import {
   AgentPageHeader,
   AgentPageShell,
   AgentSectionCard,
+  AgentFeedbackNotice,
   AgentStatusTag,
   SafeErrorPanel,
   SectionHelp,
@@ -275,11 +276,7 @@ export function AgentModelPage() {
               />
             </label>
           </div>
-          {message && (
-            <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">
-              {message}
-            </p>
-          )}
+          <AgentFeedbackNotice message={message} />
         </AgentSectionCard>
       )}
       <CredentialManager />
@@ -507,9 +504,7 @@ export function AgentReplyPolicyPage() {
           </AgentSectionCard>
         </div>
       </div>
-      {message && (
-        <p className="shrink-0 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm text-slate-600 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">{message}</p>
-      )}
+      <AgentFeedbackNotice message={message} />
       </div>
     </AgentPageShell>
   );
@@ -751,7 +746,7 @@ export function AgentPricingPage() {
           <button type="button" className={agentPrimaryButtonClass} disabled={saving||!complete} onClick={()=>void save()}>{saving?<Loader2 className="animate-spin" size={16}/>:<Save size={16}/>}保存销售策略</button>
         </div>}
       />
-      {message&&<div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{message}</div>}
+      <AgentFeedbackNotice message={message} />
       {error && (
         <SafeErrorPanel
           title="价格策略加载未完成"
@@ -851,7 +846,7 @@ export function AgentSafetyPage() {
   const openDrawer=(code:string)=>{setSelectedCode(code);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null)};
   return <AgentPageShell workspace><div className="flex h-full min-h-0 flex-col gap-4">
     <AgentPageHeader eyebrow="配置" title="安全策略" actions={<SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp>}/>
-    {message&&<p aria-live="polite" className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">{message}</p>}
+    <AgentFeedbackNotice message={message} />
     <AgentSectionCard className="flex min-h-0 flex-1 flex-col overflow-hidden p-0">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-[linear-gradient(110deg,#f8fafc,#ecfdf5)] px-5 py-4 dark:border-slate-700 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-2"><h2 className="mr-1 font-semibold">规则注册表</h2>{policy?<><span className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">规则定义 v{safetyRegistryRevision(policy.registry_version)}</span><span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">当前配置 v{policy.version}</span><SectionHelp label="规则版本说明">规则定义版本表示系统内置字段、校验方式和 Prompt 模板的结构版本；当前配置版本表示这个用户每次保存后的递增版本。</SectionHelp></>:<span className="text-xs text-slate-500">加载中</span>}</div>

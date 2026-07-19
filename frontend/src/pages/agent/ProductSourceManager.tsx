@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Activity,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Database,
@@ -40,6 +39,7 @@ import {
   type ProductSourceInput,
 } from "@/api/agent";
 import { getApiErrorMessage } from "@/utils/apiError";
+import { useUIStore } from "@/store/uiStore";
 import {
   AgentPageHeader,
   AgentStatusTag,
@@ -115,29 +115,146 @@ function schemaRange(field: JsonSchemaField) {
   return parts.join(" · ") || "—";
 }
 
-function initialDebugArguments(tool: AgentToolDefinition) {
-  const properties = (tool.input_schema_json.properties || {}) as Record<string, JsonSchemaField>;
-  return Object.fromEntries(
-    Object.entries(properties).flatMap(([name, field]) => {
-      if (field.default !== undefined) return [[name, field.default]];
-      if (field.examples?.length) return [[name, field.examples[0]]];
-      return [];
-    }),
-  ) as Record<string, unknown>;
+type DebugFieldValues = Record<string, string>;
+
+function schemaPrimitiveType(field: JsonSchemaField) {
+  if (field.type && field.type !== "null") return field.type;
+  return field.anyOf?.map((item) => item.type).find((value) => value && value !== "null") || "string";
+}
+
+function schemaAtPath(schema: Record<string, unknown>, path: string): JsonSchemaField {
+  let node = schema as JsonSchemaField;
+  for (const part of path.split(".").filter(Boolean)) {
+    const container = node.type === "array" ? node.items : node;
+    node = container?.properties?.[part] || {};
+  }
+  return node;
+}
+
+export function getToolDebugSchema(tool: AgentToolDefinition): Record<string, unknown> {
+  if (tool.debug_input_schema_json && Object.keys(tool.debug_input_schema_json).length) {
+    return tool.debug_input_schema_json;
+  }
+  if (tool.tool_kind !== "openapi_http_get_v1") return tool.input_schema_json;
+  const source = tool.input_schema_json || {};
+  const sourceRequired = new Set(Array.isArray(source.required) ? source.required.map(String) : []);
+  const properties: Record<string, JsonSchemaField> = {};
+  const required: string[] = [];
+  Object.entries(tool.field_mapping_json.input || {}).forEach(([sourcePath, config]) => {
+    if (config.mapped !== true || config.mappable === false) return;
+    const internalName = config.internal_name?.trim();
+    if (!internalName || properties[internalName]) return;
+    properties[internalName] = schemaAtPath(source, sourcePath);
+    if (sourceRequired.has(sourcePath)) required.push(internalName);
+  });
+  return { type: "object", properties, ...(required.length ? { required } : {}) };
+}
+
+function debugExample(field: JsonSchemaField) {
+  return field.example ?? field.examples?.[0] ?? field.default;
+}
+
+export function createToolDebugValues(schema: Record<string, unknown>): DebugFieldValues {
+  const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
+  return Object.fromEntries(Object.entries(properties).map(([name, field]) => {
+    const value = debugExample(field);
+    if (value == null) return [name, ""];
+    return [name, typeof value === "object" ? JSON.stringify(value) : String(value)];
+  }));
+}
+
+export function buildToolDebugArguments(schema: Record<string, unknown>, values: DebugFieldValues) {
+  const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
+  const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const argumentsJson: Record<string, unknown> = {};
+  const errors: Record<string, string> = {};
+  Object.entries(properties).forEach(([name, field]) => {
+    const raw = values[name]?.trim() || "";
+    if (!raw) {
+      if (required.has(name)) errors[name] = "此字段为必填项";
+      return;
+    }
+    const type = schemaPrimitiveType(field);
+    try {
+      if (type === "integer") {
+        const value = Number(raw);
+        if (!Number.isInteger(value)) throw new Error("请输入整数");
+        argumentsJson[name] = value;
+      } else if (type === "number") {
+        const value = Number(raw);
+        if (!Number.isFinite(value)) throw new Error("请输入数字");
+        argumentsJson[name] = value;
+      } else if (type === "boolean") {
+        if (raw !== "true" && raw !== "false") throw new Error("请选择 true 或 false");
+        argumentsJson[name] = raw === "true";
+      } else if (type === "object" || type === "array") {
+        const value = JSON.parse(raw) as unknown;
+        if (type === "array" ? !Array.isArray(value) : !value || Array.isArray(value) || typeof value !== "object") throw new Error(type === "array" ? "请输入 JSON 数组" : "请输入 JSON 对象");
+        argumentsJson[name] = value;
+      } else {
+        argumentsJson[name] = raw;
+      }
+    } catch (cause) {
+      errors[name] = cause instanceof Error ? cause.message : "字段格式无效";
+    }
+  });
+  return { argumentsJson, errors };
 }
 
 function SchemaFieldTable({schema,modelVisible,debugVisible,input=false}:{schema:Record<string,unknown>;modelVisible:string[];debugVisible:string[];input?:boolean}) {
   const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
   const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
   const rows = Object.entries(properties);
-  if (!rows.length) return <p className="text-sm text-slate-500">此工具没有输入字段。</p>;
-  return <div className="overflow-x-auto rounded-xl border border-slate-200"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500"><tr>{["字段名","类型","必填","默认值","字段含义","示例","枚举 / 范围","模型可见","Debug 可见"].map((label)=><th key={label} className="px-3 py-2">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map(([name,field])=><tr key={name} className="align-top"><td className="px-3 py-3 font-mono font-semibold text-slate-900">{name}</td><td className="px-3 py-3">{schemaType(field)}</td><td className="px-3 py-3">{required.has(name)?"是":"否"}</td><td className="px-3 py-3">{field.default == null?"—":String(field.default)}</td><td className="max-w-72 px-3 py-3 text-slate-700">{field.description||"—"}</td><td className="px-3 py-3">{field.examples?.length?field.examples.map(String).join(" / "):"—"}</td><td className="max-w-56 px-3 py-3 text-xs">{schemaRange(field)}</td><td className="px-3 py-3">{input||modelVisible.includes(name)?"是":"否"}</td><td className="px-3 py-3">{input||debugVisible.includes(name)?"是":"否"}</td></tr>)}</tbody></table></div>;
+  if (!rows.length) return <p className="text-sm text-slate-500">此工具没有{input?"输入":"输出"}字段。</p>;
+  return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+    <div className="hidden min-h-10 grid-cols-[minmax(180px,.8fr)_minmax(260px,1.6fr)_minmax(180px,.7fr)] items-center gap-4 border-b border-slate-200 bg-slate-50 px-4 text-xs font-semibold text-slate-600 md:grid dark:border-slate-700 dark:bg-slate-800"><span>字段</span><span>字段含义</span><span>可见范围</span></div>
+    <div className="divide-y divide-slate-100 dark:divide-slate-800">{rows.map(([name,field])=><div key={name} className="grid gap-3 bg-white px-4 py-3 md:grid-cols-[minmax(180px,.8fr)_minmax(260px,1.6fr)_minmax(180px,.7fr)] md:items-center md:gap-4 dark:bg-slate-900">
+      <div className="min-w-0"><span className="relative inline-flex max-w-full pr-2 font-mono text-sm font-semibold text-slate-950 dark:text-white">{name}{required.has(name)&&<sup className="absolute -right-0.5 -top-1 text-sm font-bold text-rose-600" aria-label="必填">*</sup>}</span><p className="mt-1 text-xs text-slate-500">{schemaType(field)}{schemaRange(field)!=="—"?` · ${schemaRange(field)}`:""}</p></div>
+      <p className="text-sm leading-5 text-slate-700 dark:text-slate-300">{field.description||"暂无描述"}</p>
+      <div className="flex flex-wrap gap-1.5 text-xs"><span className={`rounded-full px-2 py-1 font-semibold ${input||modelVisible.includes(name)?"bg-emerald-50 text-emerald-800":"bg-slate-100 text-slate-500"}`}>模型{input||modelVisible.includes(name)?"可见":"不可见"}</span><span className={`rounded-full px-2 py-1 font-semibold ${input||debugVisible.includes(name)?"bg-sky-50 text-sky-800":"bg-slate-100 text-slate-500"}`}>调试{input||debugVisible.includes(name)?"可见":"不可见"}</span></div>
+    </div>)}</div>
+  </div>;
+}
+
+function ToolDebugForm({ schema, values, errors, onChange }: { schema: Record<string, unknown>; values: DebugFieldValues; errors: Record<string, string>; onChange: (name: string, value: string) => void }) {
+  const properties = (schema.properties || {}) as Record<string, JsonSchemaField>;
+  const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const rows = Object.entries(properties);
+  if (!rows.length) return <p className="rounded-xl border border-dashed border-slate-300 px-4 py-5 text-sm text-slate-500">此工具不需要输入参数，可直接运行。</p>;
+  const control = (name: string, field: JsonSchemaField) => {
+    const type = schemaPrimitiveType(field);
+    const common = {
+      id: `agent-tool-debug-${name.replace(/[^A-Za-z0-9_-]/g, "-")}`,
+      name: `tool_debug_${name.replace(/[^A-Za-z0-9_]/g, "_")}`,
+      value: values[name] || "",
+      "aria-label": `${name} 的值`,
+      "aria-invalid": errors[name] ? true : undefined,
+      "aria-required": required.has(name),
+      onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => onChange(name, event.target.value),
+      className: `h-9 w-full min-w-0 rounded-lg border bg-white px-2.5 text-sm text-slate-900 outline-none transition focus:ring-2 ${errors[name] ? "border-rose-400 focus:border-rose-500 focus:ring-rose-500/15" : "border-slate-300 focus:border-emerald-500 focus:ring-emerald-500/15"}`,
+    };
+    if (field.enum?.length) return <select {...common}><option value="">请选择</option>{field.enum.map((value) => <option key={String(value)} value={String(value)}>{String(value)}</option>)}</select>;
+    if (type === "boolean") return <select {...common}><option value="">请选择</option><option value="true">true</option><option value="false">false</option></select>;
+    return <input {...common} type={type === "integer" || type === "number" ? "number" : "text"} step={type === "integer" ? "1" : type === "number" ? "any" : undefined} placeholder={type === "object" ? "输入 JSON 对象" : type === "array" ? "输入 JSON 数组" : required.has(name) ? "必填" : "可选"} />;
+  };
+  return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+    <div className="hidden min-h-10 grid-cols-[minmax(130px,.65fr)_minmax(180px,1fr)_90px_minmax(130px,.7fr)_minmax(220px,1.25fr)] items-center gap-3 border-b border-slate-200 bg-slate-100 px-4 text-xs font-semibold text-slate-600 md:grid dark:border-slate-700 dark:bg-slate-800"><span>字段名</span><span>值</span><span>类型</span><span>示例</span><span>描述</span></div>
+    <div className="divide-y divide-slate-100 dark:divide-slate-800">{rows.map(([name, field]) => {
+      const example = debugExample(field);
+      return <div key={name} className="grid gap-2 bg-white px-4 py-3 md:grid-cols-[minmax(130px,.65fr)_minmax(180px,1fr)_90px_minmax(130px,.7fr)_minmax(220px,1.25fr)] md:items-start md:gap-3 dark:bg-slate-900">
+        <label htmlFor={`agent-tool-debug-${name.replace(/[^A-Za-z0-9_-]/g, "-")}`} className="relative inline-flex w-fit max-w-full pr-2 pt-2 font-mono text-sm font-semibold text-slate-950 dark:text-white">{name}{required.has(name)&&<sup className="absolute -right-0.5 top-0.5 text-sm font-bold text-rose-600" aria-label="必填">*</sup>}</label>
+        <div>{control(name, field)}{errors[name]&&<p className="mt-1 text-xs font-medium text-rose-700" role="alert">{errors[name]}</p>}</div>
+        <span className="pt-2 font-mono text-xs text-slate-600 dark:text-slate-300">{schemaType(field)}</span>
+        <code className="break-all pt-2 text-xs text-slate-500">{example == null ? "—" : typeof example === "string" ? example : JSON.stringify(example)}</code>
+        <p className="pt-1.5 text-xs leading-5 text-slate-600 dark:text-slate-300">{field.description || "暂无描述"}</p>
+      </div>;
+    })}</div>
+  </div>;
 }
 
 function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, rootLabel, defaultMapped=false}:{schema:Record<string,any>;mapping:Record<string,AgentToolFieldMapping>;onSchemaChange:(schema:Record<string,any>)=>void;onMappingChange:(mapping:Record<string,AgentToolFieldMapping>)=>void;rootLabel:string;defaultMapped?:boolean}) {
   const cloneSchema = <T,>(value:T):T => JSON.parse(JSON.stringify(value)) as T;
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
-  const copyPath = (path:string) => { void navigator.clipboard?.writeText(path); };
   const updateDescription = (path:string, description:string) => {
     const next = cloneSchema(schema);
     let node:any = next;
@@ -151,10 +268,6 @@ function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, roo
     onMappingChange({...mapping, [path]: {...current, description}});
   };
   const constraintText = (field:JsonSchemaField) => schemaRange(field) === "—" ? "—" : schemaRange(field);
-  const exampleText = (field:JsonSchemaField) => {
-    const value = field.example ?? field.examples?.[0];
-    return value == null ? "—" : typeof value === "string" ? value : JSON.stringify(value);
-  };
   const rows = (node:JsonSchemaField, prefix:string, depth=0):React.ReactNode[] => {
     const properties = node.properties;
     if (!properties) return [];
@@ -166,30 +279,23 @@ function MappedSchemaTree({schema, mapping, onSchemaChange, onMappingChange, roo
       if (isBranch) {
         const branchCollapsed = collapsed.has(path);
         return [
-          <button key={`${path}:branch`} type="button" className="grid h-10 w-full grid-cols-[minmax(300px,1fr)_110px_minmax(0,3fr)] items-center gap-3 border-b border-slate-200 bg-slate-50/80 px-3 text-left text-sm hover:bg-slate-100" onClick={()=>setCollapsed(current=>{const next=new Set(current);branchCollapsed?next.delete(path):next.add(path);return next;})}>
-            <span className="flex min-w-0 items-center gap-2 font-semibold text-slate-800" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}>{branchCollapsed?<ChevronRight size={15}/>:<ChevronDown size={15}/>}<span className="truncate">{name}</span><code className="truncate text-[11px] font-normal text-slate-400">{path}</code></span>
-            <span className="font-mono text-xs text-slate-500">{schemaType(child)}</span>
-            <span className="truncate text-xs text-slate-500">{child.description || `${Object.keys(childNode.properties || {}).length} 个字段`}</span>
+          <button key={`${path}:branch`} type="button" className="grid w-full gap-2 border-b border-emerald-100 bg-emerald-50/75 px-4 py-3 text-left text-sm transition hover:bg-emerald-100/80 md:grid-cols-[minmax(180px,.8fr)_minmax(220px,1.2fr)_minmax(280px,1fr)] md:items-center md:gap-4 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:hover:bg-emerald-950/40" onClick={()=>setCollapsed(current=>{const next=new Set(current);branchCollapsed?next.delete(path):next.add(path);return next;})}>
+            <span className="flex min-w-0 items-start gap-2 text-emerald-950 dark:text-emerald-100" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}>{branchCollapsed?<ChevronRight className="mt-0.5 shrink-0" size={15}/>:<ChevronDown className="mt-0.5 shrink-0" size={15}/>}<span className="min-w-0"><strong className="relative block w-fit max-w-full pr-2 font-mono"><span className="block truncate">{name}</span>{required.has(name)&&<sup className="absolute -right-0.5 -top-1 text-sm font-bold text-rose-600" aria-label="必填">*</sup>}</strong><span className="mt-0.5 block text-xs text-emerald-800/75 dark:text-emerald-200/70">{schemaType(child)}</span></span></span>
+            <span className="text-xs leading-5 text-emerald-900/75 dark:text-emerald-100/75">{child.description || `${Object.keys(childNode.properties || {}).length} 个子字段`}</span>
+            <span className="justify-self-start rounded-full border border-emerald-200 bg-white/75 px-2.5 py-1 text-xs font-semibold text-emerald-800 md:justify-self-end dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200">{branchCollapsed?"展开结构":"收起结构"}</span>
           </button>,
           ...(branchCollapsed ? [] : rows(childNode, path, depth + 1)),
         ];
       }
       const entry = mapping[path] || { internal_name:name, mapped:defaultMapped, mappable:true };
-      return [<div key={path} role="row" className="grid min-h-16 grid-cols-[minmax(240px,1.25fr)_100px_64px_110px_minmax(190px,1.1fr)_120px_140px_28px_minmax(160px,.9fr)_108px] items-center gap-3 border-b border-slate-100 px-3 py-2.5 text-sm hover:bg-emerald-50/30">
-        <div className="min-w-0" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}><div className="flex min-w-0 items-center gap-2"><span className="truncate font-mono font-semibold text-slate-950" title={name}>{name}</span><button type="button" className="shrink-0 text-[11px] font-medium text-slate-400 hover:text-emerald-700" onClick={()=>copyPath(path)}>复制路径</button></div><code className="mt-1 block truncate text-[10px] text-slate-400" title={path}>{path}</code></div>
-        <span className="font-mono text-xs text-slate-600">{schemaType(child)}</span>
-        <span className={`text-xs font-semibold ${required.has(name)?"text-rose-700":"text-slate-400"}`}>{required.has(name)?"必填":"可选"}</span>
-        <span className="truncate text-xs text-slate-600" title={child.default == null?"":String(child.default)}>{child.default == null?"—":String(child.default)}</span>
+      return [<div key={path} role="row" className="grid gap-3 border-b border-slate-100 bg-white px-4 py-3 text-sm transition hover:bg-slate-50/80 md:grid-cols-[minmax(180px,.8fr)_minmax(220px,1.2fr)_minmax(280px,1fr)] md:items-center md:gap-4 dark:border-slate-800 dark:bg-slate-900 dark:hover:bg-slate-800/60">
+        <div className="min-w-0" style={{paddingLeft:`${Math.min(depth,2)*16}px`}}><span className="relative inline-flex max-w-full pr-2 font-mono font-semibold text-slate-950 dark:text-white" title={path}>{name}{required.has(name)&&<sup className="absolute -right-0.5 -top-1 text-sm font-bold text-rose-600" aria-label="必填">*</sup>}</span><p className="mt-1 truncate text-xs text-slate-500">{schemaType(child)}{constraintText(child)!=="—"?` · ${constraintText(child)}`:""}</p></div>
         <input name={`field_description_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 字段描述`} className="min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" value={child.description || entry.description || ""} placeholder="补充这个字段的业务含义" onChange={e=>updateDescription(path,e.target.value)} />
-        <span className="truncate text-xs text-slate-600" title={exampleText(child)}>{exampleText(child)}</span>
-        <span className="truncate text-xs text-slate-600" title={constraintText(child)}>{constraintText(child)}</span>
-        <span className="text-center font-semibold text-slate-300">→</span>
-        <input name={`field_mapping_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 映射后的名字`} className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs font-semibold text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:bg-slate-100 disabled:text-slate-400" disabled={entry.mappable === false} value={entry.internal_name || name} onChange={e=>onMappingChange({...mapping,[path]:{...entry,internal_name:e.target.value}})} />
-        <label className="flex items-center justify-end gap-2 text-xs font-semibold text-slate-600"><input name={`field_mapped_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 是否映射`} type="checkbox" className="h-4 w-4 accent-emerald-700" disabled={entry.mappable === false} checked={entry.mapped === true} onChange={e=>onMappingChange({...mapping,[path]:{...entry,mapped:e.target.checked}})} />{entry.mappable === false ? "不可用" : entry.mapped ? "已映射" : "未映射"}</label>
+        <div className="grid min-w-0 grid-cols-[18px_42px_minmax(0,1fr)] items-center gap-2"><span className="text-center font-semibold text-slate-300">→</span><label className="relative inline-flex h-6 w-10 items-center"><input name={`field_mapped_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 是否映射`} type="checkbox" className="peer sr-only" disabled={entry.mappable === false} checked={entry.mapped === true} onChange={e=>onMappingChange({...mapping,[path]:{...entry,mapped:e.target.checked}})} /><span className="absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-emerald-600 peer-disabled:cursor-not-allowed peer-disabled:opacity-50 peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-500 peer-focus-visible:ring-offset-2"/><span className="absolute left-1 h-4 w-4 rounded-full bg-white shadow-sm transition peer-checked:translate-x-4"/></label><input name={`field_mapping_${path.replace(/[^A-Za-z0-9_]/g, "_")}`} aria-label={`${path} 映射后的名字`} className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs font-semibold text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 disabled:bg-slate-100 disabled:text-slate-400" disabled={entry.mappable === false || entry.mapped !== true} value={entry.internal_name || name} onChange={e=>onMappingChange({...mapping,[path]:{...entry,internal_name:e.target.value}})} /></div>
       </div>];
     });
   };
-  return <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white"><div className="min-w-[1500px]"><div role="row" className="sticky top-0 z-[1] grid h-11 grid-cols-[minmax(240px,1.25fr)_100px_64px_110px_minmax(190px,1.1fr)_120px_140px_28px_minmax(160px,.9fr)_108px] items-center gap-3 border-b border-slate-200 bg-slate-100 px-3 text-xs font-semibold text-slate-600"><span>{rootLabel}原始字段</span><span>类型</span><span>要求</span><span>默认值</span><span>字段含义</span><span>示例</span><span>枚举 / 范围</span><span></span><span>映射字段名</span><span className="text-right">是否映射</span></div>{rows(schema as JsonSchemaField,"")}</div></div>;
+  return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"><div role="row" className="sticky top-0 z-[1] hidden min-h-10 grid-cols-[minmax(180px,.8fr)_minmax(220px,1.2fr)_minmax(280px,1fr)] items-center gap-4 border-b border-slate-200 bg-slate-100 px-4 text-xs font-semibold text-slate-600 md:grid dark:border-slate-700 dark:bg-slate-800"><span>{rootLabel}字段</span><span>字段含义</span><span>受限映射</span></div>{rows(schema as JsonSchemaField,"")}</div>;
 }
 
 const defaultParameters: ParameterMapping = {
@@ -284,6 +390,7 @@ const blank = (): ProductSourceInput => ({
 });
 
 export function ProductSourceManager() {
+  const addToast = useUIStore((state) => state.addToast);
   const [items, setItems] = useState<ProductSource[]>([]);
   const [groups, setGroups] = useState<AgentToolGroup[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null);
@@ -304,10 +411,9 @@ export function ProductSourceManager() {
     Record<string, string>
   >({ preprice: "preprice" });
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [toolDebugResult, setToolDebugResult] = useState<AgentToolDebugResult | null>(null);
-  const [debugInputText, setDebugInputText] = useState("{}");
-  const [debugInputError, setDebugInputError] = useState<string | null>(null);
+  const [debugFieldValues, setDebugFieldValues] = useState<DebugFieldValues>({});
+  const [debugFieldErrors, setDebugFieldErrors] = useState<Record<string, string>>({});
   const [debugBusy, setDebugBusy] = useState(false);
   const [openApiImportOpen, setOpenApiImportOpen] = useState(false);
   const [openApiText, setOpenApiText] = useState("");
@@ -403,11 +509,11 @@ export function ProductSourceManager() {
       if (editing === "new") await createProductSource(payload);
       else if (editing) await updateProductSource(editing.id, payload);
       setEditing(null);
-      setNotice("数据源已保存；默认不会自动启用或激活。");
+      addToast({ type: "success", message: "数据源已保存；默认不会自动启用或激活。" });
       await load();
     } catch (cause) {
       setError(
-        getApiErrorMessage(cause, "保存失败；请检查 Endpoint 与安全字段映射。"),
+        getApiErrorMessage(cause, "保存失败；请检查 Endpoint 与受限字段映射。"),
       );
     }
   };
@@ -428,7 +534,7 @@ export function ProductSourceManager() {
         await deleteProductSource(source.id);
       }
       await load();
-      setNotice(kind === "delete" ? "数据源已删除。" : source.enabled ? "数据源已停用，Agent 将不再访问其中的数据。" : "数据源已启动，Agent 现在可以访问其中的数据。");
+      addToast({ type: "success", message: kind === "delete" ? "数据源已删除。" : source.enabled ? "数据源已停用，Agent 将不再访问其中的数据。" : "数据源已启动，Agent 现在可以访问其中的数据。" });
     } catch (cause) {
       setError(getApiErrorMessage(cause, "操作未完成"));
     } finally {
@@ -450,7 +556,7 @@ export function ProductSourceManager() {
           field_mapping_json: selectedTool.field_mapping_json,
         });
         setSelectedTool(null);
-        setNotice("OpenAPI 工具字段描述与映射已保存。");
+        addToast({ type: "success", message: "OpenAPI 工具受限映射已保存。" });
         await load();
         return;
       }
@@ -462,12 +568,11 @@ export function ProductSourceManager() {
         path_template: selectedTool.path_template,
         parameter_mapping_json: selectedTool.parameter_mapping_json,
         response_mapping_json: selectedTool.response_mapping_json,
-        safe_output_schema_json: selectedTool.safe_output_schema_json,
         timeout_seconds: selectedTool.timeout_seconds,
         enabled: selectedTool.enabled,
       });
       setSelectedTool(null);
-      setNotice("工具定义已保存，数据源与 Runtime 已自动刷新。");
+      addToast({ type: "success", message: "工具定义已保存，数据源与 Runtime 已自动刷新。" });
       await load();
     } catch (cause) {
       setError(getApiErrorMessage(cause, "工具定义保存失败"));
@@ -477,8 +582,8 @@ export function ProductSourceManager() {
     setSelectedTool(tool);
     setToolTab("basic");
     setToolDebugResult(null);
-    setDebugInputError(null);
-    setDebugInputText(JSON.stringify(initialDebugArguments(tool), null, 2));
+    setDebugFieldErrors({});
+    setDebugFieldValues(createToolDebugValues(getToolDebugSchema(tool)));
   };
   const openToolDebug = (tool: AgentToolDefinition) => {
     openTool(tool);
@@ -486,26 +591,22 @@ export function ProductSourceManager() {
   };
   const runToolDebug = async () => {
     if (!selectedTool || !selectedGroup) return;
-    let argumentsJson: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(debugInputText);
-      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-        throw new Error("输入必须是 JSON 对象");
-      }
-      argumentsJson = parsed as Record<string, unknown>;
-    } catch (cause) {
-      setDebugInputError(cause instanceof Error ? cause.message : "输入 JSON 格式无效");
+    const schema = getToolDebugSchema(selectedTool);
+    const { argumentsJson, errors } = buildToolDebugArguments(schema, debugFieldValues);
+    setDebugFieldErrors(errors);
+    if (Object.keys(errors).length) {
+      addToast({ type: "warning", message: "工具调试参数尚未填写完整。" });
       return;
     }
     setDebugBusy(true);
-    setDebugInputError(null);
     try {
       const next = await debugAgentTool(selectedGroup.id, selectedTool.id, argumentsJson);
       setToolDebugResult(next);
-      setNotice(next.success ? "工具调试成功，已返回安全输出。" : `工具调试失败：${next.error_code || "source_unavailable"}`);
+      addToast({ type: next.success ? "success" : "error", message: next.success ? "工具调试成功，已返回受限映射结果。" : `工具调试失败：${next.error_code || "source_unavailable"}`, duration: next.success ? 5000 : 6000 });
       await load();
     } catch (cause) {
-      setDebugInputError(getApiErrorMessage(cause, "工具调试失败"));
+      const message = getApiErrorMessage(cause, "工具调试失败");
+      addToast({ type: "error", message, duration: 6000 });
     } finally {
       setDebugBusy(false);
     }
@@ -525,6 +626,7 @@ export function ProductSourceManager() {
       setOpenApiOperations(operations);
       setOpenApiAssignments(assignments);
       setOpenApiSelectedOperationIds([...new Set(Object.values(assignments).filter(Boolean))]);
+      addToast({ type: "success", message: `已读取 ${operations.length} 个 GET 接口。` });
     } catch (cause) { setOpenApiError(getApiErrorMessage(cause, "OpenAPI 解析失败；仅支持 GET 接口")); setOpenApiOperations([]); setOpenApiSelectedOperationIds([]); }
   };
   const submitOpenApiImport = async () => {
@@ -532,7 +634,7 @@ export function ProductSourceManager() {
       const document = JSON.parse(openApiText) as Record<string, unknown>;
       const targetSource = items.find(item=>item.id===openApiSourceId);
       await importOpenAPI({name:openApiMode==="append"?(targetSource?.name||openApiName):openApiName,base_url:openApiMode==="append"?(targetSource?.base_url||openApiBaseUrl):openApiBaseUrl,mode:openApiMode,source_id:openApiMode === "append" ? openApiSourceId : null,selected_operation_ids:openApiSelectedOperationIds,capability_operation_ids:openApiAssignments,document});
-      setOpenApiImportOpen(false); setNotice(`已导入 ${openApiSelectedOperationIds.length} 个工具。`); await load();
+      setOpenApiImportOpen(false); addToast({ type: "success", message: `已导入 ${openApiSelectedOperationIds.length} 个工具。` }); await load();
     } catch (cause) { setOpenApiError(getApiErrorMessage(cause, "OpenAPI 导入失败")); }
   };
   const parseSelectedOpenApi = async () => {
@@ -570,8 +672,7 @@ export function ProductSourceManager() {
           <button type="button" className={agentPrimaryButtonClass} onClick={openImport}><FileJson2 size={16}/>导入 OpenAPI</button>
         </>}
       />
-      {error && <div className="shrink-0"><SafeErrorPanel title="商品数据源操作未完成" detail={error} code="product_source_request_failed"/></div>}
-      {notice && <p className="shrink-0 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/35 dark:text-emerald-100">{notice}</p>}
+      {error && <SafeErrorPanel title="商品数据源操作未完成" detail={error} code="product_source_request_failed"/>}
       <div className={`grid min-h-0 flex-1 gap-3 ${sourceListCollapsed ? "grid-cols-1 grid-rows-1" : "grid-rows-[220px_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1"}`} data-testid="product-source-workspace">
         {!sourceListCollapsed &&
         <aside className="agent-panel flex min-h-0 flex-col rounded-[9px] border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900" data-testid="product-source-list-panel">
@@ -760,33 +861,24 @@ export function ProductSourceManager() {
               {toolTab==='input' && (selectedTool.imported_from === "openapi" ? <MappedSchemaTree rootLabel="输入" schema={selectedTool.input_schema_json} mapping={selectedTool.field_mapping_json.input || {}} onSchemaChange={input_schema_json=>setSelectedTool(current=>current ? {...current,input_schema_json}:current)} onMappingChange={input=>setSelectedTool(current=>current ? {...current,field_mapping_json:{...current.field_mapping_json,input}}:current)} /> : <SchemaFieldTable schema={selectedTool.input_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} input />)}
               {toolTab==='output' && (selectedTool.imported_from === "openapi" ? <MappedSchemaTree rootLabel="输出" schema={selectedTool.output_schema_json} mapping={selectedTool.field_mapping_json.output || {}} onSchemaChange={output_schema_json=>setSelectedTool(current=>current ? {...current,output_schema_json}:current)} onMappingChange={output=>setSelectedTool(current=>current ? {...current,field_mapping_json:{...current.field_mapping_json,output}}:current)} /> : <SchemaFieldTable schema={selectedTool.output_schema_json} modelVisible={selectedTool.model_visible_fields} debugVisible={selectedTool.debug_visible_fields} />)}
               {toolTab==='debug' && <div className="space-y-4">
-                <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <section className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h4 className="font-semibold text-slate-950">输入参数</h4>
-                      <p className="mt-1 text-xs text-slate-500">只提交当前工具 Schema 允许的 JSON；服务端仍会复用当前用户数据源与安全 DTO。</p>
+                      <p className="mt-1 text-xs text-slate-500">按当前 Schema 和受限映射逐项填写；提交前会校验必填项与字段类型。</p>
                     </div>
                     <button type="button" className={agentPrimaryButtonClass} disabled={debugBusy || !selectedTool.enabled} onClick={() => void runToolDebug()}>
                       <Play size={15} />{debugBusy ? "调试中…" : "运行工具调试"}
                     </button>
                   </div>
-                  <textarea
-                    id="agent-tool-debug-input"
-                    name="tool_debug_input"
-                    aria-label="工具调试输入参数 JSON"
-                    className={`${agentFieldClass} mt-3 min-h-44 resize-y font-mono text-xs leading-5`}
-                    value={debugInputText}
-                    onChange={(event) => setDebugInputText(event.target.value)}
-                    spellCheck={false}
-                  />
-                  {debugInputError && <p className="mt-2 text-sm text-rose-700">{debugInputError}</p>}
+                  <ToolDebugForm schema={getToolDebugSchema(selectedTool)} values={debugFieldValues} errors={debugFieldErrors} onChange={(name,value)=>{setDebugFieldValues((current)=>({...current,[name]:value}));setDebugFieldErrors((current)=>{const next={...current};delete next[name];return next})}} />
                 </section>
                 <section>
                   <h4 className="mb-2 font-semibold text-slate-950">输出结果</h4>
                   {toolDebugResult ? <div className="space-y-3">
-                    <p className="text-xs text-slate-500">{toolDebugResult.success ? "成功" : "失败"} · {toolDebugResult.latency_ms} ms · {toolDebugResult.error_code || "无安全错误码"} · 数据源 v{toolDebugResult.source_version}</p>
-                    <SafeJsonViewer value={toolDebugResult.input} label="输入参数 JSON" />
-                    <SafeJsonViewer value={toolDebugResult.output} label="输出 JSON（安全格式化）" />
+                    <p className="text-xs text-slate-500">{toolDebugResult.success ? "成功" : "失败"} · {toolDebugResult.latency_ms} ms · {toolDebugResult.error_code || "无错误码"} · 数据源 v{toolDebugResult.source_version}</p>
+                    <SafeJsonViewer value={toolDebugResult.input} label="实际输入" />
+                    <SafeJsonViewer value={toolDebugResult.output} label="受限映射结果" />
                   </div> : <p className="rounded-xl border border-dashed border-slate-300 p-5 text-sm text-slate-500">尚未运行工具调试。</p>}
                 </section>
               </div>}
@@ -932,9 +1024,8 @@ export function ProductSourceManager() {
                   <dd>仅服务端批准的只读 GET</dd>
                 </dl>
               </section>
-              <p className="border-l-4 border-amber-500 bg-amber-50 p-3 text-xs text-amber-950">
-                Endpoint、参数映射、响应映射和安全输出 Schema
-                请在保存数据源后，进入下方各工具定义独立管理。
+              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                Endpoint、输入字段和输出字段的受限映射，请在保存数据源后进入各工具详情独立管理。
               </p>
             </div>
             <footer className="flex justify-end gap-2 border-t border-slate-200 p-4 dark:border-slate-800">
@@ -961,13 +1052,13 @@ export function ProductSourceManager() {
         <section className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
           <header className="flex items-center justify-between border-b border-slate-200 px-6 py-4"><div><h3 className="text-lg font-semibold text-slate-950">导入 OpenAPI 工具</h3><p className="mt-1 text-sm text-slate-500">选择要导入的 GET 接口，并指定商品核心能力。</p></div><button type="button" className="rounded-lg p-2 hover:bg-slate-100" onClick={()=>setOpenApiImportOpen(false)} aria-label="关闭 OpenAPI 导入"><X size={18}/></button></header>
           <div className="grid min-h-0 flex-1 overflow-y-auto lg:grid-cols-[0.82fr_1.18fr]">
-            <section className="space-y-4 border-b border-slate-200 p-5 lg:border-b-0 lg:border-r"><h4 className="text-sm font-semibold text-slate-900">OpenAPI 文档</h4><label className="block text-xs font-medium text-slate-600">openapi.json 文件<input ref={openApiFileRef} type="file" accept=".json,application/json" className={`${agentFieldClass} mt-1`} /></label><textarea aria-label="OpenAPI JSON" className={`${agentFieldClass} min-h-52 font-mono text-xs leading-5`} value={openApiText} onChange={event=>setOpenApiText(event.target.value)} placeholder="也可以直接粘贴 openapi.json"/><button type="button" className={`${agentSecondaryButtonClass} w-full justify-center`} onClick={()=>void parseSelectedOpenApi()}><FileJson2 size={15}/>解析 GET 接口</button>{openApiOperations.length>0&&<p className="flex items-center gap-2 text-xs font-medium text-emerald-700"><CheckCircle2 size={14}/>已读取 {openApiOperations.length} 个 GET 接口</p>}</section>
+            <section className="space-y-4 border-b border-slate-200 p-5 lg:border-b-0 lg:border-r"><h4 className="text-sm font-semibold text-slate-900">OpenAPI 文档</h4><label className="block text-xs font-medium text-slate-600">openapi.json 文件<input ref={openApiFileRef} type="file" accept=".json,application/json" className={`${agentFieldClass} mt-1`} /></label><textarea aria-label="OpenAPI JSON" className={`${agentFieldClass} min-h-52 font-mono text-xs leading-5`} value={openApiText} onChange={event=>setOpenApiText(event.target.value)} placeholder="也可以直接粘贴 openapi.json"/><button type="button" className={`${agentSecondaryButtonClass} w-full justify-center`} onClick={()=>void parseSelectedOpenApi()}><FileJson2 size={15}/>解析 GET 接口</button></section>
             <section className="space-y-5 p-5"><div className="grid gap-3 md:grid-cols-2"><label className="text-xs font-medium text-slate-600">导入位置<select className={agentFieldClass} value={openApiMode} onChange={event=>setOpenApiMode(event.target.value as "new"|"append")}><option value="append">替换已有数据源工具</option><option value="new">创建新数据源</option></select></label>{openApiMode==="append"?<label className="text-xs font-medium text-slate-600">目标数据源<select className={agentFieldClass} value={openApiSourceId||""} onChange={event=>setOpenApiSourceId(Number(event.target.value)||null)}><option value="">选择数据源</option>{items.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>:<><label className="text-xs font-medium text-slate-600">数据源名称<input className={agentFieldClass} value={openApiName} onChange={event=>setOpenApiName(event.target.value)}/></label><label className="text-xs font-medium text-slate-600 md:col-span-2">Base URL<input className={agentFieldClass} value={openApiBaseUrl} onChange={event=>setOpenApiBaseUrl(event.target.value)}/></label></>}</div>
               <div><div className="mb-2 flex items-center justify-between"><h4 className="text-sm font-semibold text-slate-900">选择工具</h4><span className="text-xs font-medium tabular-nums text-slate-500">已选 {openApiSelectedOperationIds.length}</span></div><div className="max-h-48 overflow-y-auto rounded-lg border border-slate-200"><div className="min-w-[620px] divide-y divide-slate-100">{openApiOperations.map(operation=><label key={operation.operation_id} className="grid h-11 cursor-pointer grid-cols-[24px_minmax(150px,1fr)_minmax(210px,1.3fr)] items-center gap-3 px-3 text-sm hover:bg-slate-50"><input type="checkbox" checked={openApiSelectedOperationIds.includes(operation.operation_id)} onChange={(event)=>setOpenApiSelectedOperationIds(current=>event.target.checked?[...new Set([...current,operation.operation_id])]:current.filter(id=>id!==operation.operation_id))}/><span className="truncate font-medium text-slate-900" title={operation.display_name}>{operation.display_name}</span><code className="truncate text-xs text-slate-500" title={`GET ${operation.path_template}`}>GET {operation.path_template}</code></label>)}</div>{!openApiOperations.length&&<div className="flex h-20 items-center justify-center text-sm text-slate-500">请先解析 OpenAPI 文档</div>}</div></div>
               <div><h4 className="mb-2 text-sm font-semibold text-slate-900">核心能力映射</h4><div className="divide-y divide-slate-100 rounded-lg border border-slate-200">{(Object.entries(capabilityMeta) as Array<[Capability,typeof capabilityMeta[Capability]]>).map(([capability,meta])=><label key={capability} className="grid gap-2 px-3 py-3 md:grid-cols-[170px_minmax(0,1fr)] md:items-center"><span><strong className="block text-sm font-medium text-slate-900">{meta.title}</strong><code className="text-[11px] text-slate-500">{meta.stableName}</code></span><select aria-label={`${meta.title}接口`} className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15" value={openApiAssignments[capability]} onChange={event=>{const value=event.target.value;setOpenApiAssignments(current=>({...current,[capability]:value}));if(value)setOpenApiSelectedOperationIds(current=>[...new Set([...current,value])]);}}><option value="">选择一个已解析的 GET 接口</option>{openApiOperations.map(operation=><option key={operation.operation_id} value={operation.operation_id}>GET {operation.path_template} · {operation.display_name}</option>)}</select></label>)}</div></div>
             </section>
           </div>
-          {openApiError&&<p className="border-t border-rose-100 bg-rose-50 px-6 py-3 text-sm text-rose-700">{openApiError}</p>}
+          {openApiError&&<SafeErrorPanel title="OpenAPI 操作未完成" detail={openApiError} code="openapi_request_failed"/>}
           <footer className="flex items-center justify-between gap-3 border-t border-slate-200 px-6 py-4"><p className="text-xs text-slate-500">只读 GET · owner scope · SSRF 防护</p><div className="flex gap-2"><button type="button" className={agentSecondaryButtonClass} onClick={()=>setOpenApiImportOpen(false)}>取消</button><button type="button" className={agentPrimaryButtonClass} disabled={!openApiOperations.length||Object.values(openApiAssignments).some(value=>!value)||new Set(Object.values(openApiAssignments)).size!==3||Object.values(openApiAssignments).some(value=>!openApiSelectedOperationIds.includes(value))||(openApiMode==="append"&&!openApiSourceId)} onClick={()=>void submitOpenApiImport()}><Save size={15}/>导入 {openApiSelectedOperationIds.length} 个工具</button></div></footer>
         </section>
       </div>}

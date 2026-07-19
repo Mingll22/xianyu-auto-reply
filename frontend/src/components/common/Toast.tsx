@@ -28,7 +28,7 @@ export function Toast() {
   const { toasts, removeToast } = useUIStore()
 
   return (
-    <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[100] flex flex-col items-center gap-3">
+    <div className="pointer-events-none fixed inset-x-0 top-20 z-[100] flex flex-col items-center gap-2 px-4" aria-live="polite" aria-atomic="false">
       <AnimatePresence>
         {toasts.map((toast) => {
           const Icon = icons[toast.type]
@@ -38,18 +38,22 @@ export function Toast() {
               initial={{ opacity: 0, y: -20, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -20, scale: 0.95 }}
+              role={toast.type === 'error' ? 'alert' : 'status'}
               className={cn(
-                'flex items-center gap-3 px-4 py-3 rounded-xl border shadow-lg',
-                'backdrop-blur-sm min-w-[280px] max-w-[400px]',
-                'bg-white/95 dark:bg-slate-800/95',
+                'pointer-events-auto flex w-full max-w-2xl items-start gap-3 rounded-xl border px-4 py-3 shadow-xl shadow-slate-950/10',
                 colors[toast.type]
               )}
             >
-              <Icon className={cn('w-5 h-5 flex-shrink-0', iconColors[toast.type])} />
-              <p className="flex-1 text-sm font-medium">{toast.message}</p>
+              <Icon className={cn('mt-0.5 h-5 w-5 flex-shrink-0', iconColors[toast.type])} />
+              <div className="min-w-0 flex-1">
+                {toast.title && <p className="text-sm font-semibold">{toast.title}</p>}
+                <p className={cn('text-sm leading-5', toast.title ? 'mt-0.5 font-medium opacity-90' : 'font-medium')}>{toast.message}</p>
+              </div>
               <button
+                type="button"
+                aria-label="关闭提示"
                 onClick={() => removeToast(toast.id)}
-                className="p-1 hover:bg-black/5 dark:hover:bg-white/10 rounded-lg transition-colors"
+                className="rounded-lg p-1 transition-colors hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current/30 dark:hover:bg-white/10"
               >
                 <X className="w-4 h-4" />
               </button>

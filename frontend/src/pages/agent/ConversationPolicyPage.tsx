@@ -269,7 +269,7 @@ export function ConversationPolicyPage() {
         </nav>
         <label className="grid shrink-0 grid-cols-[auto_230px] items-center gap-3 text-sm font-bold text-slate-700 dark:text-slate-200"><span className="whitespace-nowrap">在线账号</span><select aria-label="在线账号" className={`${agentFieldClass} !mt-0 h-10 font-semibold`} value={accountId} onChange={event => { setAccountId(event.target.value); setSelectedConversation(null); setPages({}) }}><option value="">选择账号</option>{accounts.map(account => <option key={account.account_id} value={account.account_id}>{account.display_name || account.remark || shortId(account.account_id)} · {account.connected ? '已连接' : '未连接'}</option>)}</select></label>
       </div>}/>
-      {error && <div className="shrink-0"><SafeErrorPanel detail={error}/></div>}
+      {error && <SafeErrorPanel detail={error}/>}
       <main className="min-h-0 flex-1" aria-label="会话与策略工作区">
         {view === 'sync' && <div className="grid h-full min-h-0 grid-cols-[minmax(0,1.08fr)_minmax(460px,.92fr)] gap-4">
           <DataPane title="增量同步游标" eyebrow="Cursor registry" meta={<span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-500 dark:bg-slate-700 dark:text-slate-300">事务后推进</span>} actions={<button type="button" className={agentPrimaryButtonClass} disabled={!accountId || !!busy} onClick={() => void perform('sync-list', () => syncConversationList(accountId))}>{busy === 'sync-list' ? <Loader2 className="animate-spin" size={15}/> : <DatabaseZap size={15}/>}同步会话列表</button>} footer={pagination('statuses', statusPage, statuses.length)}>

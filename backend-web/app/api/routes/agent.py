@@ -8,7 +8,6 @@ import os
 import re
 import time
 from types import SimpleNamespace
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, delete, func, or_, select
@@ -71,6 +70,7 @@ from common.services.product_source_router import (
 )
 from common.services.agent_tool_groups import PRODUCT_TOOL_META, ensure_product_source_tool_group, sync_owner_product_tool_groups
 from common.services.openapi_import import capability_field_mapping, parse_openapi, schema_leaf_paths
+from common.services.openapi_runtime import dispatch as dispatch_openapi_tool, mapped_input_schema
 from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
 from common.agent.pricing import validate_policy_values
@@ -915,12 +915,14 @@ def _tool_definition_response(tool: AgentToolDefinition) -> AgentToolDefinitionR
             if isinstance(item, dict) and item.get("mapped") is True and item.get("internal_name")
         })
         response = response.model_copy(update={
+            "debug_input_schema_json": definition.input_schema() if definition is not None else mapped_input_schema(tool),
             "model_visible_fields": model_visible,
             "debug_visible_fields": model_visible,
         })
         return response
     return response.model_copy(update={
         "input_schema_json": definition.input_schema(),
+        "debug_input_schema_json": definition.input_schema(),
         "output_schema_json": definition.output_schema(),
         "model_visible_fields": list(definition.model_visible_fields),
         "debug_visible_fields": list(definition.debug_visible_fields),
@@ -953,34 +955,6 @@ async def get_agent_tool_group(group_id: int, current: User = Depends(deps.get_c
     return await _tool_group_response(session, group)
 
 
-def _walk_json(value: object, path: str) -> object:
-    parts = [segment for segment in path.split(".") if segment]
-    def walk(current: object, index: int) -> object:
-        if index >= len(parts):
-            return current
-        if isinstance(current, dict):
-            return walk(current.get(parts[index]), index + 1)
-        if isinstance(current, list):
-            return [walk(item, index) for item in current]
-        return None
-    return walk(value, 0)
-
-
-def _project_openapi_output(raw: object, tool: AgentToolDefinition) -> dict:
-    mappings = tool.field_mapping_json if isinstance(tool.field_mapping_json, dict) else {}
-    mappings = mappings.get("output", mappings) if isinstance(mappings.get("output", mappings), dict) else {}
-    output: dict[str, object] = {}
-    for node_path, config in mappings.items():
-        if not isinstance(config, dict) or not config.get("mapped", True):
-            continue
-        internal = str(config.get("internal_name") or node_path.split(".")[-1])
-        value = _walk_json(raw, node_path)
-        if value is None:
-            continue
-        output[internal] = value
-    return output
-
-
 @tool_groups_router.post("/{group_id}/tools/{tool_id}/debug")
 async def debug_agent_tool(
     group_id: int,
@@ -989,7 +963,7 @@ async def debug_agent_tool(
     current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> dict:
-    """Run one owner-scoped, read-only managed product tool and return safe JSON."""
+    """Run one owner-scoped, read-only managed product tool and return restricted mapped JSON."""
     group = await _owned_tool_group(session, group_id, current.id)
     tool = (await session.execute(select(AgentToolDefinition).where(
         AgentToolDefinition.id == tool_id,
@@ -1005,26 +979,18 @@ async def debug_agent_tool(
 
     if tool.tool_kind == "openapi_http_get_v1":
         arguments = dict(payload.arguments)
-        schema = tool.input_schema_json if isinstance(tool.input_schema_json, dict) else {}
-        required = {str(item) for item in schema.get("required", [])} if isinstance(schema.get("required"), list) else set()
-        if not required.issubset(arguments):
-            return {"success": False, "status": "failed", "error_code": "tool_argument_invalid", "latency_ms": 0, "input": {}, "output": {"error_code": "tool_argument_invalid"}, "source_version": source.version, "source_hash": source_config_hash(source)}
-        outbound: dict[str, object] = {}
-        endpoint = tool.path_template
-        for key, upstream in (tool.parameter_mapping_json or {}).items():
-            if key not in arguments or arguments[key] is None:
-                continue
-            if "{" + str(key) + "}" in tool.path_template:
-                endpoint = endpoint.replace("{" + str(key) + "}", quote(str(arguments[key]), safe=""))
-            else:
-                outbound[str(upstream)] = arguments[key]
         started = time.perf_counter()
-        try:
-            raw, _, _ = await SafeProductHttpClient(base_url=source.base_url, timeout_seconds=min(source.timeout_seconds, 30), credential_reference=source.credential_reference, authentication_type=source.authentication_type).get_json(endpoint, outbound)
-            output = _project_openapi_output(raw, tool)
-            return {"success": True, "status": "healthy", "error_code": None, "latency_ms": round((time.perf_counter() - started) * 1000), "input": arguments, "output": output, "source_version": source.version, "source_hash": source_config_hash(source)}
-        except ProductSourceError as exc:
-            return {"success": False, "status": "failed", "error_code": exc.code, "latency_ms": round((time.perf_counter() - started) * 1000), "input": arguments, "output": {"error_code": exc.code}, "source_version": source.version, "source_hash": source_config_hash(source)}
+        outcome = await dispatch_openapi_tool(tool, source, arguments)
+        return {
+            "success": outcome.success,
+            "status": "healthy" if outcome.success else "failed",
+            "error_code": outcome.error_code,
+            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "input": outcome.arguments_summary,
+            "output": outcome.payload,
+            "source_version": source.version,
+            "source_hash": source_config_hash(source),
+        }
 
     router = ProductSourceRouter(session, current.id)
     router.source = source

@@ -3,7 +3,6 @@ import { Outlet, useLocation } from 'react-router-dom'
 import { Sidebar } from './Sidebar'
 import { TopNavbar } from './TopNavbar'
 import { TabsBar } from './TabsBar'
-import { Toast } from '@/components/common/Toast'
 import { PageLoading } from '@/components/common/Loading'
 import { PopupAnnouncementModal } from '@/components/common/PopupAnnouncementModal'
 import { getDefaultLoginBrandingSettings, getSystemSettings, LOGIN_BRANDING_UPDATED_EVENT, normalizeLoginBrandingSettings } from '@/api/settings'
@@ -95,9 +94,6 @@ export function MainLayout() {
           )}
         </main>
       </div>
-
-      {/* Toast notifications */}
-      <Toast />
 
       {/* 登录弹窗公告 */}
       <PopupAnnouncementModal />

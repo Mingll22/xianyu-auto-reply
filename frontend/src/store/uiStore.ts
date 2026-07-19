@@ -2,6 +2,7 @@ import { create } from 'zustand'
 
 interface Toast {
   id: string
+  title?: string
   message: string
   type: 'success' | 'error' | 'warning' | 'info'
   duration?: number
@@ -44,12 +45,19 @@ export const useUIStore = create<UIState>((set) => ({
 
   addToast: (toast) => {
     const id = Math.random().toString(36).substr(2, 9)
-    set((state) => ({
-      toasts: [...state.toasts, { ...toast, id }],
-    }))
+    let added = false
+    set((state) => {
+      const duplicate = state.toasts.some((item) =>
+        item.type === toast.type && item.title === toast.title && item.message === toast.message
+      )
+      if (duplicate) return state
+      added = true
+      return { toasts: [...state.toasts, { ...toast, id }] }
+    })
+    if (!added) return
     
     // 自动移除 toast
-    const duration = toast.duration ?? 3000
+    const duration = toast.duration ?? 5000
     setTimeout(() => {
       set((state) => ({
         toasts: state.toasts.filter((t) => t.id !== id),

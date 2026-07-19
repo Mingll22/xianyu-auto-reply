@@ -1,7 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
+import { CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, HelpCircle, ShieldAlert } from 'lucide-react'
 import type { AgentCredential, AgentMetrics, AgentSettings } from '@/api/agent'
+import { useUIStore } from '@/store/uiStore'
 import './agentDesignTokens.css'
 
 const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
@@ -106,7 +107,33 @@ export function AgentStatusTag({ value }: { value?: string | null }) {
 }
 
 export function SafeErrorPanel({ title = '操作未完成', detail, code = 'agent_request_failed', retryable = true, action }: { title?: string; detail?: string | null; code?: string; retryable?: boolean; action?: string }) {
-  return <section role="alert" className="flex gap-3 rounded-xl border border-rose-200/80 bg-rose-50/80 p-3.5 text-sm text-rose-950 dark:border-rose-900/70 dark:bg-rose-950/25 dark:text-rose-100"><AlertCircle className="mt-0.5 shrink-0 text-rose-600 dark:text-rose-300" size={18}/><div className="min-w-0"><p className="font-semibold">{title}</p><p className="mt-1 leading-5 text-rose-900/80 dark:text-rose-100/80">{detail || '系统暂时无法完成此操作，请稍后重试。'}</p><p className="mt-1.5 text-xs opacity-80">{action || (retryable ? '建议：稍后重试；如持续发生，请检查相关配置。' : '建议：检查当前用户配置后重试。')} · 错误代码：{code.toLowerCase()}</p></div></section>
+  const addToast = useUIStore(state => state.addToast)
+  useEffect(() => {
+    const guidance = action || (retryable ? '建议稍后重试；如持续发生，请检查相关配置。' : '请检查当前用户配置后重试。')
+    addToast({
+      type: 'error',
+      title,
+      message: `${detail || '系统暂时无法完成此操作，请稍后重试。'} ${guidance} · ${code.toLowerCase()}`,
+      duration: 6000,
+    })
+  }, [action, addToast, code, detail, retryable, title])
+  return null
+}
+
+export function AgentFeedbackNotice({ message, type }: { message: string | null; type?: 'success' | 'error' | 'warning' | 'info' }) {
+  const addToast = useUIStore(state => state.addToast)
+  const lastMessage = useRef<string | null>(null)
+  useEffect(() => {
+    if (!message) {
+      lastMessage.current = null
+      return
+    }
+    if (lastMessage.current === message) return
+    lastMessage.current = message
+    const inferred = type || (/失败|错误|无法|未完成|未能/.test(message) ? 'error' : /请|尚未|保持禁用/.test(message) ? 'warning' : /正在|已提交/.test(message) ? 'info' : 'success')
+    addToast({ type: inferred, message, duration: inferred === 'error' ? 6000 : 5000 })
+  }, [addToast, message, type])
+  return null
 }
 
 export function AgentScopeHeader({ settings, credentials, metrics: _metrics, username }: { settings: AgentSettings | null; credentials: AgentCredential[]; metrics: AgentMetrics | null; username?: string }) {
