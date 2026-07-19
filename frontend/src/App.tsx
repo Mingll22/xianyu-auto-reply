@@ -317,7 +317,9 @@ function App() {
   }, [setIsExeMode])
 
   return (
-    <BrowserRouter>
+    <BrowserRouter
+      future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+    >
       <Toast />
       <Suspense fallback={<PageLoading />}>
         <Routes>
