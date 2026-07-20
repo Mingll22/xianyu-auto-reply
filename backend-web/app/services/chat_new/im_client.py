@@ -12,6 +12,7 @@
 """
 import asyncio
 import base64
+import inspect
 import json
 import time
 from typing import Any, Dict, List, Optional
@@ -69,6 +70,10 @@ class ImTokenRejectedError(RuntimeError):
     """The IM server explicitly rejected the token during registration."""
 
 
+class ImManualVerificationRequiredError(RuntimeError):
+    """The platform requires an interactive risk-control verification."""
+
+
 class GoofishImClient:
     """闲鱼IM WebSocket客户端，用于获取会话列表和聊天记录"""
 
@@ -102,10 +107,20 @@ class GoofishImClient:
 
         # 推送消息回调列表（用于向前端 WebSocket 转发实时消息）
         self._push_callbacks: List = []
+        # 底层连接异常丢失回调，由会话管理器用于自动重连。显式 disconnect
+        # 不触发，避免用户主动断开后又被后台重新连上。
+        self._connection_lost_callbacks: List = []
+        self._connection_lost_notified = False
+        self._manual_verification_required = False
 
     # ==================== 连接管理 ====================
 
-    async def connect(self, _allow_cache_recovery: bool = True) -> bool:
+    async def connect(
+        self,
+        _allow_cache_recovery: bool = True,
+        *,
+        allow_captcha: bool = True,
+    ) -> bool:
         """
         建立连接：获取Token -> 连接WebSocket -> 注册
 
@@ -113,8 +128,10 @@ class GoofishImClient:
             是否连接成功
         """
         try:
+            self._connection_lost_notified = False
+            self._manual_verification_required = False
             # 1. 获取IM Token
-            self.token = await self._get_im_token()
+            self.token = await self._get_im_token(allow_captcha=allow_captcha)
             if not self.token:
                 logger.error(f"【{self.account_id}】获取IM Token失败")
                 return False
@@ -175,6 +192,9 @@ class GoofishImClient:
 
             return True
 
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
         except ImTokenRejectedError as e:
             source = self._token_source
             logger.warning(f"【{self.account_id}】IM Token被服务端拒绝: {e}")
@@ -183,7 +203,10 @@ class GoofishImClient:
                 logger.info(f"【{self.account_id}】缓存Token失效，清除后仅刷新一次")
                 await self._delete_cached_token()
                 self._token_source = ""
-                return await self.connect(_allow_cache_recovery=False)
+                return await self.connect(
+                    _allow_cache_recovery=False,
+                    allow_captcha=allow_captcha,
+                )
             return False
         except Exception as e:
             logger.error(f"【{self.account_id}】IM连接失败: {e}")
@@ -240,6 +263,11 @@ class GoofishImClient:
             and self._ws is not None
             and not self._ws.closed
         )
+
+    @property
+    def requires_manual_verification(self) -> bool:
+        """最近一次 Token 获取是否被平台交互式风控拦截。"""
+        return self._manual_verification_required
 
     # ==================== 业务接口 ====================
 
@@ -633,7 +661,7 @@ class GoofishImClient:
 
     # ==================== 内部方法 ====================
 
-    async def _get_im_token(self) -> str:
+    async def _get_im_token(self, *, allow_captcha: bool = True) -> str:
         """获取IM Token，优先从数据库缓存获取，缓存未命中再调mtop API"""
         # 1. 先从数据库缓存获取
         cached = await self._get_cached_token(allow_stale=True)
@@ -645,7 +673,7 @@ class GoofishImClient:
             return cached["token"]
 
         # 2. 缓存未命中，调API获取
-        token = await self._fetch_im_token_from_api()
+        token = await self._fetch_im_token_from_api(allow_captcha=allow_captcha)
         if token:
             self._token_source = "api"
             # 存入数据库缓存
@@ -653,7 +681,11 @@ class GoofishImClient:
         return token
 
     async def _fetch_im_token_from_api(
-        self, _retry: int = 0, _captcha_retry: int = 0
+        self,
+        _retry: int = 0,
+        _captcha_retry: int = 0,
+        *,
+        allow_captcha: bool = True,
     ) -> str:
         """
         通过mtop API获取IM登录Token
@@ -737,13 +769,23 @@ class GoofishImClient:
                     logger.warning(
                         f"【{self.account_id}】令牌过期，已更新Cookie，准备重试获取Token（第{_retry + 1}次）"
                     )
-                    return await self._fetch_im_token_from_api(_retry=_retry + 1)
+                    return await self._fetch_im_token_from_api(
+                        _retry=_retry + 1,
+                        allow_captcha=allow_captcha,
+                    )
                 else:
                     logger.error(f"【{self.account_id}】令牌过期重试已达上限，放弃获取Token")
                     return ""
 
             # 检查是否触发风控滑块验证（如"哎哟喂,被挤爆啦"），委托过滑块后用新Cookie重试
             if self._is_captcha_required(ret_str, result):
+                self._manual_verification_required = True
+                if not allow_captcha:
+                    logger.warning(
+                        f"【{self.account_id}】自动重连检测到平台验证要求，"
+                        "不启动浏览器并暂停重试"
+                    )
+                    return ""
                 if _captcha_retry >= CAPTCHA_MAX_RETRY:
                     logger.error(f"【{self.account_id}】过滑块重试已达上限，放弃获取Token")
                     return ""
@@ -757,10 +799,14 @@ class GoofishImClient:
                 # 清除可能已失效的Token缓存，确保后续走最新Cookie
                 await self._delete_cached_token()
                 return await self._fetch_im_token_from_api(
-                    _retry=_retry, _captcha_retry=_captcha_retry + 1
+                    _retry=_retry,
+                    _captcha_retry=_captcha_retry + 1,
+                    allow_captcha=allow_captcha,
                 )
 
             access_token = result.get("data", {}).get("accessToken", "")
+            if access_token:
+                self._manual_verification_required = False
             if not access_token:
                 logger.error(
                     f"【{self.account_id}】Token响应异常: "
@@ -958,19 +1004,33 @@ class GoofishImClient:
                     logger.warning(
                         f"【{self.account_id}】WebSocket连接异常关闭"
                     )
-                    self._connected = False
                     break
-            else:
-                # async for 正常结束（服务端优雅关闭/网络中断，迭代器自然终止，
-                # 不产生 CLOSED/ERROR 帧）时同步连接状态，避免标志位卡在 True
-                if self._connected:
-                    logger.warning(f"【{self.account_id}】WebSocket连接已关闭")
-                    self._connected = False
+            await self._mark_connection_lost("receive_loop_closed")
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error(f"【{self.account_id}】消息接收异常: {e}")
-            self._connected = False
+            await self._mark_connection_lost("receive_loop_error")
+
+    async def _mark_connection_lost(self, reason: str) -> None:
+        """同步异常断线状态，并只通知会话管理器一次。"""
+        if not self._connected or self._connection_lost_notified:
+            return
+
+        self._connected = False
+        self._registered = False
+        self._connection_lost_notified = True
+        logger.warning(f"【{self.account_id}】IM连接已丢失: {reason}")
+
+        for callback in list(self._connection_lost_callbacks):
+            try:
+                result = callback(reason)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as callback_error:
+                logger.warning(
+                    f"【{self.account_id}】断线回调异常: {callback_error}"
+                )
 
     def add_push_callback(self, callback):
         """注册推送消息回调（用于向前端转发实时消息）
@@ -985,6 +1045,11 @@ class GoofishImClient:
         """注销推送消息回调"""
         if callback in self._push_callbacks:
             self._push_callbacks.remove(callback)
+
+    def add_connection_lost_callback(self, callback) -> None:
+        """注册底层连接异常丢失回调。"""
+        if callback not in self._connection_lost_callbacks:
+            self._connection_lost_callbacks.append(callback)
 
     async def _handle_message(self, data: str):
         """处理收到的WebSocket消息"""
@@ -1098,6 +1163,9 @@ class GoofishImClient:
                     logger.warning(
                         f"【{self.account_id}】心跳发送失败: {e}"
                     )
+                    await self._mark_connection_lost("heartbeat_failed")
+                    if self._ws and not self._ws.closed:
+                        await self._ws.close()
                     break
         except asyncio.CancelledError:
             pass

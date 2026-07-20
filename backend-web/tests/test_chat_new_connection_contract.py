@@ -5,7 +5,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.services.chat_new.im_client import GoofishImClient, ImTokenRejectedError
+from app.services.chat_new import im_client as im_client_module
+from app.services.chat_new.im_client import (
+    GoofishImClient,
+    ImManualVerificationRequiredError,
+    ImTokenRejectedError,
+)
 from app.services.chat_new.im_session_manager import (
     CONNECT_FAILURE_COOLDOWN_SECONDS,
     ImSessionManager,
@@ -55,6 +60,155 @@ def test_session_manager_cools_down_repeated_failed_connects(monkeypatch):
 
     assert connect.await_count == 1
     assert CONNECT_FAILURE_COOLDOWN_SECONDS >= 30
+
+
+def test_heartbeat_failure_marks_connection_lost_and_notifies_once(monkeypatch):
+    client = GoofishImClient("account-1", "unb=1")
+    client._connected = True
+    client._registered = True
+    client._send_raw = AsyncMock(side_effect=RuntimeError("socket closed"))
+
+    class FakeWebSocket:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    client._ws = FakeWebSocket()
+    callback = AsyncMock()
+    client.add_connection_lost_callback(callback)
+    monkeypatch.setattr(
+        "app.services.chat_new.im_client.HEARTBEAT_INTERVAL", 0
+    )
+
+    async def exercise():
+        await client._heartbeat_loop()
+        await client._mark_connection_lost("receive_loop_closed")
+
+    asyncio.run(exercise())
+
+    callback.assert_awaited_once_with("heartbeat_failed")
+    assert client._ws.closed is True
+    assert client._connected is False
+    assert client._registered is False
+
+
+def test_session_manager_reconnects_a_desired_account_once(monkeypatch):
+    manager = ImSessionManager()
+    client = GoofishImClient("account-1", "unb=1")
+    manager.clients["account-1"] = client
+    manager._desired_accounts.add("account-1")
+    get_or_connect = AsyncMock(return_value=client)
+    monkeypatch.setattr(manager, "get_or_connect", get_or_connect)
+    monkeypatch.setattr(
+        "app.services.chat_new.im_session_manager.RECONNECT_INITIAL_DELAY_SECONDS",
+        0,
+    )
+
+    async def exercise():
+        manager._schedule_reconnect("account-1", client, "receive_loop_closed")
+        task = manager._reconnect_tasks["account-1"]
+        await task
+
+    asyncio.run(exercise())
+
+    get_or_connect.assert_awaited_once_with("account-1", allow_captcha=False)
+
+
+def test_session_manager_stops_auto_retry_when_platform_requires_verification(
+    monkeypatch,
+):
+    manager = ImSessionManager()
+    client = GoofishImClient("account-1", "unb=1")
+    manager.clients["account-1"] = client
+    manager._desired_accounts.add("account-1")
+    get_or_connect = AsyncMock(
+        side_effect=ImManualVerificationRequiredError("需要交互验证")
+    )
+    monkeypatch.setattr(manager, "get_or_connect", get_or_connect)
+    monkeypatch.setattr(
+        "app.services.chat_new.im_session_manager.RECONNECT_INITIAL_DELAY_SECONDS",
+        0,
+    )
+
+    async def exercise():
+        manager._schedule_reconnect("account-1", client, "heartbeat_failed")
+        task = manager._reconnect_tasks["account-1"]
+        await task
+
+    asyncio.run(exercise())
+
+    get_or_connect.assert_awaited_once_with("account-1", allow_captcha=False)
+
+
+def test_session_manager_reports_manual_verification_and_cools_down(monkeypatch):
+    manager = ImSessionManager()
+    monkeypatch.setattr(
+        manager, "_get_account_cookie", AsyncMock(return_value="unb=1")
+    )
+
+    connect = AsyncMock(return_value=False)
+    monkeypatch.setattr(GoofishImClient, "connect", connect)
+    monkeypatch.setattr(
+        GoofishImClient,
+        "requires_manual_verification",
+        property(lambda _client: True),
+    )
+
+    async def exercise():
+        with pytest.raises(
+            ImManualVerificationRequiredError, match="自动重试已暂停"
+        ):
+            await manager.get_or_connect("account-1")
+        with pytest.raises(
+            ImManualVerificationRequiredError, match="等待 .* 秒再连接"
+        ):
+            await manager.get_or_connect("account-1")
+
+    asyncio.run(exercise())
+
+    assert connect.await_count == 1
+
+
+def test_background_token_refresh_does_not_launch_captcha_browser(monkeypatch):
+    client = GoofishImClient("account-1", "unb=1; _m_h5_tk=token_suffix")
+    client._solve_captcha_via_websocket = AsyncMock(return_value=True)
+
+    class FakeResponse:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, content_type=None):
+            return {
+                "ret": ["FAIL_SYS_USER_VALIDATE::需要验证"],
+                "data": {"url": "https://example.invalid/punish"},
+            }
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(im_client_module.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(
+        im_client_module, "extract_cookies_from_response", lambda _response: {}
+    )
+
+    token = asyncio.run(
+        client._fetch_im_token_from_api(allow_captcha=False)
+    )
+
+    assert token == ""
+    assert client.requires_manual_verification is True
+    client._solve_captcha_via_websocket.assert_not_awaited()
 
 
 def test_goofish_request_identity_has_one_chrome_major(monkeypatch):

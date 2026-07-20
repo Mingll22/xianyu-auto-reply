@@ -11,15 +11,17 @@ IM会话管理器
 import asyncio
 import json
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from loguru import logger
 from starlette.websockets import WebSocket
 
-from .im_client import GoofishImClient
+from .im_client import GoofishImClient, ImManualVerificationRequiredError
 
 
 CONNECT_FAILURE_COOLDOWN_SECONDS = 60.0
+RECONNECT_INITIAL_DELAY_SECONDS = 2.0
+RECONNECT_RETRY_DELAY_SECONDS = 60.0
 
 
 class ImSessionManager:
@@ -35,6 +37,11 @@ class ImSessionManager:
         # queued clicks/page instances from immediately starting the same
         # expensive verification again after the first attempt fails.
         self._connect_failures: Dict[str, float] = {}
+        self._connect_failure_reasons: Dict[str, str] = {}
+        # 仅记录本进程内由用户明确连接成功的账号。异常断线后自动恢复，
+        # 显式断开或进程退出会清除，绝不把所有 active 账号擅自连上。
+        self._desired_accounts: Set[str] = set()
+        self._reconnect_tasks: Dict[str, asyncio.Task] = {}
         # 前端 WebSocket 客户端: account_id -> Set[WebSocket]
         self._ws_clients: Dict[str, Set[WebSocket]] = {}
 
@@ -45,7 +52,9 @@ class ImSessionManager:
             cls._instance = ImSessionManager()
         return cls._instance
 
-    async def get_or_connect(self, account_id: str) -> GoofishImClient:
+    async def get_or_connect(
+        self, account_id: str, *, allow_captcha: bool = True
+    ) -> GoofishImClient:
         """
         获取已连接的客户端，或新建连接
 
@@ -64,6 +73,7 @@ class ImSessionManager:
             if account_id in self.clients:
                 client = self.clients[account_id]
                 if client.is_connected:
+                    self._desired_accounts.add(account_id)
                     return client
                 # 已断开，清理后重建
                 await client.disconnect()
@@ -75,10 +85,16 @@ class ImSessionManager:
                     time.monotonic() - failed_at
                 )
                 if remaining > 0:
+                    if self._connect_failure_reasons.get(account_id) == "manual_verification":
+                        raise ImManualVerificationRequiredError(
+                            "平台要求交互式安全验证，自动重试已暂停；"
+                            f"请完成账号验证后等待 {max(1, int(remaining + 0.999))} 秒再连接"
+                        )
                     raise RuntimeError(
                         f"连接验证刚失败，请 {max(1, int(remaining + 0.999))} 秒后重试"
                     )
                 self._connect_failures.pop(account_id, None)
+                self._connect_failure_reasons.pop(account_id, None)
 
             # 从数据库获取Cookie
             cookies_str = await self._get_account_cookie(account_id)
@@ -87,13 +103,23 @@ class ImSessionManager:
 
             # 创建并连接
             client = GoofishImClient(account_id, cookies_str)
-            success = await client.connect()
+            success = await client.connect(allow_captcha=allow_captcha)
             if not success:
                 self._connect_failures[account_id] = time.monotonic()
+                if client.requires_manual_verification:
+                    self._connect_failure_reasons[account_id] = "manual_verification"
+                    raise ImManualVerificationRequiredError(
+                        "平台要求交互式安全验证，自动重试已暂停；"
+                        "自动保活不能代替平台验证"
+                    )
+                self._connect_failure_reasons[account_id] = "connect_failed"
                 raise Exception(f"IM连接失败: {account_id}")
 
             self._connect_failures.pop(account_id, None)
+            self._connect_failure_reasons.pop(account_id, None)
+            self._desired_accounts.add(account_id)
             self.clients[account_id] = client
+            self._ensure_connection_lost_callback(account_id, client)
             # 连接成功后，如果有前端WS客户端在等待，挂载推送回调
             await self._setup_push_callback_after_connect(account_id, client)
             return client
@@ -105,15 +131,25 @@ class ImSessionManager:
         Args:
             account_id: 账号ID
         """
+        self._desired_accounts.discard(account_id)
+        await self._cancel_reconnect_task(account_id)
         async with self._lock:
             client = self.clients.pop(account_id, None)
             self._connect_failures.pop(account_id, None)
+            self._connect_failure_reasons.pop(account_id, None)
             if client:
                 await client.disconnect()
                 logger.info(f"【{account_id}】IM会话已断开并移除")
 
     async def disconnect_all(self):
         """断开所有连接"""
+        self._desired_accounts.clear()
+        reconnect_tasks = list(self._reconnect_tasks.values())
+        self._reconnect_tasks.clear()
+        for task in reconnect_tasks:
+            task.cancel()
+        if reconnect_tasks:
+            await asyncio.gather(*reconnect_tasks, return_exceptions=True)
         async with self._lock:
             for account_id, client in list(self.clients.items()):
                 try:
@@ -121,7 +157,76 @@ class ImSessionManager:
                 except Exception as e:
                     logger.warning(f"【{account_id}】断开连接异常: {e}")
             self.clients.clear()
+            self._connect_failures.clear()
+            self._connect_failure_reasons.clear()
             logger.info("所有IM会话已断开")
+
+    def _ensure_connection_lost_callback(
+        self, account_id: str, client: GoofishImClient
+    ) -> None:
+        """连接异常丢失时安排有界频率的自动重连。"""
+        if getattr(client, "_manager_connection_lost_cb_registered", False):
+            return
+
+        async def _on_connection_lost(reason: str) -> None:
+            self._schedule_reconnect(account_id, client, reason)
+
+        client.add_connection_lost_callback(_on_connection_lost)
+        client._manager_connection_lost_cb_registered = True
+
+    def _schedule_reconnect(
+        self, account_id: str, client: GoofishImClient, reason: str
+    ) -> None:
+        """为仍期望在线的当前客户端创建唯一重连任务。"""
+        if account_id not in self._desired_accounts:
+            return
+        if self.clients.get(account_id) is not client:
+            return
+        existing = self._reconnect_tasks.get(account_id)
+        if existing and not existing.done():
+            return
+
+        logger.warning(
+            f"【{account_id}】检测到IM断线({reason})，将自动重连"
+        )
+        task = asyncio.create_task(self._reconnect_loop(account_id))
+        self._reconnect_tasks[account_id] = task
+
+        def _cleanup(completed: asyncio.Task) -> None:
+            if self._reconnect_tasks.get(account_id) is completed:
+                self._reconnect_tasks.pop(account_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _reconnect_loop(self, account_id: str) -> None:
+        """断线自动恢复；平台要求验证时 fail-closed 停止循环。"""
+        delay = RECONNECT_INITIAL_DELAY_SECONDS
+        while account_id in self._desired_accounts:
+            await asyncio.sleep(delay)
+            if account_id not in self._desired_accounts:
+                return
+            try:
+                await self.get_or_connect(account_id, allow_captcha=False)
+                logger.info(f"【{account_id}】IM自动重连成功")
+                return
+            except ImManualVerificationRequiredError as error:
+                logger.error(f"【{account_id}】{error}")
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(
+                    f"【{account_id}】IM自动重连失败，将在"
+                    f"{int(RECONNECT_RETRY_DELAY_SECONDS)}秒后重试: {error}"
+                )
+                delay = RECONNECT_RETRY_DELAY_SECONDS
+
+    async def _cancel_reconnect_task(self, account_id: str) -> None:
+        task = self._reconnect_tasks.pop(account_id, None)
+        if not task or task.done():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     def get_connected_account_ids(self) -> list:
         """获取所有已连接的账号ID列表"""
