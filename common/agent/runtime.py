@@ -11,7 +11,7 @@ from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
-from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
 from common.agent.prompts import PLATFORM_PROMPT_VERSION, safe_prompt_composition_projection
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts, public_quote_reply, requested_quantity
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
@@ -425,6 +425,25 @@ class AgentRuntime:
             })
         return output
 
+    def _validation_check_results(self, results: tuple[CheckResult, ...]) -> list[dict[str, Any]]:
+        """Project typed checker results into the persisted safe event contract."""
+        registry = {rule["code"]: rule for rule in getattr(self, "_current_safety_rules", default_safety_policy_rules())}
+        projected: list[dict[str, Any]] = []
+        for result in results:
+            definition = registry.get(result.rule_code, {})
+            payload = result.to_dict()
+            payload.update({
+                "code": result.rule_code,
+                "name": definition.get("name", result.rule_code),
+                "severity": "error" if definition.get("hard_rule") else definition.get("severity", "error"),
+                "failure_fragment": result.safe_failure_fragments[0] if result.safe_failure_fragments else None,
+                "safe_evidence_summary": list(result.missing_fragments) or ([result.actual_summary] if result.actual_summary else []),
+                "allow_correction": result.blocking,
+                "safety_policy_version": getattr(self, "_current_safety_policy_version", 0),
+            })
+            projected.append(payload)
+        return projected
+
     @staticmethod
     def _grounding_context_instruction(summaries: list[dict[str, Any]]) -> str | None:
         """将已持久化的白名单商品依据带入续轮，不透传上游原始响应。"""
@@ -827,6 +846,7 @@ class AgentRuntime:
             confirmed_user_messages = [
                 x.content for x in merged_history.messages if x.role == "user"
             ] + [content[:2000]]
+            pending_user_messages = [content[:2000]]
             price_intent = PriceIntentDetector.detect(content)
             required_product_tool = required_product_tool_for_message(content)
             intent_details = {"product_intent": bool(required_product_tool or linked_item), "requested_capability": required_product_tool, "ambiguous_model": bool(re.search(r"(?i)(?:^|\s)(?:v\d+|pro|\d{2,3})(?:\s|$)", content.strip())), "price_intent": bool(price_intent), "quote_required": bool(price_intent), "next_action": required_product_tool or "generate_answer"}
@@ -978,6 +998,7 @@ class AgentRuntime:
                 content = "\n".join(part for part in (content, extra) if part)[:4000]
                 messages.append({"role": "user", "content": extra})
                 confirmed_user_messages.append(extra)
+                pending_user_messages.append(extra)
                 price_intent = PriceIntentDetector.detect(content)
                 required_product_tool = required_product_tool_for_message(content)
                 intent_details = {
@@ -1243,9 +1264,10 @@ class AgentRuntime:
                     validation_timer = time.perf_counter()
                     await self._event_writer.emit("output_validation_started", phase=validation_phase, status="running", summary={"attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "candidate_answer": safe_candidate, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id}, started_at=utc_now())
                     try:
-                        text = validate_final_chat_reply(
+                        validation_report = evaluate_final_chat_reply(
                             message.get("content"),
                             confirmed_user_messages=confirmed_user_messages,
+                            policy_question_messages=pending_user_messages,
                             grounded_context_texts=(
                                 [str(linked_item.get("title") or "")]
                                 if linked_item
@@ -1259,6 +1281,8 @@ class AgentRuntime:
                             public_sales_policy=public_sales,
                             safety_rules=safety_rules,
                         )
+                        validation_report.raise_for_blocking()
+                        text = validation_report.text
                     except ChatReplyValidationError as exc:
                         correction_products = []
                         for summary in current_tool_summaries:
@@ -1281,65 +1305,26 @@ class AgentRuntime:
                             if correction_products
                             else ""
                         )
-                        correction_focus = {
-                            "CHAT_REPLY_INTERNAL_CONTENT": (
-                                "不要出现商品 ID、英文技术字段名、工具、接口、系统或实现，也不要解释哪些价格、成本、原始数据或内部字段没有提供；"
-                                "只陈述安全结果中非空的商品名称、型号或 SKU、分类、规格和库存状态。"
-                            ),
-                            "CHAT_REPLY_UNGROUNDED_ENTITY": (
-                                "所有英文品牌、系列、型号、SKU 和规格片段必须逐字来自买家当前消息或本轮安全工具结果；不要补充历史分类中的其他品牌。"
-                            ),
-                            "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": (
-                                "删除手感、打法、旋转、力量、控球、适用人群和推荐理由等推断；只比较可逐字核对的字段。"
-                                "若库存与规格事实已经回答买家，不再追问拍面、重量或适用性偏好。"
-                            ),
-                            "CHAT_REPLY_MISSING_POLICY_FACT": (
-                                "逐项回答买家明确询问的运费、发货、售后或退货政策，且只能逐字使用当前公开销售策略。"
-                            ),
-                            "CHAT_REPLY_UNREQUESTED_PRICE": (
-                                "买家本轮没有询问价格，删除历史报价和任何金额，只回答本轮问题。"
-                            ),
-                            "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": (
-                                "当前安全结果没有 in_stock 依据时，不得说有货、现货或在售；"
-                                "零条结果也不证明商品不存在、未上架或缺货，只能说本次按买家提供的信息暂未查到，并请其补充关键资料。"
-                            ),
-                            "CHAT_REPLY_UNSAFE_PROMISE": (
-                                "只说明相关政策或时效尚未确认，需要人工核实；不得承诺未来通知、联系、主动沟通、发货或售后结果。"
-                            ),
-                            "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": (
-                                "只能逐字复述当前公开销售策略已确认的包邮、运费、发货、售后或退货政策；"
-                                "未包含的承诺必须删除或明确说明需要确认。"
-                            ),
-                        }.get(exc.code, "按服务端错误码删除不受支持的声明，只保留有证据的公开事实。")
+                        failed_report = ValidationReport(text=safe_candidate, results=exc.results)
+                        extra_correction_context = correction_fact_scope
                         if reviewed_price_policy and price_intent:
-                            correction_focus += (
+                            extra_correction_context += (
                                 "本轮已命中人工审核的议价策略：直接说明当前价格暂不支持直接降低；"
-                                "不得说无法给出或无法提供金额，也不得承诺联系卖家。"
+                                "不得承诺联系卖家，不得引入未经 Quote 批准的金额。"
                             )
-                        public_correction = (
-                            "上一条候选回复未通过安全输出校验。只输出自然中文纯文本；"
-                            "库存数量和单位只能逐字使用本轮商品工具返回的事实；未经有效 Quote 确认不得输出具体金额；"
-                            "发货只按已注入公开策略回答，不得提及内部字段或实现说明。"
-                            "不得从商品名称、100L 等型号片段推断轻量版、轻量款、操控、手感、"
-                            "拍面、重量、配色属性、适用人群或推荐理由；没有规格字段就明确说规格需要确认。"
-                            + correction_fact_scope
-                            + correction_focus
-                            + "不得调用工具。"
+                        public_correction = compile_correction_prompt(
+                            failed_report,
+                            candidate_reply=safe_candidate,
+                            safe_context=extra_correction_context,
                         )
-                        validation_checks = self._validation_checks(
-                            code=exc.code,
-                            evidence=exc.evidence,
-                            grounded_product_ids=known_product_ids,
-                            price_intent=price_intent,
-                            quote_present=quote_present,
-                        )
+                        validation_checks = self._validation_check_results(exc.results)
                         await self._event_writer.emit(
                             "output_validation_failed", phase=validation_phase, status="failed",
-                            summary={"validation": "failed", "attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "validation_code": exc.code, "candidate_answer": safe_candidate, "validation_rules": validation_checks, "validation_checks": validation_checks, "failure_fragment": exc.evidence, "failure_evidence": exc.check_object, "allow_correction": correction_count < max_corrections, "correction_reason": exc.code, "correction_instruction": public_correction if correction_count < max_corrections else None, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id},
+                            summary={"validation": "failed", "attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "validation_code": exc.code, "validation_codes": sorted({item.error_code for item in exc.results if item.blocking and item.error_code}), "candidate_answer": safe_candidate, "validation_rules": validation_checks, "validation_checks": validation_checks, "failure_fragment": exc.evidence, "failure_evidence": exc.check_object, "allow_correction": correction_count < max_corrections and public_correction is not None, "correction_reason": "multiple_validation_failures" if len(failed_report.blocking_results) > 1 else exc.code, "correction_instruction": public_correction if correction_count < max_corrections else None, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id},
                             latency_ms=round((time.perf_counter() - validation_timer) * 1000),
                             error_code="output_validation_failed",
                         )
-                        if correction_count >= max_corrections:
+                        if correction_count >= max_corrections or public_correction is None:
                             quote_summary = next(
                                 (
                                     item
@@ -1392,9 +1377,10 @@ class AgentRuntime:
                                 started_at=utc_now(),
                             )
                             try:
-                                text = validate_final_chat_reply(
+                                validation_report = evaluate_final_chat_reply(
                                     fallback,
                                     confirmed_user_messages=confirmed_user_messages,
+                                    policy_question_messages=pending_user_messages,
                                     grounded_context_texts=(
                                         [str(linked_item.get("title") or "")]
                                         if linked_item
@@ -1408,14 +1394,10 @@ class AgentRuntime:
                                     public_sales_policy=public_sales,
                                     safety_rules=safety_rules,
                                 )
+                                validation_report.raise_for_blocking()
+                                text = validation_report.text
                             except ChatReplyValidationError as fallback_exc:
-                                fallback_checks = self._validation_checks(
-                                    code=fallback_exc.code,
-                                    evidence=fallback_exc.evidence,
-                                    grounded_product_ids=known_product_ids,
-                                    price_intent=price_intent,
-                                    quote_present=quote_present,
-                                )
+                                fallback_checks = self._validation_check_results(fallback_exc.results)
                                 await self._event_writer.emit(
                                     "output_validation_failed",
                                     phase=validation_phase,
@@ -1445,17 +1427,7 @@ class AgentRuntime:
                             previous_candidate = safe_candidate
                             last_validation_code = exc.code
                             correction_instruction = public_correction
-                            messages.append({"role": "system", "content": (
-                                "上一条候选回复未通过安全输出校验。请重新只输出自然中文纯文本："
-                                "不得承诺实时库存、一定有货或保证有货；可以逐字复述本轮商品工具确认的库存数量和单位；"
-                                "不得输出未由报价工具产生的价格，发货只按已注入公开策略回答；不得提及商品 ID、内部字段或实现说明；"
-                                "不得从名称、重量、线床或规格推断手感、旋转、力量、控球、适用人群或推荐理由；"
-                                "查询结果有上限时不得声称只有这些商品；可用性和发货均需人工确认；最多展示 3 个已验证商品，每个商品最多两行。"
-                                + (f"必须删除不受支持的片段“{exc.evidence}”。" if exc.evidence else "")
-                                + correction_fact_scope
-                                + correction_focus
-                                + "不得调用工具。"
-                            )})
+                            messages.append({"role": "system", "content": public_correction})
                             continue
                     try:
                         reply_group = normalize_reply_group(text, source_run_id=run.id, safety_rules=safety_rules)
@@ -1499,9 +1471,10 @@ class AgentRuntime:
                             await self._event_writer.emit("output_validation_failed", phase=validation_phase, status="failed", summary={"validation":"failed","validation_code":"CHAT_REPLY_GROUP_INVALID","failure_fragment":str(exc),"validation_rules":self._validation_checks(code="CHAT_REPLY_GROUP_INVALID", evidence=str(exc), grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present),"safety_policy_version":run.safety_policy_version}, error_code="output_validation_failed")
                             break
                         try:
-                            text = validate_final_chat_reply(
+                            validation_report = evaluate_final_chat_reply(
                                 fallback,
                                 confirmed_user_messages=confirmed_user_messages,
+                                policy_question_messages=pending_user_messages,
                                 grounded_context_texts=([str(linked_item.get("title") or "")] if linked_item else []),
                                 tool_summaries=current_tool_summaries,
                                 grounded_tool_summaries=grounded_tool_summaries,
@@ -1511,6 +1484,8 @@ class AgentRuntime:
                                 public_sales_policy=public_sales,
                                 safety_rules=safety_rules,
                             )
+                            validation_report.raise_for_blocking()
+                            text = validation_report.text
                             reply_group = normalize_reply_group(text, source_run_id=run.id, safety_rules=safety_rules)
                             text = reply_group.canonical_text
                         except (ChatReplyValidationError, ReplyGroupError):
@@ -1525,7 +1500,7 @@ class AgentRuntime:
                             run.pricing_policy_version = quote_row.policy_version
                             run.pricing_source_version = quote_row.product_source_version
                     run.status="generated" if debug else "draft_pending";run.final_reply=text
-                    validation_checks = self._validation_checks(code=None, evidence=None, grounded_product_ids=known_product_ids, price_intent=price_intent, quote_present=quote_present)
+                    validation_checks = self._validation_check_results(validation_report.results)
                     await self._event_writer.emit("output_validation_completed", phase=validation_phase, status="success", summary={"validation": "passed", "attempt": validation_attempt, "operation_index": validation_attempt, "operation_kind": validation_operation, "candidate_answer": self._safe_assistant_observation(text), "validation_rules": validation_checks, "validation_checks": validation_checks, "grounded_product_ids": sorted(known_product_ids), "parent_span_id": environment_span_id}, latency_ms=round((time.perf_counter() - validation_timer) * 1000))
                     await self._event_writer.emit("output_price_validation", phase="pricing", status="success", summary={"validation": "passed"})
                     ready_at = utc_now()

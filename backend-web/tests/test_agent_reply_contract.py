@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
 from common.agent.policies import normalize_reply_group
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
@@ -499,6 +499,67 @@ def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
             tool_summaries=[],
             public_sales_policy=policy,
         )
+
+
+def test_checker_pipeline_collects_multiple_failures_and_compiles_exact_policy_repair():
+    policy = {"policy_text": {
+        "shipping_policy": "运费由买家承担",
+        "fixed_shipping_fee": "固定运费12元",
+        "dispatch_policy": "24小时内发货",
+        "return_policy": "仅质量问题支持退货",
+    }}
+    candidate = "## 发货说明\n24小时内发货？还要确认吗？"
+    report = evaluate_final_chat_reply(
+        candidate,
+        confirmed_user_messages=["运费、发货和退货政策是什么？"],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    )
+    codes = {item.error_code for item in report.blocking_results}
+    assert {"CHAT_REPLY_MARKDOWN", "CHAT_REPLY_TOO_MANY_QUESTIONS", "CHAT_REPLY_MISSING_POLICY_FACT"} <= codes
+    missing = {
+        fragment
+        for item in report.blocking_results
+        for fragment in item.missing_fragments
+    }
+    assert missing == {"运费由买家承担，固定运费12元", "仅质量问题支持退货"}
+    prompt = compile_correction_prompt(report, candidate_reply=candidate)
+    assert prompt is not None
+    assert "必须逐字包含：运费由买家承担，固定运费12元；仅质量问题支持退货" in prompt
+    assert "CHAT_REPLY_MISSING_POLICY_FACT" not in prompt
+
+
+def test_policy_requirements_only_use_pending_buyer_turn_not_old_history():
+    policy = {"policy_text": {"return_policy": "仅质量问题支持退货"}}
+    report = evaluate_final_chat_reply(
+        "这款的规格还需要进一步确认。",
+        confirmed_user_messages=["可以退货吗？", "这款什么规格？"],
+        policy_question_messages=["这款什么规格？"],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    )
+    assert all(item.error_code != "CHAT_REPLY_MISSING_POLICY_FACT" for item in report.results)
+
+
+def test_protected_keyword_reason_is_redacted_from_correction_prompt():
+    report = evaluate_final_chat_reply(
+        "authorization: secret-value",
+        confirmed_user_messages=["你们怎么处理？"],
+        tool_summaries=[],
+    )
+    assert any(item.evidence_visibility == "redacted" for item in report.blocking_results)
+    prompt = compile_correction_prompt(report, candidate_reply="authorization: secret-value")
+    assert prompt is not None
+    assert "secret-value" not in prompt
+    assert "authorization:" not in prompt
+
+
+def test_warning_segment_length_does_not_block_reply():
+    reply = "短句"
+    report = evaluate_final_chat_reply(reply, confirmed_user_messages=["在吗？"], tool_summaries=[])
+    assert not report.blocking_results
+    assert any(item.rule_code == "reply_segment_length" and item.status == "WARN" for item in report.results)
+    assert validate_final_chat_reply(reply, confirmed_user_messages=["在吗？"], tool_summaries=[]) == reply
 
 
 def test_public_fixed_shipping_amount_does_not_grant_product_price_permission():

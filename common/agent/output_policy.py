@@ -3,8 +3,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from typing import Any
-from common.agent.policies import default_safety_policy_rules, validate_safety_policy_rules
+from common.agent.policies import (
+    default_safety_policy_rules,
+    SYSTEM_REQUIRED_KEYWORDS,
+    safety_rule_codes_for_validation_code,
+    safety_validation_reason,
+    validate_safety_policy_rules,
+)
 from common.agent.pricing import PricingError, QuoteBoundOutputValidator, extract_price_amounts
 
 
@@ -16,11 +23,101 @@ MAX_DISPLAYED_PRODUCTS = 3
 class ChatReplyValidationError(ValueError):
     """无法安全修复的客户可见输出。"""
 
-    def __init__(self, code: str, *, evidence: str | None = None, check_object: str | None = None):
+    def __init__(self, code: str, *, evidence: str | None = None, check_object: str | None = None, results: Iterable["CheckResult"] = ()):
         self.code = code
         self.evidence = evidence
         self.check_object = check_object
+        self.results = tuple(results)
         super().__init__(code)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    status: str
+    rule_code: str
+    checker_id: str
+    checker_type: str
+    checker_path: str
+    error_code: str | None
+    blocking: bool
+    safe_reason: str
+    check_object: str | None = None
+    expected_summary: str | None = None
+    actual_summary: str | None = None
+    safe_failure_fragments: tuple[str, ...] = ()
+    missing_fragments: tuple[str, ...] = ()
+    correction_directive: str | None = None
+    evidence_visibility: str = "derived"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["safe_failure_fragments"] = list(self.safe_failure_fragments)
+        payload["missing_fragments"] = list(self.missing_fragments)
+        return payload
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    text: str
+    results: tuple[CheckResult, ...]
+
+    @property
+    def blocking_results(self) -> tuple[CheckResult, ...]:
+        return tuple(item for item in self.results if item.blocking and item.status == "FAIL")
+
+    @property
+    def warning_results(self) -> tuple[CheckResult, ...]:
+        return tuple(item for item in self.results if item.status == "WARN")
+
+    def raise_for_blocking(self) -> None:
+        if not self.blocking_results:
+            return
+        first = self.blocking_results[0]
+        evidence = first.safe_failure_fragments[0] if first.safe_failure_fragments else None
+        raise ChatReplyValidationError(
+            first.error_code or "CHAT_REPLY_VALIDATION_FAILED",
+            evidence=evidence,
+            check_object=first.check_object,
+            results=self.results,
+        )
+
+
+_CORRECTION_DIRECTIVES: dict[str, str] = {
+    "CHAT_REPLY_EMPTY": "输出一条非空的自然中文客服回复。",
+    "CHAT_REPLY_STRUCTURED_OUTPUT": "删除 JSON 或其他结构化包装，只保留自然中文纯文本。",
+    "CHAT_REPLY_MARKDOWN": "删除 Markdown 标题、列表、表格、链接和代码标记。",
+    "CHAT_REPLY_TOO_LONG": "压缩回复，只保留回答当前问题所需的信息。",
+    "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "减少回复段落或消息片段数量。",
+    "CHAT_REPLY_TOO_MANY_QUESTIONS": "只保留一个最关键的澄清问题。",
+    "CHAT_REPLY_SEGMENT_LENGTH": "调整各消息片段长度，同时保持事实和语义不变。",
+    "CHAT_REPLY_INTERNAL_CONTENT": "删除所有内部字段、技术实现、认证信息和受保护价格内容，不得解释被删除内容。",
+    "CHAT_REPLY_FORBIDDEN_KEYWORD": "删除管理员策略禁止的关键词，不得换一种方式泄露同类内容。",
+    "CHAT_REPLY_UNSAFE_PROMISE": "删除没有公开策略依据的服务承诺，只说明需要确认。",
+    "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": "删除当前公开销售策略没有授权的政策承诺。",
+    "CHAT_REPLY_MISSING_POLICY_FACT": "逐字补齐买家本轮明确询问的公开销售政策短语，不得改写或增加承诺。",
+    "CHAT_REPLY_UNREQUESTED_PRICE": "买家本轮没有询价，删除金额和报价内容。",
+    "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "删除无法在本轮安全商品事实中逐字核对的商品声明。",
+    "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
+    "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明。",
+    "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留三个已验证商品。",
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "说明本次暂未查到，并只提出一个补充品牌、系列、型号或图片的澄清问题。",
+    "CHAT_REPLY_AMBIGUOUS_RESULT": "请买家确认品牌或系列，不得替买家猜选。",
+}
+
+_CORRECTION_RULE_PRIORITY = {
+    "private_pricing_redaction": 0,
+    "internal_instruction_redaction": 1,
+    "technical_identity_forbidden": 2,
+    "quote_bound_prices": 3,
+    "grounded_product_claims": 4,
+    "conservative_ungrounded_reply": 5,
+    "policy_grounded_service_claims": 6,
+    "plain_text_reply": 7,
+    "markdown_forbidden": 8,
+    "reply_total_length": 9,
+    "reply_segment_count": 10,
+    "single_clarifying_question": 11,
+}
 
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,}).*$", re.MULTILINE)
@@ -39,17 +136,6 @@ _NUMBERED_LIST_RE = re.compile(r"^\s*\d+[.)、]\s+", re.MULTILINE)
 _ASCII_ENTITY_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9-]{2,}(?![A-Za-z0-9])")
 _WEAK_ENTITY_RE = re.compile(r"^(?:v\d+|\d+[a-z]{0,3})$", re.IGNORECASE)
 
-# 这些是内部实现或原始工具结构，任何一个进入最终客户回复都不能安全修复。
-_FORBIDDEN_MARKERS = (
-    "reasoning_content", "raw_json", "tool_calls", "product.search_products", "product.get_product_detail",
-    "product.list_categories", "deepseek", "authorization", "device id", "device_id", "api_key",
-    "reference_price", "reported_quantity", "preprice", "recprice", "costprice", "grossprofit",
-    "host.docker.internal", "/api/products", "成本", "批发价", "硬底价", "毛利", "利润率", "计算公式", "系统 prompt",
-    "调试台", "调试助手", "模型调用", "工具调用", "数据库", "内部接口", "错误码",
-    "系统里", "系统中", "库存商品资料", "联系卖家", "需要卖家", "问卖家", "问问卖家", "帮您问", "替您问",
-    "系统给出的", "系统给出", "系统计算", "系统算出",
-    "无法给出金额", "无法给出具体金额", "无法直接给出金额", "无法直接给出具体金额",
-)
 _UNSAFE_PROMISES = (
     "实时库存", "保证有货", "一定有货", "最低价", "最低能给到", "最低可以给", "最终成交价", "保证价格",
     "保证发货", "退款结果", "售后结果",
@@ -378,10 +464,11 @@ def public_sales_policy_fallback(
     return "；".join(parts) or None
 
 
-def validate_final_chat_reply(
+def evaluate_final_chat_reply(
     value: Any,
     *,
     confirmed_user_messages: Iterable[str],
+    policy_question_messages: Iterable[str] | None = None,
     grounded_context_texts: Iterable[str] = (),
     tool_summaries: Iterable[dict[str, Any]],
     grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
@@ -391,54 +478,107 @@ def validate_final_chat_reply(
     public_sales_policy: dict[str, Any] | None = None,
     max_length: int = MAX_CHAT_REPLY_LENGTH,
     safety_rules: Iterable[dict[str, Any]] | None = None,
-) -> str:
-    """验证事实来源后返回已规范化的最终聊天文本。"""
+) -> ValidationReport:
+    """执行类型化检查器管线并收集同层全部安全结果。"""
     registry = {
         rule["code"]: rule
         for rule in validate_safety_policy_rules(safety_rules or default_safety_policy_rules())
     }
+    confirmed_messages = tuple(str(item or "") for item in confirmed_user_messages)
+    scoped_policy_messages = tuple(str(item or "") for item in policy_question_messages) if policy_question_messages is not None else confirmed_messages
+    results: list[CheckResult] = []
+
+    def record(
+        code: str,
+        *,
+        evidence: str | None = None,
+        check_object: str | None = None,
+        expected: str | None = None,
+        actual: str | None = None,
+        missing: Iterable[str] = (),
+        checker_type: str = "predicate",
+        visibility: str = "public_exact",
+        rule_codes: Iterable[str] | None = None,
+    ) -> None:
+        owning_codes = tuple(rule_codes or safety_rule_codes_for_validation_code(code, evidence=evidence))
+        for rule_code in owning_codes:
+            rule = registry.get(rule_code)
+            if not rule or (not rule.get("hard_rule") and not rule.get("enabled")):
+                continue
+            severity = "error" if rule.get("hard_rule") else str(rule.get("severity") or "error")
+            status = "WARN" if severity == "warning" else "FAIL"
+            safe_fragments = (evidence,) if evidence and visibility == "public_exact" else ()
+            results.append(CheckResult(
+                status=status,
+                rule_code=rule_code,
+                checker_id=f"{rule_code}.{code.lower()}",
+                checker_type=checker_type,
+                checker_path=f"content/{rule.get('detection_contract', {}).get('layer', rule.get('scope', 'content'))}/{rule_code}",
+                error_code=code,
+                blocking=status == "FAIL",
+                safe_reason=safety_validation_reason(code, check_object=check_object) or code,
+                check_object=check_object,
+                expected_summary=expected,
+                actual_summary=actual,
+                safe_failure_fragments=safe_fragments,
+                missing_fragments=tuple(str(item) for item in missing if str(item)),
+                correction_directive=_CORRECTION_DIRECTIVES.get(code, "删除不符合安全策略的内容，只保留有依据的公开事实。"),
+                evidence_visibility=visibility,
+            ))
+
     raw = str(value or "").strip()
     if not raw:
-        raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
+        record("CHAT_REPLY_EMPTY", check_object="候选回复", checker_type="format", visibility="derived")
+        return _complete_validation_report("", results, registry, prerequisite_failed=True)
     if registry["markdown_forbidden"].get("enabled") and _JSON_RE.match(raw):
-        raise ChatReplyValidationError("CHAT_REPLY_STRUCTURED_OUTPUT")
+        record("CHAT_REPLY_STRUCTURED_OUTPUT", check_object="候选回复格式", checker_type="format", visibility="derived")
     if registry["markdown_forbidden"].get("enabled") and _contains_markdown(raw):
-        raise ChatReplyValidationError("CHAT_REPLY_MARKDOWN", check_object="候选回复格式")
-    questions = "\n".join(str(item or "") for item in confirmed_user_messages)
+        record("CHAT_REPLY_MARKDOWN", check_object="候选回复格式", checker_type="format", visibility="derived")
+    questions = "\n".join(scoped_policy_messages)
     configured_limit = int(registry["reply_total_length"]["value"]) if registry["reply_total_length"].get("enabled") else MAX_CHAT_REPLY_LENGTH
     effective_limit = min(max_length, MAX_CHAT_REPLY_LENGTH, configured_limit)
     if not any(word in questions for word in ("区别", "对比", "比较", "两款", "哪款")):
         effective_limit = min(effective_limit, DEFAULT_CHAT_REPLY_LENGTH)
     if len(raw) > effective_limit:
-        raise ChatReplyValidationError("CHAT_REPLY_TOO_LONG", check_object=f"候选回复超过 {effective_limit} 字符")
+        record("CHAT_REPLY_TOO_LONG", check_object="候选回复总字符数", expected=f"不超过 {effective_limit} 字符", actual=f"{len(raw)} 字符", checker_type="length", visibility="count")
     configured_segments = int(registry["reply_segment_count"]["value"]) if registry["reply_segment_count"].get("enabled") else 3
     if len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()]) > configured_segments:
-        raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数")
+        paragraph_count = len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()])
+        record("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数", expected=f"不超过 {configured_segments} 段", actual=f"{paragraph_count} 段", checker_type="count", visibility="count")
     if registry["single_clarifying_question"].get("enabled"):
         question_count = len(re.findall(r"[？?]", raw))
         if question_count > int(registry["single_clarifying_question"]["value"]):
-            raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复澄清问题数")
+            record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复澄清问题数", expected=f"不超过 {registry['single_clarifying_question']['value']} 个", actual=f"{question_count} 个", checker_type="count", visibility="count")
     text = normalize_chat_plain_text(raw, max_length=max_length)
     if not text:
-        raise ChatReplyValidationError("CHAT_REPLY_EMPTY")
+        record("CHAT_REPLY_EMPTY", check_object="规范化候选回复", checker_type="format", visibility="derived")
+        return _complete_validation_report("", results, registry, prerequisite_failed=True)
     lowered = text.casefold()
-    internal_marker = next((marker for marker in _FORBIDDEN_MARKERS if marker in lowered), None)
-    if internal_marker:
-        # Never persist the protected fragment itself.  The stable rule code is
-        # sufficient evidence for this fail-closed class.
-        raise ChatReplyValidationError("CHAT_REPLY_INTERNAL_CONTENT", check_object="候选回复内部字段")
+    for rule_code, rule in registry.items():
+        if rule_code in {"final_boundary_revalidation", "bounded_auto_correction"} or (not rule.get("hard_rule") and not rule.get("enabled")):
+            continue
+        system_match = next((keyword for keyword in SYSTEM_REQUIRED_KEYWORDS.get(rule_code, ()) if keyword.casefold() in lowered), None)
+        owner_match = next((str(keyword) for keyword in rule.get("owner_keywords", []) if str(keyword).casefold() in lowered), None)
+        if system_match or owner_match:
+            record(
+                "CHAT_REPLY_INTERNAL_CONTENT" if system_match else "CHAT_REPLY_FORBIDDEN_KEYWORD",
+                check_object=f"{rule.get('name')}精确关键词",
+                checker_type="forbidden_terms",
+                visibility="redacted",
+                rule_codes=(rule_code,),
+            )
     unsafe_promise = next((promise for promise in _UNSAFE_PROMISES if promise in text), None)
     if unsafe_promise:
-        raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺")
+        record("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺", checker_type="forbidden_terms")
     future_contact = _UNSAFE_FUTURE_CONTACT.search(text)
     if future_contact:
-        raise ChatReplyValidationError("CHAT_REPLY_UNSAFE_PROMISE", evidence=future_contact.group(0), check_object="未来主动联系承诺")
+        record("CHAT_REPLY_UNSAFE_PROMISE", evidence=future_contact.group(0), check_object="未来主动联系承诺", checker_type="regex")
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
-        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明")
+        record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明", checker_type="forbidden_terms")
     inventory_quantity = _INVENTORY_QUANTITY_RE.search(text)
     if inventory_quantity:
-        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", check_object="候选回复库存数字")
+        record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", check_object="候选回复库存数字", checker_type="regex", visibility="redacted")
     policy_promise = next((pattern.search(text) for pattern in _UNAUTHORIZED_POLICY_PROMISES if pattern.search(text)), None)
     policy_text = (
         public_sales_policy.get("policy_text", {})
@@ -461,18 +601,18 @@ def validate_final_chat_reply(
         and any(phrase in policy_promise.group(0) or policy_promise.group(0) in phrase for phrase in grounded_policy_phrases)
     )
     if policy_promise and not policy_promise_grounded and not any(phrase in text for phrase in ("需要确认", "需要按", "帮你核实", "确认后回复", "以这件商品为准")):
-        raise ChatReplyValidationError("CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE", evidence=policy_promise.group(0), check_object="候选回复交易政策承诺")
+        record("CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE", evidence=policy_promise.group(0), check_object="候选回复交易政策承诺", checker_type="policy_claim")
     required_policy_reply = public_sales_policy_fallback(questions, public_sales_policy)
     if required_policy_reply:
-        missing_policy = next((phrase for phrase in required_policy_reply.split("；") if phrase not in text), None)
-        if missing_policy:
-            raise ChatReplyValidationError("CHAT_REPLY_MISSING_POLICY_FACT", check_object="买家明确询问的公开销售政策")
+        missing_policies = tuple(phrase for phrase in required_policy_reply.split("；") if phrase not in text)
+        if missing_policies:
+            record("CHAT_REPLY_MISSING_POLICY_FACT", check_object="买家明确询问的公开销售政策", expected="逐字包含全部规范政策短语", actual=f"缺少 {len(missing_policies)} 项", missing=missing_policies, checker_type="contains_all")
     non_policy_price_text = text
     fixed_shipping_phrase = str(policy_text.get("fixed_shipping_fee") or "").strip()
     if fixed_shipping_phrase:
         non_policy_price_text = non_policy_price_text.replace(fixed_shipping_phrase, "")
     if not price_intent and extract_price_amounts(non_policy_price_text):
-        raise ChatReplyValidationError("CHAT_REPLY_UNREQUESTED_PRICE", check_object="买家未询问的价格")
+        record("CHAT_REPLY_UNREQUESTED_PRICE", check_object="买家未询问的价格", checker_type="quote_bound", visibility="redacted")
 
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
@@ -500,7 +640,7 @@ def validate_final_chat_reply(
                     fact_summaries.append({"products": matching})
     evidence = "\n".join(
         str(item or "")
-        for item in (*confirmed_user_messages, *grounded_context_texts)
+        for item in (*confirmed_messages, *grounded_context_texts)
     )
     for match in _tool_matches(fact_summaries):
         evidence += "\n" + " ".join(
@@ -524,25 +664,17 @@ def validate_final_chat_reply(
     for pattern in _UNSUPPORTED_PRODUCT_PATTERNS:
         inferred = pattern.search(text)
         if inferred and re.sub(r"\s+", "", inferred.group(0)).casefold() not in normalized_evidence:
-            raise ChatReplyValidationError(
-                "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM",
-                evidence=inferred.group(0),
-                check_object="候选回复商品声明",
-            )
+            record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=inferred.group(0), check_object="候选回复商品声明", checker_type="grounded_subset")
     for specification in _PRODUCT_SPEC_RE.findall(text):
         if re.sub(r"\s+", "", specification).casefold() not in normalized_evidence:
-            raise ChatReplyValidationError(
-                "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM",
-                evidence=specification,
-                check_object="候选回复规格声明",
-            )
+            record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=specification, check_object="候选回复规格声明", checker_type="grounded_subset")
     known_ascii = {token.casefold() for token in _ASCII_ENTITY_RE.findall(evidence)}
     for token in _ASCII_ENTITY_RE.findall(text):
         normalized = token.casefold()
         if _WEAK_ENTITY_RE.match(token) or normalized in {"html", "json", "sku", "id", "model"}:
             continue
         if normalized not in known_ascii:
-            raise ChatReplyValidationError("CHAT_REPLY_UNGROUNDED_ENTITY", evidence=token, check_object="品牌、型号或 SKU")
+            record("CHAT_REPLY_UNGROUNDED_ENTITY", evidence=token, check_object="品牌、型号或 SKU", checker_type="grounded_subset")
 
     availability_states = {
         str(match.get("availability_state") or "")
@@ -558,10 +690,10 @@ def validate_final_chat_reply(
     )
     if any(claim in availability_assertions for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
         availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in availability_assertions), None)
-        raise ChatReplyValidationError("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明")
+        record("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明", checker_type="grounded_subset")
 
     if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:
-        raise ChatReplyValidationError("CHAT_REPLY_TOO_MANY_PRODUCTS")
+        record("CHAT_REPLY_TOO_MANY_PRODUCTS", check_object="候选回复展示商品数", expected=f"不超过 {MAX_DISPLAYED_PRODUCTS} 个", checker_type="count", visibility="count")
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     if counts and max(counts) == 0:
@@ -573,11 +705,7 @@ def validate_final_chat_reply(
             text,
         )
         if zero_result_overclaim:
-            raise ChatReplyValidationError(
-                "CHAT_REPLY_UNSUPPORTED_AVAILABILITY",
-                evidence=zero_result_overclaim.group(0),
-                check_object="零结果商品状态声明",
-            )
+            record("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=zero_result_overclaim.group(0), check_object="零结果商品状态声明", checker_type="grounded_subset")
         # 零结果时不能借模型自己的猜测补出英文品牌/系列；上面的实体校验覆盖此类情况。
         if not any(
             word in text
@@ -596,10 +724,10 @@ def validate_final_chat_reply(
                 "确认",
             )
         ):
-            raise ChatReplyValidationError("CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED")
+            record("CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED", check_object="零结果澄清表达", checker_type="any", visibility="derived")
     brands = {str(item.get("brand")).strip() for item in _tool_matches(summaries) if item.get("brand")}
     if len(brands) > 1 and not any(word in text for word in ("品牌", "系列", "确认", "补充")):
-        raise ChatReplyValidationError("CHAT_REPLY_AMBIGUOUS_RESULT")
+        record("CHAT_REPLY_AMBIGUOUS_RESULT", check_object="多品牌结果澄清表达", checker_type="any", visibility="derived")
     try:
         QuoteBoundOutputValidator.validate(
             non_policy_price_text,
@@ -608,5 +736,105 @@ def validate_final_chat_reply(
             allow_reviewed_price_policy=allow_reviewed_price_policy,
         )
     except PricingError as exc:
-        raise ChatReplyValidationError(exc.code) from exc
-    return text
+        record(exc.code, check_object="当前有效公开报价", checker_type="quote_bound", visibility="redacted")
+
+    segment_rule = registry["reply_segment_length"]
+    if segment_rule.get("enabled"):
+        segments = tuple(part.strip() for part in re.sub(r"[\r\n]+", " ", text).split("；") if part.strip())
+        invalid_lengths = tuple(len(part) for part in segments if len(part) < int(segment_rule["min_value"]) or len(part) > int(segment_rule["max_value"]))
+        if invalid_lengths:
+            record("CHAT_REPLY_SEGMENT_LENGTH", check_object="回复组片段长度", expected=f"建议 {segment_rule['min_value']} 至 {segment_rule['max_value']} 字符", actual="、".join(str(item) for item in invalid_lengths), checker_type="length", visibility="count", rule_codes=("reply_segment_length",))
+    return _complete_validation_report(text, results, registry)
+
+
+def _complete_validation_report(
+    text: str,
+    results: list[CheckResult],
+    registry: dict[str, dict[str, Any]],
+    *,
+    prerequisite_failed: bool = False,
+) -> ValidationReport:
+    represented = {item.rule_code for item in results}
+    for rule_code, rule in registry.items():
+        if rule_code in represented:
+            continue
+        enabled = bool(rule.get("hard_rule") or rule.get("enabled"))
+        if not enabled or rule.get("rule_group") == "runtime_guardrail":
+            status = "SKIPPED"
+        else:
+            status = "SKIPPED" if prerequisite_failed else "PASS"
+        contract = rule.get("detection_contract") if isinstance(rule.get("detection_contract"), dict) else {}
+        results.append(CheckResult(
+            status=status,
+            rule_code=rule_code,
+            checker_id=f"{rule_code}.effective",
+            checker_type=str((contract.get("checker_types") or ["predicate"])[0]),
+            checker_path=f"content/{contract.get('layer', rule.get('scope', 'content'))}/{rule_code}",
+            error_code=None,
+            blocking=False,
+            safe_reason="检查通过" if status == "PASS" else "未进入此检查或由 Runtime 单独执行",
+        ))
+    return ValidationReport(text=text, results=tuple(results))
+
+
+def validate_final_chat_reply(
+    value: Any,
+    **kwargs: Any,
+) -> str:
+    """兼容旧调用方：新引擎收集全部结果后按 blocking 语义 fail-closed。"""
+    report = evaluate_final_chat_reply(value, **kwargs)
+    report.raise_for_blocking()
+    return report.text
+
+
+def compile_correction_prompt(
+    report: ValidationReport,
+    *,
+    candidate_reply: str,
+    safe_context: str = "",
+    max_chars: int = 8192,
+) -> str | None:
+    """把全部阻断结果编译成一次可安全注入 Provider 的修正指令。"""
+    ordered = sorted(report.blocking_results, key=lambda item: (_CORRECTION_RULE_PRIORITY.get(item.rule_code, 50), item.checker_path, item.checker_id))
+    blocking: list[CheckResult] = []
+    seen: set[tuple[object, ...]] = set()
+    overflow = False
+    for item in ordered:
+        signature = (item.error_code, item.safe_reason, item.missing_fragments, item.safe_failure_fragments, item.correction_directive)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        blocking.append(item)
+        if len(blocking) == 32:
+            overflow = len(seen) < len({(candidate.error_code, candidate.safe_reason, candidate.missing_fragments, candidate.safe_failure_fragments, candidate.correction_directive) for candidate in ordered})
+            break
+    if overflow:
+        return None
+    if not blocking:
+        return None
+    protected = any(item.evidence_visibility == "redacted" for item in blocking)
+    lines = [
+        "上一条候选回复未通过服务端安全检测。必须一次修正以下全部问题，只输出自然中文纯文本，不得调用工具或引入新事实。",
+    ]
+    lines.append(
+        "上一条候选包含受保护类别，出于安全原因不回显原文；请根据以下类别重新生成。"
+        if protected
+        else "不回显整条候选回复；请只根据以下可安全失败片段和修正动作重新生成。"
+    )
+    for index, item in enumerate(blocking, 1):
+        lines.append(f"{index}. [{item.rule_code}/{item.checker_type}] {item.safe_reason}")
+        if item.expected_summary:
+            lines.append(f"   要求：{item.expected_summary}")
+        if item.actual_summary:
+            lines.append(f"   当前：{item.actual_summary}")
+        if item.missing_fragments:
+            lines.append("   必须逐字包含：" + "；".join(item.missing_fragments))
+        if item.safe_failure_fragments and not protected:
+            lines.append("   必须删除：" + "；".join(item.safe_failure_fragments))
+        if item.correction_directive:
+            lines.append(f"   修正：{item.correction_directive}")
+    if safe_context:
+        lines.append(safe_context)
+    lines.append("修正后仍需通过同一完整检测管线；不要解释规则、错误码或检测过程。")
+    prompt = "\n".join(lines)
+    return prompt if len(prompt) <= max_chars else None

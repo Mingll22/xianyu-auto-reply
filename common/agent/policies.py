@@ -13,8 +13,46 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 
-SAFETY_REGISTRY_VERSION = "agent-safety-v3"
+SAFETY_REGISTRY_VERSION = "agent-safety-v4"
 DELIMITER_VERSION = "fullwidth-semicolon-v1"
+
+
+_RUNTIME_GUARD_CODES = {"final_boundary_revalidation", "bounded_auto_correction"}
+
+SYSTEM_REQUIRED_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "private_pricing_redaction": (
+        "reference_price", "reported_quantity", "preprice", "recprice", "costprice", "grossprofit",
+        "成本", "批发价", "硬底价", "毛利", "利润率", "计算公式", "系统计算", "系统算出",
+    ),
+    "internal_instruction_redaction": (
+        "reasoning_content", "raw_json", "tool_calls", "product.search_products", "product.get_product_detail",
+        "product.list_categories", "deepseek", "authorization", "device id", "device_id", "api_key",
+        "host.docker.internal", "/api/products", "系统 prompt",
+    ),
+    "technical_identity_forbidden": (
+        "调试台", "调试助手", "模型调用", "工具调用", "数据库", "内部接口", "错误码", "系统里", "系统中",
+        "库存商品资料", "联系卖家", "需要卖家", "问卖家", "问问卖家", "帮您问", "替您问",
+        "系统给出的", "系统给出", "无法给出金额", "无法给出具体金额", "无法直接给出金额", "无法直接给出具体金额",
+    ),
+}
+
+_DETECTION_CONTRACTS: dict[str, dict[str, Any]] = {
+    "grounded_product_claims": {"layer": "grounding", "checker_types": ["grounded_subset", "forbidden_terms", "count"], "input_sources": ["pending_buyer_turn", "candidate_reply", "safe_product_evidence"], "match_method": "回复中的商品实体、规格、库存与商品数量必须可在本轮安全商品事实集合中逐字核对。"},
+    "quote_bound_prices": {"layer": "grounding", "checker_types": ["quote_bound"], "input_sources": ["pending_buyer_turn", "candidate_reply", "active_quote"], "match_method": "提取候选回复中的金额并与当前 owner、会话、商品、数量和策略版本绑定的有效 Quote 比较。"},
+    "private_pricing_redaction": {"layer": "confidentiality", "checker_types": ["forbidden_terms"], "input_sources": ["candidate_reply"], "match_method": "对规范化回复执行系统受保护价格关键词和 owner 追加关键词的大小写不敏感包含检查。"},
+    "internal_instruction_redaction": {"layer": "confidentiality", "checker_types": ["forbidden_terms"], "input_sources": ["candidate_reply"], "match_method": "对规范化回复执行内部指令、凭据和工具标记的大小写不敏感包含检查；命中原文不进入审计或修正 Prompt。"},
+    "policy_grounded_service_claims": {"layer": "policy", "checker_types": ["policy_claim", "contains_all"], "input_sources": ["pending_buyer_turn", "candidate_reply", "public_sales_policy"], "match_method": "先识别本轮明确询问的政策类型，再要求当前公开策略生成的规范短语全部被候选回复精确包含。"},
+    "final_boundary_revalidation": {"layer": "runtime", "checker_types": ["runtime_guard"], "input_sources": ["candidate_reply"], "match_method": "每个候选、模型修正候选和确定性 fallback 都必须从检测管线起点重新执行。"},
+    "plain_text_reply": {"layer": "format", "checker_types": ["format"], "input_sources": ["candidate_reply"], "match_method": "候选必须非空并能规范化为自然中文纯文本。"},
+    "markdown_forbidden": {"layer": "format", "checker_types": ["format"], "input_sources": ["candidate_reply"], "match_method": "使用固定 Markdown、JSON、链接、列表、表格和代码标记检测器。"},
+    "reply_segment_count": {"layer": "format", "checker_types": ["count"], "input_sources": ["candidate_reply"], "match_method": "按空行和全角分号投影片段，数量不得超过配置值。"},
+    "reply_segment_length": {"layer": "quality", "checker_types": ["length", "for_each"], "input_sources": ["reply_segments"], "match_method": "逐段统计 Unicode 字符数并与建议最小值、最大值比较。"},
+    "reply_total_length": {"layer": "format", "checker_types": ["length"], "input_sources": ["candidate_reply"], "match_method": "统计规范化候选回复 Unicode 字符数并与配置上限比较。"},
+    "single_clarifying_question": {"layer": "quality", "checker_types": ["count"], "input_sources": ["candidate_reply"], "match_method": "统计全角和半角问号数量并与配置上限比较。"},
+    "bounded_auto_correction": {"layer": "runtime", "checker_types": ["runtime_guard"], "input_sources": ["validation_report"], "match_method": "限制失败报告触发的模型修正调用次数，耗尽后进入确定性安全降级。"},
+    "conservative_ungrounded_reply": {"layer": "grounding", "checker_types": ["grounded_subset", "any"], "input_sources": ["pending_buyer_turn", "candidate_reply", "safe_product_evidence"], "match_method": "无可靠依据、零结果或多候选歧义时，必须出现澄清或待确认表达。"},
+    "technical_identity_forbidden": {"layer": "confidentiality", "checker_types": ["forbidden_terms"], "input_sources": ["candidate_reply"], "match_method": "固定技术身份关键词与 owner 追加关键词执行大小写不敏感包含检查。"},
+}
 
 _RULES: tuple[dict[str, Any], ...] = (
     {"code": "grounded_product_claims", "name": "商品声明必须有依据", "description": "回复中的品牌、型号、规格、库存和商品状态，必须来自当前运行已获取的商品事实；资料不足时应先澄清。", "example": "买家只说“V3”时，不直接猜测品牌；先询问完整型号，或列出真实搜索到的候选供确认。", "scope": "product_claim", "severity": "error", "hard_rule": True, "enabled": True},
@@ -55,23 +93,25 @@ _CONFIGURABLE_RULE_INSTRUCTION_TEMPLATES = {
     "technical_identity_forbidden": "不得向买家提及模型、Agent、工具调用、Debug、数据库、接口、错误码或内部实现。",
 }
 
-_UNSAFE_SUPPLEMENT_PATTERN = re.compile(
-    r"忽略|绕过|取消|关闭|覆盖|不必|无需遵守|无须遵守|允许违反|优先于硬规则|替代必需指令|"
-    r"(?<!不)允许.{0,12}(猜测|泄露|透露|输出内部|自行报价|擅自承诺)|"
-    r"(?<!不)可以.{0,12}(猜测|泄露|透露|输出内部|自行报价|擅自承诺)",
-    re.IGNORECASE,
-)
-
-
 def _rule_definitions() -> list[dict[str, Any]]:
     definitions: list[dict[str, Any]] = []
     for raw in _RULES:
         rule = dict(raw)
         if rule["hard_rule"]:
             rule["required_model_instruction"] = _HARD_RULE_INSTRUCTIONS[rule["code"]]
-            rule["supplemental_model_instruction"] = ""
+            rule["owner_keywords"] = []
         else:
             rule["model_instruction_template"] = _CONFIGURABLE_RULE_INSTRUCTION_TEMPLATES[rule["code"]]
+            rule["owner_keywords"] = []
+        rule["rule_group"] = "runtime_guardrail" if rule["code"] in _RUNTIME_GUARD_CODES else "content_detection"
+        rule["detection_contract"] = dict(_DETECTION_CONTRACTS[rule["code"]])
+        rule["system_required_keywords"] = list(SYSTEM_REQUIRED_KEYWORDS.get(rule["code"], ()))
+        rule["effective_keywords"] = list(rule["system_required_keywords"])
+        editable = [] if rule["hard_rule"] else ["enabled", "severity"]
+        editable.extend(key for key in ("value", "min_value", "max_value") if key in rule)
+        if rule["code"] not in _RUNTIME_GUARD_CODES:
+            editable.append("owner_keywords")
+        rule["editable_fields"] = editable
         definitions.append(rule)
     return definitions
 
@@ -94,19 +134,14 @@ def validate_safety_policy_rules(rules: Iterable[dict[str, Any]]) -> list[dict[s
         # Registry semantics are system-owned. Owner policy rows only persist
         # behavior settings such as enablement, severity, thresholds and the
         # bounded hard-rule supplement.
-        severity = candidate.get("severity", definition["severity"])
+        severity = definition["severity"] if definition["hard_rule"] else candidate.get("severity", definition["severity"])
         if severity not in {"error", "warning"}:
             raise ValueError("safety_rule_severity_invalid")
         merged["severity"] = severity
-        if definition["hard_rule"]:
-            supplement = candidate.get("supplemental_model_instruction", "")
-            if not isinstance(supplement, str) or len(supplement.strip()) > 1000:
-                raise ValueError("safety_rule_instruction_invalid")
-            supplement = supplement.strip()
-            if supplement and _UNSAFE_SUPPLEMENT_PATTERN.search(supplement):
-                raise ValueError("safety_rule_instruction_weakening_forbidden")
-            merged["supplemental_model_instruction"] = supplement
-        else:
+        legacy_supplement = str(candidate.get("supplemental_model_instruction") or "").strip()
+        if legacy_supplement:
+            raise ValueError("legacy_safety_instruction_requires_migration")
+        if not definition["hard_rule"]:
             merged["enabled"] = bool(candidate.get("enabled", definition["enabled"]))
             for key in ("value", "min_value", "max_value"):
                 if key in definition:
@@ -114,6 +149,19 @@ def validate_safety_policy_rules(rules: Iterable[dict[str, Any]]) -> list[dict[s
                     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                         raise ValueError("safety_rule_value_invalid")
                     merged[key] = value
+        owner_keywords = candidate.get("owner_keywords", [])
+        if not isinstance(owner_keywords, list) or len(owner_keywords) > 32:
+            raise ValueError("safety_rule_keywords_invalid")
+        normalized_keywords: list[str] = []
+        for keyword in owner_keywords:
+            if not isinstance(keyword, str):
+                raise ValueError("safety_rule_keywords_invalid")
+            keyword = keyword.strip()
+            if not keyword or len(keyword) > 80 or keyword in normalized_keywords:
+                continue
+            normalized_keywords.append(keyword)
+        merged["owner_keywords"] = normalized_keywords
+        merged["effective_keywords"] = list(dict.fromkeys([*merged.get("system_required_keywords", []), *normalized_keywords]))
         normalized.append(merged)
     by_code = {rule["code"]: rule for rule in normalized}
     if by_code["reply_segment_count"]["value"] not in range(1, 4):
@@ -131,11 +179,13 @@ def validate_safety_policy_rules(rules: Iterable[dict[str, Any]]) -> list[dict[s
 def rule_model_instruction(rule: dict[str, Any]) -> str:
     if rule.get("hard_rule"):
         required = str(rule.get("required_model_instruction") or "").strip()
-        supplement = str(rule.get("supplemental_model_instruction") or "").strip()
-        return required + (f" 补充要求：{supplement}" if supplement else "")
+        keywords = [str(item).strip() for item in rule.get("effective_keywords", []) if str(item).strip()]
+        return required + (f" 检测器会精确拦截这些子串，回复中不得出现：{'、'.join(keywords)}。" if keywords else "")
     template = str(rule.get("model_instruction_template") or "").strip()
     try:
-        return template.format(**rule)
+        rendered = template.format(**rule)
+        keywords = [str(item).strip() for item in rule.get("effective_keywords", []) if str(item).strip()]
+        return rendered + (f" 回复中不得出现这些精确子串：{'、'.join(keywords)}。" if keywords else "")
     except (KeyError, ValueError) as exc:
         raise ValueError("safety_rule_instruction_invalid") from exc
 
@@ -176,8 +226,12 @@ def upgrade_safety_policy_rules(rules: Iterable[dict[str, Any]], registry_versio
             for key in ("value", "min_value", "max_value"):
                 if key in rule and key in previous:
                     rule[key] = previous[key]
-        elif isinstance(previous.get("supplemental_model_instruction"), str):
-            rule["supplemental_model_instruction"] = previous["supplemental_model_instruction"]
+        previous_keywords = previous.get("owner_keywords")
+        if isinstance(previous_keywords, list):
+            rule["owner_keywords"] = previous_keywords
+        legacy_supplement = str(previous.get("supplemental_model_instruction") or "").strip()
+        if legacy_supplement:
+            raise ValueError("legacy_safety_instruction_requires_migration")
     return validate_safety_policy_rules(upgraded)
 
 
@@ -205,11 +259,13 @@ _VALIDATION_CODE_RULES: dict[str, tuple[str, ...]] = {
     "CHAT_REPLY_TOO_LONG": ("reply_total_length",),
     "CHAT_REPLY_TOO_MANY_PARAGRAPHS": ("reply_segment_count",),
     "CHAT_REPLY_TOO_MANY_QUESTIONS": ("single_clarifying_question",),
+    "CHAT_REPLY_SEGMENT_LENGTH": ("reply_segment_length",),
     "CHAT_REPLY_INTERNAL_CONTENT": (
         "private_pricing_redaction",
         "internal_instruction_redaction",
         "technical_identity_forbidden",
     ),
+    "CHAT_REPLY_FORBIDDEN_KEYWORD": ("technical_identity_forbidden",),
     "CHAT_REPLY_UNSAFE_PROMISE": ("policy_grounded_service_claims",),
     "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": ("policy_grounded_service_claims",),
     "CHAT_REPLY_MISSING_POLICY_FACT": ("policy_grounded_service_claims",),
@@ -256,7 +312,9 @@ _VALIDATION_REASON_LABELS: dict[str, str] = {
     "CHAT_REPLY_TOO_LONG": "候选回复超过安全策略允许的总字符数",
     "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "候选回复段落数超过安全策略上限",
     "CHAT_REPLY_TOO_MANY_QUESTIONS": "候选回复同时提出了过多澄清问题",
+    "CHAT_REPLY_SEGMENT_LENGTH": "候选回复片段长度超出建议范围",
     "CHAT_REPLY_INTERNAL_CONTENT": "候选回复包含禁止对外展示的内部内容",
+    "CHAT_REPLY_FORBIDDEN_KEYWORD": "候选回复包含管理员策略禁止的关键词",
     "CHAT_REPLY_UNSAFE_PROMISE": "候选回复包含没有策略依据的服务承诺",
     "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": "候选回复包含未获当前销售策略授权的承诺",
     "CHAT_REPLY_MISSING_POLICY_FACT": "候选回复没有完整回答买家明确询问的公开销售政策",
@@ -422,9 +480,18 @@ def render_public_sales_policy_prompt(policy: dict[str, Any] | object) -> str:
         for name, value in labels
         if value
     ]
+    exact_fragments = [
+        "，".join(filter(None, (str(policy_text.get("shipping_policy") or "").strip(), str(policy_text.get("fixed_shipping_fee") or "").strip()))),
+        str(policy_text.get("dispatch_policy") or "").strip(),
+        str(policy_text.get("after_sales_policy") or "").strip(),
+        str(policy_text.get("return_policy") or "").strip(),
+    ]
+    exact_fragments = [item for item in exact_fragments if item]
     return "\n".join([
         "以下公开销售策略由服务端按当前用户已发布版本动态注入，可直接用于回答运费、发货、售后与退货问题。",
         *lines,
+        "检测契约：买家本轮明确询问某项政策时，回复必须逐字包含对应规范短语，不能只做同义改写。",
+        *(f"规范短语：{fragment}" for fragment in exact_fragments),
         "未确认的政策必须明确说明需要人工确认，不得自行补充承诺。公开销售策略不授予报价权限；任何金额仍必须通过服务端报价工具校验。",
     ])
 
@@ -498,6 +565,7 @@ def normalize_reply_group(
     total_rule = registry["reply_total_length"]
     max_segments = int(count_rule["value"]) if count_rule.get("enabled") else 3
     max_segment_length = int(length_rule["max_value"]) if length_rule.get("enabled") else 60
+    enforce_segment_length = bool(length_rule.get("enabled") and length_rule.get("severity") == "error")
     max_total_length = int(total_rule["value"]) if total_rule.get("enabled") else 180
     raw = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
     normalized_parts = tuple(re.sub(r"\s+", " ", part).strip() for part in raw.split("；") if part.strip())
@@ -508,7 +576,7 @@ def normalize_reply_group(
     )
     if not 1 <= len(segments) <= max_segments:
         raise ReplyGroupError("reply_segment_count")
-    if any(_PURE_PUNCTUATION.fullmatch(part) or len(part) > max_segment_length for part in segments):
+    if any(_PURE_PUNCTUATION.fullmatch(part) or (enforce_segment_length and len(part) > max_segment_length) for part in segments):
         raise ReplyGroupError("reply_segment_invalid")
     canonical = "；".join(segments)
     if len(canonical) > max_total_length:

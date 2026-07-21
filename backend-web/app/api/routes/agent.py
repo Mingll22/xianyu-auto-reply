@@ -87,7 +87,8 @@ from common.services.openapi_import import capability_field_mapping, parse_opena
 from common.services.openapi_runtime import dispatch as dispatch_openapi_tool, mapped_input_schema
 from common.schemas.product_intelligence import ProductSearchInput
 from common.schemas.pricing import PricingPolicyInput, PricingPolicyResponse
-from common.agent.pricing import validate_policy_values
+from common.agent.output_policy import compile_correction_prompt, evaluate_final_chat_reply
+from common.agent.pricing import PriceIntentDetector, validate_policy_values
 from common.agent.policies import (
     SAFETY_REGISTRY_VERSION,
     default_safety_policy_rules,
@@ -99,9 +100,10 @@ from common.agent.policies import (
     validate_safety_policy_rules,
     reconcile_safety_validation_checks,
     safety_validation_reason,
+    public_sales_policy_snapshot,
 )
 from common.models.agent_policy import AgentReplyGroup, AgentSafetyPolicy
-from common.schemas.agent_policy import PromptCompositionResponse, SafetyPolicyInput, SafetyPolicyObservabilityResponse, SafetyPolicyResponse, SafetyRuleObservabilityResponse
+from common.schemas.agent_policy import PromptCompositionResponse, SafetyPolicyInput, SafetyPolicyObservabilityResponse, SafetyPolicyResponse, SafetyPolicySimulationInput, SafetyPolicySimulationResponse, SafetyRuleObservabilityResponse
 from common.services.agent_provider_client import AgentProviderClient
 from app.services.agent_execution_steps import build_execution_steps, build_persisted_execution_steps
 
@@ -215,7 +217,7 @@ def _safety_observation_checks(event: AgentExecutionEvent) -> dict[str, tuple[di
         if not rule_code:
             continue
         check_status = str(check.get("status") or "SKIPPED").upper()
-        if check_status not in {"PASS", "FAIL"}:
+        if check_status not in {"PASS", "WARN", "FAIL"}:
             check_status = "SKIPPED"
         observations[rule_code] = (check, check_status)
     return observations
@@ -226,12 +228,13 @@ def _safety_observation_check(event: AgentExecutionEvent, rule_code: str) -> tup
 
 
 def _safety_observation_stats(counts: dict[str, int]) -> dict[str, int | float | None]:
-    evaluated = counts["PASS"] + counts["FAIL"]
-    success_rate = round(counts["PASS"] / evaluated * 100, 2) if evaluated else None
+    evaluated = counts["PASS"] + counts["WARN"] + counts["FAIL"]
+    success_rate = round((counts["PASS"] + counts["WARN"]) / evaluated * 100, 2) if evaluated else None
     return {
         "total_count": evaluated,
-        "success_count": counts["PASS"],
+        "success_count": counts["PASS"] + counts["WARN"],
         "failed_count": counts["FAIL"],
+        "warning_count": counts["WARN"],
         "success_rate": success_rate,
         "evaluated_count": evaluated,
         "pass_count": counts["PASS"],
@@ -256,7 +259,7 @@ async def get_safety_policy_observability(
     events = await _owner_validation_events(current.id, session)
     rules = default_safety_policy_rules()
     counts_by_rule = {
-        rule["code"]: {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
+        rule["code"]: {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIPPED": 0}
         for rule in rules
     }
     for event in events:
@@ -275,7 +278,7 @@ async def get_safety_rule_observability(
     rule_code: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=50),
-    status: Literal["FAIL", "PASS", "ALL"] = Query("FAIL"),
+    status: Literal["FAIL", "WARN", "PASS", "ALL"] = Query("FAIL"),
     current: User = Depends(deps.get_current_active_user),
     session: AsyncSession = Depends(deps.get_db_session),
 ) -> SafetyRuleObservabilityResponse:
@@ -284,7 +287,7 @@ async def get_safety_rule_observability(
         raise HTTPException(404, "safety_rule_not_found")
     events = await _owner_validation_events(current.id, session)
     observations: list[tuple[AgentExecutionEvent, dict, str]] = []
-    counts = {"PASS": 0, "FAIL": 0, "SKIPPED": 0}
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIPPED": 0}
     for event in events:
         observation = _safety_observation_check(event, rule_code)
         if not observation:
@@ -338,11 +341,31 @@ async def get_safety_rule_observability(
 
 @admin_settings_router.put("/safety-policy", response_model=SafetyPolicyResponse)
 async def update_safety_policy(payload: SafetyPolicyInput, current: User = Depends(deps.get_current_active_user), session: AsyncSession = Depends(deps.get_db_session)):
+    row = (await session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == current.id))).scalar_one_or_none()
+    current_version = row.version if row else 0
+    if payload.expected_version is not None and payload.expected_version != current_version:
+        raise HTTPException(409, "safety_policy_version_conflict")
     try:
-        rules = validate_safety_policy_rules(payload.rules)
+        if payload.overrides is not None:
+            rules = upgrade_safety_policy_rules(row.rules_json, row.registry_version) if row else default_safety_policy_rules()
+            by_code = {rule["code"]: dict(rule) for rule in rules}
+            seen_codes: set[str] = set()
+            for override in payload.overrides:
+                if override.rule_code in seen_codes or override.rule_code not in by_code:
+                    raise ValueError("safety_rule_registry_mismatch")
+                seen_codes.add(override.rule_code)
+                values = override.model_dump(exclude_none=True, exclude={"rule_code"})
+                illegal = set(values) - set(by_code[override.rule_code].get("editable_fields", []))
+                if illegal:
+                    raise ValueError("safety_rule_field_locked")
+                by_code[override.rule_code].update(values)
+            rules = validate_safety_policy_rules(by_code.values())
+        elif payload.rules is not None:
+            rules = validate_safety_policy_rules(payload.rules)
+        else:
+            raise ValueError("safety_policy_overrides_required")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    row = (await session.execute(select(AgentSafetyPolicy).where(AgentSafetyPolicy.platform_user_id == current.id))).scalar_one_or_none()
     digest = safety_policy_hash(rules)
     if row is None:
         row = AgentSafetyPolicy(platform_user_id=current.id, version=1, registry_version=SAFETY_REGISTRY_VERSION, policy_hash=digest, rules_json=rules)
@@ -355,6 +378,58 @@ async def update_safety_policy(payload: SafetyPolicyInput, current: User = Depen
     await session.commit()
     await session.refresh(row)
     return _safety_policy_response(current.id, row)
+
+
+@admin_settings_router.post("/safety-policy/simulate", response_model=SafetyPolicySimulationResponse)
+async def simulate_safety_policy(
+    payload: SafetyPolicySimulationInput,
+    current: User = Depends(deps.get_current_active_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> SafetyPolicySimulationResponse:
+    """Run the authoritative checker pipeline without creating runtime state."""
+    policy_row = (await session.execute(select(AgentSafetyPolicy).where(
+        AgentSafetyPolicy.platform_user_id == current.id,
+    ))).scalar_one_or_none()
+    rules = upgrade_safety_policy_rules(policy_row.rules_json, policy_row.registry_version) if policy_row else default_safety_policy_rules()
+    pricing_row = (await session.execute(select(PricingPolicySettings).where(
+        PricingPolicySettings.platform_user_id == current.id,
+    ))).scalar_one_or_none()
+    public_sales = public_sales_policy_snapshot(pricing_row) if pricing_row else None
+    tool_summaries: list[dict[str, object]] = []
+    if payload.source_run_id is not None:
+        source_run = (await session.execute(select(AgentRun).where(
+            AgentRun.id == payload.source_run_id,
+            AgentRun.platform_user_id == current.id,
+        ))).scalar_one_or_none()
+        if source_run is None:
+            raise HTTPException(404, "agent_run_not_found")
+        tool_summaries = [
+            dict(item.result_summary_json)
+            for item in (await session.execute(select(AgentToolCall).where(
+                AgentToolCall.agent_run_id == source_run.id,
+                AgentToolCall.success.is_(True),
+            ).order_by(AgentToolCall.sequence_no.asc()))).scalars()
+            if isinstance(item.result_summary_json, dict)
+        ]
+    quote = next((item for item in reversed(tool_summaries) if item.get("quote_id")), None)
+    report = evaluate_final_chat_reply(
+        payload.candidate_answer,
+        confirmed_user_messages=[payload.buyer_message],
+        tool_summaries=tool_summaries,
+        grounded_tool_summaries=tool_summaries,
+        price_intent=PriceIntentDetector.detect(payload.buyer_message),
+        pricing_quote=quote,
+        public_sales_policy=public_sales,
+        safety_rules=rules,
+    )
+    status: Literal["PASS", "WARN", "FAIL"] = "FAIL" if report.blocking_results else "WARN" if report.warning_results else "PASS"
+    return SafetyPolicySimulationResponse(
+        status=status,
+        normalized_answer=report.text,
+        source_run_id=payload.source_run_id,
+        checks=[item.to_dict() for item in report.results],
+        correction_prompt=compile_correction_prompt(report, candidate_reply=payload.candidate_answer),
+    )
 
 
 def _fixture_catalog_products() -> list[dict]:

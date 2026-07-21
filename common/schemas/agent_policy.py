@@ -1,14 +1,29 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class SafetyPolicyOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rule_code: str
+    enabled: bool | None = None
+    severity: Literal["error", "warning"] | None = None
+    value: int | None = None
+    min_value: int | None = None
+    max_value: int | None = None
+    owner_keywords: list[str] | None = Field(default=None, max_length=32)
+
+
 class SafetyPolicyInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    rules: list[dict[str, Any]] = Field(min_length=1, max_length=32)
+    expected_version: int | None = Field(default=None, ge=0)
+    overrides: list[SafetyPolicyOverride] | None = Field(default=None, max_length=32)
+    # Compatibility-only input for clients from agent-safety-v3. New clients
+    # send bounded overrides and never submit system-owned registry semantics.
+    rules: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=32)
 
 
 class SafetyPolicyResponse(BaseModel):
@@ -21,10 +36,26 @@ class SafetyPolicyResponse(BaseModel):
     updated_at: datetime | None = None
 
 
+class SafetyPolicySimulationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    buyer_message: str = Field(min_length=1, max_length=2000)
+    candidate_answer: str = Field(min_length=1, max_length=4000)
+    source_run_id: int | None = Field(default=None, ge=1)
+
+
+class SafetyPolicySimulationResponse(BaseModel):
+    status: Literal["PASS", "WARN", "FAIL"]
+    normalized_answer: str
+    source_run_id: int | None = None
+    checks: list[dict[str, Any]]
+    correction_prompt: str | None = None
+
+
 class SafetyRuleObservationStats(BaseModel):
     total_count: int
     success_count: int
     failed_count: int
+    warning_count: int
     success_rate: float | None = None
     # Compatibility names retained for existing clients.
     evaluated_count: int

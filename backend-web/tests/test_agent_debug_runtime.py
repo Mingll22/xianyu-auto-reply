@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent import runtime as runtime_module
-from common.agent.output_policy import ChatReplyValidationError
+from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport
 from common.agent.runtime import AgentRunResult, AgentRuntime, _policy_safety_constraints, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
 from common.models import AgentExecutionEvent, AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
@@ -530,18 +530,29 @@ async def test_failed_fallback_validation_persists_a_terminal_event(monkeypatch)
         return {"content": replies.pop(0)}, {}, 200, None, utc_now(), 1
 
     def reject_every_candidate(_content, **_kwargs):
-        raise ChatReplyValidationError(
-            "CHAT_REPLY_TOO_LONG",
-            evidence="候选回复超过 160 字符",
+        return ValidationReport(text=str(_content), results=(CheckResult(
+            status="FAIL",
+            rule_code="reply_total_length",
+            checker_id="reply_total_length.chat_reply_too_long",
+            checker_type="length",
+            checker_path="content/format/reply_total_length",
+            error_code="CHAT_REPLY_TOO_LONG",
+            blocking=True,
+            safe_reason="候选回复超过安全策略允许的总字符数",
             check_object="候选回复总长度",
-        )
+            expected_summary="不超过 160 字符",
+            actual_summary="超过 160 字符",
+            safe_failure_fragments=("候选回复超过 160 字符",),
+            correction_directive="压缩回复。",
+            evidence_visibility="count",
+        ),))
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
     monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
     monkeypatch.setattr(runtime, "_conversation", conversation)
     monkeypatch.setattr(runtime, "_call_provider", provider)
-    monkeypatch.setattr(runtime_module, "validate_final_chat_reply", reject_every_candidate)
+    monkeypatch.setattr(runtime_module, "evaluate_final_chat_reply", reject_every_candidate)
 
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="", source_message_id="debug:fallback-terminal", content="这款多少钱", force=True, debug=True)
 
