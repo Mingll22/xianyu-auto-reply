@@ -59,6 +59,9 @@ export function RiskLogs() {
   // real_mouse 过滑块本地/远程排队权重（字符串便于输入框编辑，保存时规整为非负数），默认 1
   const [localWeight, setLocalWeight] = useState('1')
   const [remoteWeight, setRemoteWeight] = useState('1')
+  const [browserHeadless, setBrowserHeadless] = useState(false)
+  const [keepChallengeOpen, setKeepChallengeOpen] = useState(true)
+  const [useExternalWslChrome, setUseExternalWslChrome] = useState(false)
   const [savingConfig, setSavingConfig] = useState(false)
   const [testing, setTesting] = useState(false)
 
@@ -119,6 +122,9 @@ export function RiskLogs() {
         setPassCookies(!!res.data.pass_cookies)
         setLocalWeight(String(res.data.local_weight ?? 1))
         setRemoteWeight(String(res.data.remote_weight ?? 1))
+        setBrowserHeadless(!!res.data.browser_headless)
+        setKeepChallengeOpen(!!res.data.keep_challenge_open)
+        setUseExternalWslChrome(!!res.data.use_external_wsl_chrome)
       }
     } catch {
       // 回显失败不阻断页面
@@ -139,6 +145,9 @@ export function RiskLogs() {
         passCookies,
         normWeight(localWeight),
         normWeight(remoteWeight),
+        useExternalWslChrome ? false : browserHeadless,
+        keepChallengeOpen,
+        useExternalWslChrome,
       )
       if (res.success) {
         addToast({ type: 'success', message: '远程过滑块配置已保存' })
@@ -310,6 +319,83 @@ export function RiskLogs() {
           {/* real_mouse 本机/远程排队权重：本机开启真实鼠标引擎时，物理光标同一时刻只能解一个滑块，
               本机自身任务与外部远程调用会排队。权重决定争抢时的放行比例（如 3:1），只在两边同时排队时生效。 */}
           <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-700/60">
+            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 mb-4">
+              <div className={`flex items-start gap-3 rounded-lg border px-3 py-3 transition-colors ${
+                useExternalWslChrome
+                  ? 'border-blue-200 bg-blue-50/60 dark:border-blue-800 dark:bg-blue-950/20'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseExternalWslChrome((value) => !value)
+                    setBrowserHeadless(false)
+                  }}
+                  role="switch"
+                  aria-checked={useExternalWslChrome}
+                  aria-label="使用 WSL 已登录 Chrome"
+                  className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors mt-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 ${
+                    useExternalWslChrome ? 'bg-blue-500' : 'bg-gray-300 dark:bg-slate-600'
+                  }`}
+                >
+                  <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    useExternalWslChrome ? 'translate-x-5' : 'translate-x-0.5'
+                  }`} />
+                </button>
+                <div className="text-sm">
+                  <p className="font-medium text-slate-700 dark:text-slate-200">使用 WSL 已登录 Chrome</p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    复用当前已登录有头 Chrome 的登录态和原生环境，只新建验证码标签页；失败不回退其他浏览器。
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 rounded-lg border border-slate-200 px-3 py-3 dark:border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setBrowserHeadless((value) => !value)}
+                  role="switch"
+                  aria-checked={browserHeadless}
+                  disabled={useExternalWslChrome}
+                  className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors mt-0.5 disabled:cursor-not-allowed disabled:opacity-50 ${
+                    browserHeadless ? 'bg-blue-500' : 'bg-gray-300 dark:bg-slate-600'
+                  }`}
+                >
+                  <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    browserHeadless ? 'translate-x-5' : 'translate-x-0.5'
+                  }`} />
+                </button>
+                <div className="text-sm">
+                  <p className="font-medium text-slate-700 dark:text-slate-200">使用无头浏览器</p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    仅项目自建浏览器生效；使用 WSL Chrome 时固定为有头模式。
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 rounded-lg border border-slate-200 px-3 py-3 dark:border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setKeepChallengeOpen((value) => !value)}
+                  role="switch"
+                  aria-checked={keepChallengeOpen}
+                  disabled={browserHeadless && !useExternalWslChrome}
+                  className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors mt-0.5 disabled:cursor-not-allowed disabled:opacity-50 ${
+                    keepChallengeOpen ? 'bg-blue-500' : 'bg-gray-300 dark:bg-slate-600'
+                  }`}
+                >
+                  <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    keepChallengeOpen ? 'translate-x-5' : 'translate-x-0.5'
+                  }`} />
+                </button>
+                <div className="text-sm">
+                  <p className="font-medium text-slate-700 dark:text-slate-200">保留验证码观察 / 人工窗口</p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    自动失败后刷新验证码并保留最多 30 秒；WSL 模式只关闭本次标签页，Chrome 保持运行。
+                  </p>
+                </div>
+              </div>
+            </div>
             <div className="flex flex-wrap items-end gap-4">
               <div className="input-group w-32">
                 <label className="input-label">本地排队权重</label>
@@ -576,6 +662,10 @@ export function RiskLogs() {
                       ) : log.captcha_engine === 'remote' ? (
                         <span className="text-xs px-2 py-1 rounded bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-400">
                           远程接口
+                        </span>
+                      ) : log.captcha_engine === 'wsl_chrome' ? (
+                        <span className="text-xs px-2 py-1 rounded bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400">
+                          WSL Chrome
                         </span>
                       ) : (
                         <span className="text-slate-400 dark:text-slate-500">-</span>

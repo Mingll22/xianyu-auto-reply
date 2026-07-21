@@ -90,7 +90,17 @@ export const getChatAccounts = async (page = 1, pageSize = 20): Promise<ChatAcco
 
 /** 连接指定账号的IM */
 export const connectAccount = (accountId: string) => {
-  return post<{ success: boolean; message: string }>(`${PREFIX}/connect/${accountId}`)
+  return post<{
+    success: boolean
+    message: string
+    connector_error_code?:
+      | 'connector_requires_manual_verification'
+      | 'connector_token_rejected'
+      | 'connector_cookie_missing'
+      | 'connector_configuration_invalid'
+      | 'connector_unavailable'
+    retry_after_seconds?: number
+  }>(`${PREFIX}/connect/${accountId}`)
 }
 
 /** 断开指定账号的IM */

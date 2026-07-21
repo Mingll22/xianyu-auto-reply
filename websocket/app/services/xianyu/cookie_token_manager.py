@@ -23,6 +23,7 @@ from common.db.session import async_session_maker
 from common.services.captcha.concurrency import BrowserTaskTimeoutError, run_isolated_browser_task
 from common.services.captcha.token_refetch import request_fresh_captcha_url
 from common.utils.cookie_refresh import get_account_by_identity, update_account_cookies_in_db
+from common.utils.goofish_browser_identity import browser_user_agent, sec_ch_ua
 from common.utils.xianyu_utils import trans_cookies, generate_sign
 from common.utils.time_utils import get_beijing_now_naive, random_token_cache_expiry
 from .risk_recovery import RiskRecoveryPolicy, x5_cookie_changes
@@ -51,6 +52,34 @@ class CookieTokenManager:
         self._risk_credential_fingerprint = hashlib.sha256(
             (self.cookies_str or "").encode("utf-8")
         ).hexdigest()
+
+    @staticmethod
+    def _build_token_request_headers(cookies_str: str) -> dict[str, str]:
+        """Build an IM token request identity matching the captcha browser.
+
+        The account cookie, direct MTOP request, WebSocket registration and
+        captcha browser must present one coherent Chrome major.  A stale
+        hard-coded UA here is especially suspicious to the platform because
+        captcha retries reuse the same cookie in a different browser identity.
+        """
+        return {
+            'accept': 'application/json',
+            'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'cache-control': 'no-cache',
+            'content-type': 'application/x-www-form-urlencoded',
+            'pragma': 'no-cache',
+            'priority': 'u=1, i',
+            'sec-ch-ua': sec_ch_ua(),
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"Windows"',
+            'sec-fetch-dest': 'empty',
+            'sec-fetch-mode': 'cors',
+            'sec-fetch-site': 'same-site',
+            'user-agent': browser_user_agent(),
+            'referer': 'https://www.goofish.com/',
+            'origin': 'https://www.goofish.com',
+            'cookie': (cookies_str or '').replace('\n', '').replace('\r', ''),
+        }
 
     def _credential_fingerprint(self) -> str:
         """Return the frozen version for this trusted login generation."""
@@ -527,6 +556,21 @@ class CookieTokenManager:
             logger.warning(f"【{self.cookie_id}】读取远程过滑块配置失败（走本机逻辑）: {self._safe_str(e)}")
         return None
 
+    async def _load_browser_captcha_config(self) -> dict:
+        """读取风控页保存的浏览器模式与有界人工接管窗口配置。"""
+        from app.core.config import get_settings
+        from common.services.captcha.runtime_config import (
+            load_captcha_browser_runtime_config,
+        )
+
+        settings = get_settings()
+        return await load_captcha_browser_runtime_config(
+            default_headless=bool(settings.browser_headless),
+            default_manual_takeover_seconds=float(
+                settings.captcha_manual_takeover_seconds
+            ),
+        )
+
     async def handle_captcha_verification(self, res_json: dict) -> str:
         """处理滑块验证，返回新的cookies字符串"""
         try:
@@ -555,6 +599,19 @@ class CookieTokenManager:
                 return None
 
             logger.info(f"【{self.cookie_id}】已收到滑块验证链接（内容已脱敏）")
+
+            browser_runtime = await self._load_browser_captcha_config()
+            browser_headless = bool(browser_runtime["headless"])
+            keep_challenge_open = bool(browser_runtime["keep_challenge_open"])
+            use_external_wsl_chrome = bool(
+                browser_runtime["use_external_wsl_chrome"]
+            )
+            browser_mode = (
+                "WSL Chrome（有头外部CDP）"
+                if use_external_wsl_chrome
+                else ("无头" if browser_headless else "可见")
+            )
+            keep_label = "保留人工接管窗口" if keep_challenge_open else "不保留人工接管窗口"
             
             # 记录风控日志
             log_id = None
@@ -564,7 +621,10 @@ class CookieTokenManager:
                 log_id = db_manager.add_risk_control_log(
                     cookie_id=self.cookie_id,
                     event_type='slider_captcha',
-                    event_description='触发场景: Token刷新（验证链接已脱敏）',
+                    event_description=(
+                        f'触发场景: Token刷新; 浏览器: {browser_mode}; '
+                        f'{keep_label}; 控制方式: CDP; 验证链接已脱敏'
+                    ),
                     processing_status='processing'
                 )
                 if log_id:
@@ -583,6 +643,10 @@ class CookieTokenManager:
                 # 读取全局"远程过滑块"配置（system_settings，仅管理员可配）。
                 # 配置了则优先走远程接口；远程超时/不可用时回退本机逻辑。
                 remote_config = await self._load_remote_captcha_config()
+                if use_external_wsl_chrome:
+                    # The explicit WSL-browser mode is authoritative and must
+                    # not enter the configured remote-solver path first.
+                    remote_config = None
 
                 # 风控浏览器运行在独立子进程。ThreadPoolExecutor 不能中止正在执行的
                 # Playwright/DrissionPage 调用；子进程超时或取消时会连同浏览器子进程树
@@ -590,6 +654,9 @@ class CookieTokenManager:
                 # run_slider_verification_with_fallback: 远程(可选)→真人/主引擎(Playwright)→DrissionPage 兜底
                 # 返回 (是否成功, cookies, 通过引擎: remote/real_mouse/playwright/drissionpage/None)
                 from app.core.config import get_settings
+                from common.services.captcha.runtime_config import (
+                    EXTERNAL_WSL_CHROME_LOCK_ID,
+                )
                 total_timeout = max(1.0, get_settings().captcha_risk_total_timeout_seconds)
                 try:
                     success, cookies, captcha_engine = await run_isolated_browser_task(
@@ -597,13 +664,22 @@ class CookieTokenManager:
                         f"{self.cookie_id}",
                         verification_url,
                         True,   # enable_learning
-                        False,  # headless（主引擎）
+                        browser_headless,
                         20,     # browser_timeout（主引擎）
                         self.cookies_str,  # existing_cookies_str，供 DrissionPage 兜底注入
                         None,   # 子进程不可安全调用父进程的数据库/Token 回调
                         remote_config,  # 远程过滑块配置 (url, secret) | None
+                        manual_takeover_seconds=float(
+                            browser_runtime["manual_takeover_seconds"]
+                        ),
+                        fallback_headless=browser_headless,
+                        use_external_wsl_chrome=use_external_wsl_chrome,
                         timeout=total_timeout,
-                        account_id=str(self.cookie_id),
+                        account_id=(
+                            EXTERNAL_WSL_CHROME_LOCK_ID
+                            if use_external_wsl_chrome
+                            else str(self.cookie_id)
+                        ),
                     )
                 except BrowserTaskTimeoutError:
                     captcha_duration = time.time() - captcha_start_time
@@ -730,6 +806,7 @@ class CookieTokenManager:
                             'real_mouse': '真人鼠标引擎(RealMouse)',
                             'remote': '远程接口(Remote)',
                             'playwright': '主引擎(Playwright)',
+                            'wsl_chrome': 'WSL Chrome(外部CDP)',
                         }
                         engine_label = engine_label_map.get(captcha_engine, '主引擎(Playwright)')
                         self._update_risk_log(
@@ -1021,25 +1098,8 @@ class CookieTokenManager:
             sign = generate_sign(params['t'], token, data_val)
             params['sign'] = sign
 
-            # 请求头
-            headers = {
-                'accept': 'application/json',
-                'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                'cache-control': 'no-cache',
-                'content-type': 'application/x-www-form-urlencoded',
-                'pragma': 'no-cache',
-                'priority': 'u=1, i',
-                'sec-ch-ua': '"Not;A=Brand";v="99", "Google Chrome";v="139", "Chromium";v="139"',
-                'sec-ch-ua-mobile': '?0',
-                'sec-ch-ua-platform': '"Windows"',
-                'sec-fetch-dest': 'empty',
-                'sec-fetch-mode': 'cors',
-                'sec-fetch-site': 'same-site',
-                'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
-                'referer': 'https://www.goofish.com/',
-                'origin': 'https://www.goofish.com',
-                'cookie': self.cookies_str.replace('\n', '').replace('\r', '') if self.cookies_str else ''
-            }
+            # 请求头与验证码浏览器、WebSocket 注册共用同一 Chrome 身份。
+            headers = self._build_token_request_headers(self.cookies_str)
 
             api_url = 'https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/'
             

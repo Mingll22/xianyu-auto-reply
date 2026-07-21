@@ -98,6 +98,8 @@ class GoofishImClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._connected: bool = False
         self._registered: bool = False
+        self._last_connect_error_code: str | None = None
+        self._last_connect_error_message: str = ""
 
         # 请求-响应配对
         self._pending: Dict[str, asyncio.Future] = {}
@@ -128,11 +130,17 @@ class GoofishImClient:
             是否连接成功
         """
         try:
+            self._last_connect_error_code = None
+            self._last_connect_error_message = ""
             self._connection_lost_notified = False
             self._manual_verification_required = False
             # 1. 获取IM Token
             self.token = await self._get_im_token(allow_captcha=allow_captcha)
             if not self.token:
+                if self.requires_manual_verification:
+                    self._last_connect_error_code = "connector_requires_manual_verification"
+                else:
+                    self._last_connect_error_code = "connector_unavailable"
                 logger.error(f"【{self.account_id}】获取IM Token失败")
                 return False
             logger.info(f"【{self.account_id}】获取IM Token成功")
@@ -198,6 +206,8 @@ class GoofishImClient:
         except ImTokenRejectedError as e:
             source = self._token_source
             logger.warning(f"【{self.account_id}】IM Token被服务端拒绝: {e}")
+            self._last_connect_error_code = "connector_token_rejected"
+            self._last_connect_error_message = str(e)
             await self.disconnect()
             if _allow_cache_recovery and source in {"cache", "cache_stale"}:
                 logger.info(f"【{self.account_id}】缓存Token失效，清除后仅刷新一次")
@@ -210,8 +220,19 @@ class GoofishImClient:
             return False
         except Exception as e:
             logger.error(f"【{self.account_id}】IM连接失败: {e}")
+            if self._last_connect_error_code is None:
+                self._last_connect_error_code = "connector_unavailable"
+            self._last_connect_error_message = str(e)
             await self.disconnect()
             return False
+
+    @property
+    def last_connect_error_code(self) -> str | None:
+        return self._last_connect_error_code
+
+    @property
+    def last_connect_error_message(self) -> str:
+        return self._last_connect_error_message
 
     async def disconnect(self):
         """断开连接，释放资源"""

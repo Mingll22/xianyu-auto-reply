@@ -65,6 +65,9 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, tuple[str, str | None]] = {
     # real_mouse 过滑块本地/远程排队权重（默认 1:1，多来源同时排队时按比例放行）
     "captcha.real_mouse_weight_local": ("1", "real_mouse过滑块本地排队权重"),
     "captcha.real_mouse_weight_remote": ("1", "real_mouse过滑块远程排队权重"),
+    "captcha.browser_headless": ("false", "滑块浏览器是否使用无头模式"),
+    "captcha.keep_challenge_open": ("true", "可见模式下是否保留人工接管窗口"),
+    "captcha.use_external_wsl_chrome": ("false", "滑块验证是否复用WSL有头Chrome"),
 }
 
 # 不需要XSS转义的键（布尔值、数字等）
@@ -115,6 +118,9 @@ NO_ESCAPE_KEYS = {
     # real_mouse 排队权重：数字字符串，无需 XSS 转义
     "captcha.real_mouse_weight_local",
     "captcha.real_mouse_weight_remote",
+    "captcha.browser_headless",
+    "captcha.keep_challenge_open",
+    "captcha.use_external_wsl_chrome",
 }
 
 

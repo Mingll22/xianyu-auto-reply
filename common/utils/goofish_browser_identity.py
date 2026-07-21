@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 
-DEFAULT_CHROME_MAJOR = 150
+DEFAULT_CHROME_MAJOR = 149
 
 
 def chrome_major() -> int:

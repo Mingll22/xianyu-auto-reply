@@ -240,6 +240,21 @@ def test_token_manager_never_projects_exception_text_to_logs_or_notifications():
     assert manager._safe_str(RuntimeError(secret)) == "RuntimeError"
 
 
+def test_token_request_headers_share_canonical_browser_identity(monkeypatch):
+    monkeypatch.setenv("GOOFISH_CHROME_MAJOR", "149")
+
+    headers = CookieTokenManager._build_token_request_headers(
+        "unb=account-1;\r\n_m_h5_tk=redacted"
+    )
+
+    assert "Chrome/149.0.0.0" in headers["user-agent"]
+    assert '"Google Chrome";v="149"' in headers["sec-ch-ua"]
+    assert "139" not in headers["user-agent"]
+    assert "139" not in headers["sec-ch-ua"]
+    assert "\r" not in headers["cookie"]
+    assert "\n" not in headers["cookie"]
+
+
 def test_successful_login_generation_change_rearms_risk_recovery():
     parent = _Parent()
     parent.cookies = {"unb": "account-1"}

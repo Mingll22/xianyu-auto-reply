@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.services.chat_new import im_client as im_client_module
+from app.api.routes import chat_new as chat_new_routes
 from app.services.chat_new.im_client import (
     GoofishImClient,
     ImManualVerificationRequiredError,
@@ -20,6 +22,43 @@ from common.utils.goofish_browser_identity import (
     dingtalk_user_agent,
     sec_ch_ua,
 )
+from common.models.user import UserRole
+
+
+class _ScalarResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+def test_connect_route_exposes_manual_verification_context(monkeypatch):
+    manager = SimpleNamespace(
+        get_or_connect=AsyncMock(
+            side_effect=ImManualVerificationRequiredError("需要交互验证")
+        ),
+        get_connect_failure_context=lambda _account_id: {
+            "connector_error_code": "connector_requires_manual_verification",
+            "retry_after_seconds": 42,
+        },
+    )
+    monkeypatch.setattr(chat_new_routes, "get_im_session_manager", lambda: manager)
+    db = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult(SimpleNamespace()))
+    )
+    user = SimpleNamespace(id=7, role=UserRole.MEMBER)
+
+    response = asyncio.run(
+        chat_new_routes.connect_account("account-1", current_user=user, db=db)
+    )
+
+    assert response == {
+        "success": False,
+        "message": "平台要求安全验证，请先完成账号验证，请等待 42 秒后重试",
+        "connector_error_code": "connector_requires_manual_verification",
+        "retry_after_seconds": 42,
+    }
 
 
 def test_register_fails_closed_when_server_rejects_token():
@@ -170,6 +209,41 @@ def test_session_manager_reports_manual_verification_and_cools_down(monkeypatch)
     assert connect.await_count == 1
 
 
+def test_background_connect_stays_paused_after_manual_verification_cooldown(monkeypatch):
+    manager = ImSessionManager()
+    monkeypatch.setattr(
+        manager, "_get_account_cookie", AsyncMock(return_value="unb=1")
+    )
+    connect = AsyncMock(return_value=False)
+    monkeypatch.setattr(GoofishImClient, "connect", connect)
+    monkeypatch.setattr(
+        GoofishImClient,
+        "requires_manual_verification",
+        property(lambda _client: True),
+    )
+
+    async def exercise():
+        with pytest.raises(ImManualVerificationRequiredError):
+            await manager.get_or_connect("account-1", allow_captcha=False)
+
+        manager._connect_failures["account-1"] = 0.0
+        monkeypatch.setattr(
+            "app.services.chat_new.im_session_manager.time.monotonic",
+            lambda: CONNECT_FAILURE_COOLDOWN_SECONDS + 10,
+        )
+        with pytest.raises(
+            ImManualVerificationRequiredError, match="后台自动重试已暂停"
+        ):
+            await manager.get_or_connect("account-1", allow_captcha=False)
+
+        with pytest.raises(ImManualVerificationRequiredError):
+            await manager.get_or_connect("account-1", allow_captcha=True)
+
+    asyncio.run(exercise())
+
+    assert connect.await_count == 2
+
+
 def test_background_token_refresh_does_not_launch_captcha_browser(monkeypatch):
     client = GoofishImClient("account-1", "unb=1; _m_h5_tk=token_suffix")
     client._solve_captcha_via_websocket = AsyncMock(return_value=True)
@@ -212,14 +286,14 @@ def test_background_token_refresh_does_not_launch_captcha_browser(monkeypatch):
 
 
 def test_goofish_request_identity_has_one_chrome_major(monkeypatch):
-    monkeypatch.setenv("GOOFISH_CHROME_MAJOR", "150")
+    monkeypatch.setenv("GOOFISH_CHROME_MAJOR", "149")
 
-    assert "Chrome/150.0.0.0" in browser_user_agent()
-    assert '"Google Chrome";v="150"' in sec_ch_ua()
-    assert "Browser(Chrome/150.0.0.0)" in dingtalk_user_agent()
+    assert "Chrome/149.0.0.0" in browser_user_agent()
+    assert '"Google Chrome";v="149"' in sec_ch_ua()
+    assert "Browser(Chrome/149.0.0.0)" in dingtalk_user_agent()
 
 
 def test_goofish_request_identity_rejects_invalid_major(monkeypatch):
     monkeypatch.setenv("GOOFISH_CHROME_MAJOR", "not-a-version")
 
-    assert "Chrome/150.0.0.0" in browser_user_agent()
+    assert "Chrome/149.0.0.0" in browser_user_agent()

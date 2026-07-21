@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from app.api.deps import get_current_active_user, get_db_session
 from app.services.chat_new import get_im_session_manager
+from app.services.chat_new.im_client import ImManualVerificationRequiredError
 from app.services.chat_new.avatar_service import get_owner_user_info, get_user_info, AVATAR_CACHE_PREFIX, AVATAR_CACHE_TTL
 from app.services.chat_new.official_blacklist_service import official_blacklist_request
 from common.db.redis_client import get_redis_client
@@ -171,6 +172,7 @@ async def connect_account(
     """
     连接指定账号的IM WebSocket
     """
+    manager = get_im_session_manager()
     try:
         # 校验账号归属（管理员可操作任意账号）
         query = select(XYAccount).where(XYAccount.account_id == account_id)
@@ -181,15 +183,49 @@ async def connect_account(
         if not account:
             return ApiResponse(success=False, message="账号不存在或无权操作")
 
-        manager = get_im_session_manager()
         await manager.get_or_connect(account_id)
         return ApiResponse(success=True, message="连接成功")
 
+    except ImManualVerificationRequiredError:
+        context = manager.get_connect_failure_context(account_id) or {
+            "connector_error_code": "connector_requires_manual_verification",
+        }
+        retry_after = context.get("retry_after_seconds")
+        suffix = f"，请等待 {retry_after} 秒后重试" if retry_after else ""
+        return {
+            "success": False,
+            "message": f"平台要求安全验证，请先完成账号验证{suffix}",
+            **context,
+        }
     except ValueError as e:
-        return ApiResponse(success=False, message=str(e))
+        message = str(e)
+        error_code = (
+            "connector_cookie_missing"
+            if "Cookie为空" in message
+            else "connector_configuration_invalid"
+        )
+        return {
+            "success": False,
+            "message": "账号登录信息不完整，请先更新账号凭证",
+            "connector_error_code": error_code,
+        }
     except Exception as e:
         logger.error(f"【{account_id}】连接IM失败: {e}")
-        return ApiResponse(success=False, message=f"连接失败: {str(e)}")
+        context = manager.get_connect_failure_context(account_id) or {
+            "connector_error_code": "connector_unavailable",
+        }
+        messages = {
+            "connector_token_rejected": "账号登录状态已失效，请更新账号凭证后再连接",
+            "connector_unavailable": "即时消息连接暂时不可用，请稍后重试",
+        }
+        message = messages.get(
+            str(context.get("connector_error_code")),
+            "即时消息连接暂时不可用，请稍后重试",
+        )
+        retry_after = context.get("retry_after_seconds")
+        if retry_after:
+            message = f"{message}（约 {retry_after} 秒后可重试）"
+        return {"success": False, "message": message, **context}
 
 
 @router.post("/disconnect/{account_id}")

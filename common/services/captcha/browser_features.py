@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import random
 from typing import Any, Dict
 
@@ -51,245 +52,99 @@ def get_random_browser_features() -> Dict[str, Any]:
 
 
 def get_stealth_script(browser_features: Dict[str, Any]) -> str:
-    """获取增强反检测脚本"""
+    """返回小而一致的浏览器补丁。
+
+    旧实现随机改写 Canvas、Audio、WebGL、时间、插件和 UA，反而会让同一个
+    Chromium 页面暴露互相矛盾的原生/伪造属性。这里只移除自动化标志，并仅在
+    Chromium 没有暴露 PDF 插件时补一个具备原生原型链的最小 PluginArray。
+    容器只能使用 SwiftShader 时，WebGL 对外投影为稳定的 Windows ANGLE 硬件
+    渲染器，避免 UA/平台是 Windows、渲染器却是容器软件设备的矛盾指纹。
+    """
+    user_agent = json.dumps(str(browser_features["user_agent"]), ensure_ascii=False)
     return f"""
-        // 隐藏webdriver属性（使用try-catch避免重复定义错误）
-        try {{
-            Object.defineProperty(navigator, 'webdriver', {{
-                get: () => undefined,
-                configurable: true
-            }});
-        }} catch (e) {{}}
-        
-        // 隐藏自动化相关属性
-        try {{ delete navigator.__proto__.webdriver; }} catch (e) {{}}
-        try {{ delete window.navigator.webdriver; }} catch (e) {{}}
-        try {{ delete window.navigator.__proto__.webdriver; }} catch (e) {{}}
-        
-        // 模拟真实浏览器环境
-        if (!window.chrome) {{
-            window.chrome = {{
-                runtime: {{}},
-                loadTimes: function() {{}},
-                csi: function() {{}},
-                app: {{}}
-            }};
-        }}
-        
-        // 覆盖plugins - 随机化
-        try {{
-            const pluginCount = {random.randint(3, 8)};
-            Object.defineProperty(navigator, 'plugins', {{
-                get: () => Array.from({{length: pluginCount}}, (_, i) => ({{
-                    name: 'Plugin' + i,
-                    description: 'Plugin ' + i
-                }})),
-                configurable: true
-            }});
-        }} catch (e) {{}}
-        
-        // 覆盖languages
-        try {{
-            Object.defineProperty(navigator, 'languages', {{
-                get: () => ['{browser_features['locale']}', 'zh', 'en'],
-                configurable: true
-            }});
-        }} catch (e) {{}}
-        
-        // 模拟真实的屏幕信息
-        try {{
-            Object.defineProperty(screen, 'availWidth', {{ get: () => {browser_features['viewport_width']}, configurable: true }});
-            Object.defineProperty(screen, 'availHeight', {{ get: () => {browser_features['viewport_height'] - 40}, configurable: true }});
-            Object.defineProperty(screen, 'width', {{ get: () => {browser_features['viewport_width']}, configurable: true }});
-            Object.defineProperty(screen, 'height', {{ get: () => {browser_features['viewport_height']}, configurable: true }});
-        }} catch (e) {{}}
-        
-        // 隐藏自动化检测 - 随机化硬件信息
-        try {{
-            Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {random.choice([2, 4, 6, 8])}, configurable: true }});
-        }} catch (e) {{}}
-        Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {random.choice([4, 8, 16])} }});
-        
-        // 模拟真实的时区
-        Object.defineProperty(Intl.DateTimeFormat.prototype, 'resolvedOptions', {{
-            value: function() {{
-                return {{ timeZone: '{browser_features['timezone_id']}' }};
+        (() => {{
+            try {{ delete Object.getPrototypeOf(navigator).webdriver; }} catch (e) {{}}
+
+            const automationKeys = [
+                'webdriver', '__webdriver_script_fn', '__webdriver_evaluate',
+                '__webdriver_unwrapped', '__fxdriver_evaluate', '__driver_evaluate',
+                '__webdriver_script_func', '_selenium', '_phantom', 'callPhantom',
+                'phantom', 'playwright', '__playwright', '__pw_manual',
+                '__pw_original', '__PW_inspect'
+            ];
+            for (const key of automationKeys) {{
+                try {{ delete globalThis[key]; }} catch (e) {{}}
             }}
-        }});
-        
-        // 隐藏自动化痕迹
-        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Array;
-        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Promise;
-        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Symbol;
-        
-        // 模拟有头模式的特征
-        Object.defineProperty(navigator, 'maxTouchPoints', {{ get: () => 0 }});
-        Object.defineProperty(navigator, 'platform', {{ get: () => 'Win32' }});
-        Object.defineProperty(navigator, 'vendor', {{ get: () => 'Google Inc.' }});
-        Object.defineProperty(navigator, 'vendorSub', {{ get: () => '' }});
-        Object.defineProperty(navigator, 'productSub', {{ get: () => '20030107' }});
-        
-        // 模拟真实的连接信息
-        Object.defineProperty(navigator, 'connection', {{
-            get: () => ({{
-                effectiveType: "{random.choice(['3g', '4g', '5g'])}",
-                rtt: {random.randint(20, 100)},
-                downlink: {round(random.uniform(1, 10), 2)}
-            }})
-        }});
-        
-        // 隐藏无头模式特征
-        Object.defineProperty(navigator, 'headless', {{ get: () => undefined }});
-        Object.defineProperty(window, 'outerHeight', {{ get: () => {browser_features['viewport_height']} }});
-        Object.defineProperty(window, 'outerWidth', {{ get: () => {browser_features['viewport_width']} }});
-        
-        // 模拟真实的媒体设备
-        Object.defineProperty(navigator, 'mediaDevices', {{
-            get: () => ({{
-                enumerateDevices: () => Promise.resolve([])
-            }}),
-        }});
-        
-        // 隐藏自动化检测特征
-        Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__webdriver_script_fn', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__webdriver_evaluate', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__webdriver_unwrapped', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__fxdriver_evaluate', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__driver_evaluate', {{ get: () => undefined }});
-        Object.defineProperty(navigator, '__webdriver_script_func', {{ get: () => undefined }});
-        
-        // 隐藏Playwright特定的对象
-        delete window.playwright;
-        delete window.__playwright;
-        delete window.__pw_manual;
-        delete window.__pw_original;
-        
-        // 模拟真实的用户代理
-        Object.defineProperty(navigator, 'userAgent', {{
-            get: () => '{browser_features['user_agent']}'
-        }});
-        
-        // 隐藏自动化相关的全局变量
-        delete window.webdriver;
-        delete window.__webdriver_script_fn;
-        delete window.__webdriver_evaluate;
-        delete window.__webdriver_unwrapped;
-        delete window.__fxdriver_evaluate;
-        delete window.__driver_evaluate;
-        delete window.__webdriver_script_func;
-        delete window._selenium;
-        delete window._phantom;
-        delete window.callPhantom;
-        delete window._phantom;
-        delete window.phantom;
-        delete window.Buffer;
-        delete window.emit;
-        delete window.spawn;
-        
-        // Canvas指纹随机化
-        const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = function() {{
-            const context = this.getContext('2d');
-            if (context) {{
-                const imageData = context.getImageData(0, 0, this.width, this.height);
-                const data = imageData.data;
-                for (let i = 0; i < data.length; i += 4) {{
-                    if (Math.random() < 0.001) {{
-                        data[i] = Math.floor(Math.random() * 256);
-                    }}
+
+            if (!globalThis.chrome) {{
+                Object.defineProperty(globalThis, 'chrome', {{
+                    value: {{ app: {{}}, csi() {{}}, loadTimes() {{}}, runtime: {{}} }},
+                    configurable: true
+                }});
+            }}
+
+            try {{
+                if (!navigator.plugins || navigator.plugins.length === 0) {{
+                    const makePlugin = (name, filename, description) => {{
+                        const plugin = Object.create(Plugin.prototype);
+                        Object.defineProperties(plugin, {{
+                            name: {{ value: name, enumerable: true }},
+                            filename: {{ value: filename, enumerable: true }},
+                            description: {{ value: description, enumerable: true }},
+                            length: {{ value: 0, enumerable: true }}
+                        }});
+                        return plugin;
+                    }};
+                    const entries = [
+                        makePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+                        makePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format')
+                    ];
+                    const plugins = Object.create(PluginArray.prototype);
+                    Object.defineProperty(plugins, 'length', {{ value: entries.length }});
+                    entries.forEach((entry, index) => {{
+                        Object.defineProperty(plugins, index, {{ value: entry, enumerable: true }});
+                        Object.defineProperty(plugins, entry.name, {{ value: entry }});
+                    }});
+                    Object.defineProperties(plugins, {{
+                        item: {{ value: index => entries[index] || null }},
+                        namedItem: {{ value: name => entries.find(entry => entry.name === name) || null }},
+                        refresh: {{ value: () => undefined }}
+                    }});
+                    Object.defineProperty(navigator, 'plugins', {{
+                        get: () => plugins,
+                        configurable: true
+                    }});
                 }}
-                context.putImageData(imageData, 0, 0);
-            }}
-            return originalToDataURL.apply(this, arguments);
-        }};
-        
-        // 音频指纹随机化
-        const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-        AudioBuffer.prototype.getChannelData = function(channel) {{
-            const data = originalGetChannelData.call(this, channel);
-            for (let i = 0; i < data.length; i += 1000) {{
-                if (Math.random() < 0.01) {{
-                    data[i] += Math.random() * 0.0001;
+            }} catch (e) {{}}
+
+            try {{
+                const patchWebGL = prototype => {{
+                    if (!prototype || !prototype.getParameter) return;
+                    const original = prototype.getParameter;
+                    prototype.getParameter = new Proxy(original, {{
+                        apply(target, thisArg, args) {{
+                            if (args[0] === 37445) return 'Google Inc. (NVIDIA)';
+                            if (args[0] === 37446) {{
+                                return 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER '
+                                    + 'Direct3D11 vs_5_0 ps_5_0, D3D11)';
+                            }}
+                            return Reflect.apply(target, thisArg, args);
+                        }}
+                    }});
+                }};
+                patchWebGL(globalThis.WebGLRenderingContext?.prototype);
+                patchWebGL(globalThis.WebGL2RenderingContext?.prototype);
+            }} catch (e) {{}}
+
+            // Playwright 启动层已设置同一 UA；这里只保证旧 profile/init script 不覆盖它。
+            try {{
+                if (navigator.userAgent !== {user_agent}) {{
+                    Object.defineProperty(navigator, 'userAgent', {{
+                        get: () => {user_agent},
+                        configurable: true
+                    }});
                 }}
-            }}
-            return data;
-        }};
-        
-        // WebGL指纹随机化
-        const originalGetParameter = WebGLRenderingContext.prototype.getParameter;
-        WebGLRenderingContext.prototype.getParameter = function(parameter) {{
-            if (parameter === 37445) {{ // UNMASKED_VENDOR_WEBGL
-                return 'Intel Inc.';
-            }}
-            if (parameter === 37446) {{ // UNMASKED_RENDERER_WEBGL
-                return 'Intel Iris OpenGL Engine';
-            }}
-            return originalGetParameter.call(this, parameter);
-        }};
-        
-        // 增强鼠标移动轨迹记录
-        let mouseMovements = [];
-        let lastMouseTime = Date.now();
-        document.addEventListener('mousemove', function(e) {{
-            const now = Date.now();
-            const timeDiff = now - lastMouseTime;
-            mouseMovements.push({{
-                x: e.clientX,
-                y: e.clientY,
-                time: now,
-                timeDiff: timeDiff
-            }});
-            lastMouseTime = now;
-            if (mouseMovements.length > 100) {{
-                mouseMovements.shift();
-            }}
-        }}, true);
-        
-        // 模拟真实的屏幕触摸点数
-        Object.defineProperty(navigator, 'maxTouchPoints', {{
-            get: () => {random.choice([0, 1, 5, 10])}
-        }});
-        
-        // 伪装Performance API
-        const originalNow = Performance.prototype.now;
-        Performance.prototype.now = function() {{
-            return originalNow.call(this) + Math.random() * 0.1;
-        }};
-        
-        // 伪装Date API（添加微小随机偏移）
-        const OriginalDate = Date;
-        Date = function(...args) {{
-            if (args.length === 0) {{
-                const date = new OriginalDate();
-                const offset = Math.floor(Math.random() * 3) - 1;
-                return new OriginalDate(date.getTime() + offset);
-            }}
-            return new OriginalDate(...args);
-        }};
-        Date.prototype = OriginalDate.prototype;
-        Date.now = function() {{
-            return OriginalDate.now() + Math.floor(Math.random() * 3) - 1;
-        }};
-        
-        // 隐藏CDP运行时特征
-        Object.defineProperty(navigator, 'webdriver', {{
-            get: () => undefined
-        }});
-        
-        // 隐藏Playwright特征
-        delete window.__playwright;
-        delete window.__pw_manual;
-        delete window.__PW_inspect;
-        
-        // 伪装chrome对象（防止检测headless）
-        if (!window.chrome) {{
-            window.chrome = {{}};
-        }}
-        window.chrome.runtime = {{
-            id: undefined,
-            sendMessage: function() {{}},
-            connect: function() {{}}
-        }};
+            }} catch (e) {{}}
+        }})();
     """
 

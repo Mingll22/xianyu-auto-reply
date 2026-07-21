@@ -114,7 +114,12 @@ class GoofishConversationSyncProvider:
 
     async def _client(self):
         try:
-            return await get_im_session_manager().get_or_connect(self.account_id)
+            # 定时/只读同步绝不能拉起交互式验证码浏览器。账号需要平台验证时，
+            # 保持同步失败并等待用户从显式连接入口处理，避免后台每轮调度重复过滑块。
+            return await get_im_session_manager().get_or_connect(
+                self.account_id,
+                allow_captcha=False,
+            )
         except Exception as exc:
             raise ConversationSyncError(
                 "CONVERSATION_SYNC_REMOTE_UNAVAILABLE", "在线聊天只读连接不可用"

@@ -161,6 +161,9 @@ def run_slider_verification_with_fallback(
     url_provider: Optional[Callable[[], Optional[str]]] = None,
     remote_config: Optional[dict] = None,
     weight_class: str = "local",
+    manual_takeover_seconds: Optional[float] = None,
+    fallback_headless: Optional[bool] = None,
+    use_external_wsl_chrome: bool = False,
 ) -> Tuple[bool, Optional[Dict[str, str]], Optional[str]]:
     """主引擎 + DrissionPage 兜底的滑块验证编排。
 
@@ -180,14 +183,16 @@ def run_slider_verification_with_fallback(
 
     Returns:
         (是否成功, cookies 字典 | None, 通过引擎 | None)
-        通过引擎取值：'playwright'（主引擎）/ 'drissionpage'（兜底引擎）/ 'real_mouse'（真实鼠标）/ 'remote'（远程接口）/ None（未成功）
+        通过引擎取值：'wsl_chrome'（已登录的WSL Chrome）/ 'playwright'（主引擎）/
+        'drissionpage'（兜底引擎）/ 'real_mouse'（真实鼠标）/ 'remote'（远程接口）/
+        None（未成功）
     """
     # -1. 远程过滑块（可选，由全局配置 remote_config 触发）：
     #     已配置则优先调远程接口求解；超时/网络不可用 → 回退本机逻辑；
     #     非超时（远程有返回，无论成败）→ 直接采用远程结果，不回退。
     #     注意：远程接口自身（/internal/captcha/solve）调用本函数时不传 remote_config，
     #     从而避免“远程地址指回本机”造成的无限递归。
-    if remote_config:
+    if remote_config and not use_external_wsl_chrome:
         r_url = (remote_config.get("url") or "").strip()
         r_secret = (remote_config.get("secret") or "").strip()
         if r_url and r_secret:
@@ -240,7 +245,7 @@ def run_slider_verification_with_fallback(
     #    一旦开启且引擎可用：真实鼠标即为唯一引擎——成功返回成功；失败也【直接返回失败、不回退】
     #    原 CDP/DrissionPage 逻辑（避免低效且会被风控识破的 CDP 滑动；下次重试仍走真实鼠标）。
     #    仅当“开启了但引擎不可用”（非 Windows / 未装 pyautogui，属误配置）时，才回退原逻辑兜底。
-    if _real_mouse_enabled():
+    if not use_external_wsl_chrome and _real_mouse_enabled():
         real_mouse_available = False
         run_real_mouse_verification = None
         try:
@@ -282,14 +287,22 @@ def run_slider_verification_with_fallback(
             )
 
     # 1. Playwright 主引擎
+    effective_manual_takeover_seconds = (
+        _manual_takeover_seconds()
+        if manual_takeover_seconds is None
+        else max(0.0, min(120.0, float(manual_takeover_seconds)))
+    )
     ok, cookies = run_slider_verification(
         user_id, url, enable_learning, headless, browser_timeout,
         url_provider=url_provider,
         existing_cookies_str=existing_cookies_str,
-        manual_takeover_seconds=_manual_takeover_seconds(),
+        manual_takeover_seconds=effective_manual_takeover_seconds,
+        use_external_wsl_chrome=use_external_wsl_chrome,
     )
     if ok and _has_x5sec(cookies):
-        return True, cookies, "playwright"
+        return True, cookies, (
+            "wsl_chrome" if use_external_wsl_chrome else "playwright"
+        )
 
     # 验证链接已过期且无法自助重取：上报 url_expired，供远程调用方刷新URL后重试
     # （过期页无需再走兜底引擎，兜底同样会命中过期页，直接返回让调用方刷新链接更高效）
@@ -297,8 +310,17 @@ def run_slider_verification_with_fallback(
         logger.info(f"【{user_id}】主引擎检测到验证链接已过期，返回 url_expired")
         return False, None, "url_expired"
 
+    # 选择外部 WSL Chrome 时，它是唯一的本地执行环境。失败后回退到容器
+    # Chromium/DrissionPage 会重新引入不同的浏览器指纹、登录态与网络环境，
+    # 既无法证明 WSL 环境有效，也可能再次触发风控。
+    if use_external_wsl_chrome:
+        logger.info(f"【{user_id}】WSL Chrome 未通过，按配置不回退其他浏览器")
+        return False, None, "wsl_chrome"
+
     # 2. 判断是否需要兜底
     fallback_enabled, fb_headless, fb_timeout = _load_fallback_config()
+    if fallback_headless is not None:
+        fb_headless = bool(fallback_headless)
     if not fallback_enabled or not DRISSIONPAGE_AVAILABLE:
         if not fallback_enabled:
             logger.info(f"【{user_id}】DrissionPage 兜底未启用，返回主引擎结果")

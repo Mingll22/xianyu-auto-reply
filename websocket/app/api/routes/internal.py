@@ -92,6 +92,9 @@ def _run_remote_captcha_solve_worker(
     existing_cookies_str: str,
     device_id: str,
     weight_class: str,
+    headless: bool,
+    manual_takeover_seconds: float,
+    use_external_wsl_chrome: bool = False,
 ):
     """Serializable child-process entry for ``/captcha/solve``.
 
@@ -129,14 +132,17 @@ def _run_remote_captcha_solve_worker(
         url_provider = _remote_url_provider
 
     return run_slider_verification_with_fallback(
-        account_id,
-        url,
-        True,
-        False,
-        browser_timeout,
-        existing_cookies_str,
-        url_provider,
+        user_id=account_id,
+        url=url,
+        enable_learning=True,
+        headless=headless,
+        browser_timeout=browser_timeout,
+        existing_cookies_str=existing_cookies_str,
+        url_provider=url_provider,
         weight_class=weight_class,
+        manual_takeover_seconds=manual_takeover_seconds,
+        fallback_headless=headless,
+        use_external_wsl_chrome=use_external_wsl_chrome,
     )
 
 
@@ -405,7 +411,33 @@ async def solve_captcha(request: SolveCaptchaRequest):
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "", raw_id)[:64] or "external"
     timeout = max(20, min(int(request.browser_timeout or 40), 120))
     call_type = (request.call_type or "remote").strip() or "remote"
+    if call_type not in {"local", "remote"}:
+        call_type = "remote"
     call_user = (request.call_user or "").strip() or None
+
+    from app.core.config import get_settings
+    from common.services.captcha.runtime_config import (
+        EXTERNAL_WSL_CHROME_LOCK_ID,
+        load_captcha_browser_runtime_config,
+    )
+
+    settings = get_settings()
+    browser_runtime = await load_captcha_browser_runtime_config(
+        default_headless=bool(settings.browser_headless),
+        default_manual_takeover_seconds=float(
+            settings.captcha_manual_takeover_seconds
+        ),
+    )
+    browser_headless = bool(browser_runtime["headless"])
+    keep_challenge_open = bool(browser_runtime["keep_challenge_open"])
+    use_external_wsl_chrome = bool(browser_runtime["use_external_wsl_chrome"])
+    trigger_scene = "远程过滑块接口" if call_type == "remote" else "本机显式连接/Token刷新"
+    browser_mode = (
+        "WSL Chrome（有头外部CDP）"
+        if use_external_wsl_chrome
+        else ("无头" if browser_headless else "可见")
+    )
+    keep_label = "保留人工接管窗口" if keep_challenge_open else "不保留人工接管窗口"
 
     # 记录风控日志（处理中）
     log_id = None
@@ -415,7 +447,10 @@ async def solve_captcha(request: SolveCaptchaRequest):
         log_id = db_manager.add_risk_control_log(
             cookie_id=safe_id,
             event_type="slider_captcha",
-            event_description=f"触发场景: 远程过滑块接口, URL: {url}",
+            event_description=(
+                f"触发场景: {trigger_scene}; 浏览器: {browser_mode}; {keep_label}; "
+                "控制方式: CDP; 验证链接已脱敏"
+            ),
             processing_status="processing",
             call_type=call_type,
             call_user=call_user,
@@ -459,13 +494,18 @@ async def solve_captcha(request: SolveCaptchaRequest):
         # browser_timeout 是 Playwright 单引擎预算；总预算继续覆盖实际配置的
         # DrissionPage 兜底以及浏览器启动/同线程清理。外层监督器负责硬超时、
         # 请求取消和完整进程树回收，不能再退回不可取消线程池。
-        from app.core.config import get_settings
-
-        settings = get_settings()
         fallback_budget = 0
-        if settings.captcha_drissionpage_fallback_enabled:
+        if (
+            not use_external_wsl_chrome
+            and settings.captcha_drissionpage_fallback_enabled
+        ):
             fallback_budget = max(0, int(settings.captcha_drissionpage_timeout))
-        task_timeout = float(timeout + fallback_budget + 20)
+        task_timeout = float(
+            timeout
+            + fallback_budget
+            + float(browser_runtime["manual_takeover_seconds"])
+            + 20
+        )
         try:
             success, cookies, engine = await run_isolated_browser_task(
                 _run_remote_captcha_solve_worker,
@@ -475,8 +515,15 @@ async def solve_captcha(request: SolveCaptchaRequest):
                 existing_cookies_str,
                 device_id,
                 remote_weight_class,
+                browser_headless,
+                float(browser_runtime["manual_takeover_seconds"]),
+                use_external_wsl_chrome,
                 timeout=task_timeout,
-                account_id=safe_id,
+                account_id=(
+                    EXTERNAL_WSL_CHROME_LOCK_ID
+                    if use_external_wsl_chrome
+                    else safe_id
+                ),
             )
         except BrowserTaskTimeoutError:
             duration = _time.time() - start_ts

@@ -10,8 +10,11 @@ import os
 import random
 import re
 import time
+import json
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 from loguru import logger
 
@@ -24,6 +27,7 @@ from common.services.captcha.slider_elements import SliderElementFinder
 from common.services.captcha.verification_checker import VerificationChecker
 from common.services.captcha.history_manager import HistoryManager
 from common.utils.browser_utils import ensure_playwright_browser_path, get_chromium_executable_path, is_frozen
+from common.utils.goofish_browser_identity import chrome_major
 
 try:
     from playwright.sync_api import sync_playwright, Page, Browser, BrowserContext, ElementHandle
@@ -46,6 +50,60 @@ CAPTCHA_NOT_REQUIRED = "__CAPTCHA_NOT_REQUIRED__"
 # 以 engine='url_expired' 上报，最终让远程调用方据此刷新 URL 后重试。
 URL_EXPIRED = "__URL_EXPIRED__"
 
+DEFAULT_EXTERNAL_CDP_ENDPOINT = "http://host.docker.internal:9333"
+DEFAULT_EXTERNAL_CDP_HOST_HEADER = "127.0.0.1:9333"
+
+
+def _discover_external_cdp_websocket(
+    endpoint: Optional[str] = None,
+    host_header: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Discover the persistent WSL Chrome websocket without exposing it in UI.
+
+    Chrome's remote-debugging HTTP server rejects Docker's
+    ``host.docker.internal`` Host header.  The browser is intentionally bound
+    to WSL loopback, so the container reaches it through the Docker host alias
+    while presenting the loopback Host header expected by Chrome.
+    """
+    endpoint = (
+        endpoint
+        or os.environ.get("CAPTCHA_EXTERNAL_CDP_ENDPOINT")
+        or DEFAULT_EXTERNAL_CDP_ENDPOINT
+    ).strip().rstrip("/")
+    host_header = (
+        host_header
+        or os.environ.get("CAPTCHA_EXTERNAL_CDP_HOST_HEADER")
+        or DEFAULT_EXTERNAL_CDP_HOST_HEADER
+    ).strip()
+    parsed_endpoint = urlsplit(endpoint)
+    if parsed_endpoint.scheme not in {"http", "https"} or not parsed_endpoint.netloc:
+        raise ValueError("外部 WSL Chrome CDP 地址无效")
+    if any(char in host_header for char in "\r\n"):
+        raise ValueError("外部 WSL Chrome Host header 无效")
+
+    request = Request(
+        f"{endpoint}/json/version",
+        headers={"Host": host_header},
+    )
+    with urlopen(request, timeout=5) as response:
+        metadata = json.loads(response.read().decode("utf-8"))
+    websocket_url = str(metadata.get("webSocketDebuggerUrl") or "").strip()
+    parsed_ws = urlsplit(websocket_url)
+    if parsed_ws.scheme not in {"ws", "wss"} or not parsed_ws.path:
+        raise RuntimeError("WSL Chrome 未返回可用的 CDP websocket")
+
+    transport_scheme = "wss" if parsed_endpoint.scheme == "https" else "ws"
+    rewritten = urlunsplit(
+        (
+            transport_scheme,
+            parsed_endpoint.netloc,
+            parsed_ws.path,
+            parsed_ws.query,
+            parsed_ws.fragment,
+        )
+    )
+    return rewritten, host_header
+
 
 class PlaywrightSliderService:
     """Playwright滑块验证服务"""
@@ -55,19 +113,15 @@ class PlaywrightSliderService:
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
-        "--disable-accelerated-2d-canvas",
         "--no-first-run",
         "--no-zygote",
-        "--disable-gpu",
         "--disable-web-security",
-        "--disable-features=VizDisplayCompositor",
         "--start-maximized",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--disable-blink-features=AutomationControlled",
         "--disable-extensions",
-        "--disable-plugins",
         "--disable-default-apps",
         "--disable-sync",
         "--disable-translate",
@@ -75,8 +129,6 @@ class PlaywrightSliderService:
         "--mute-audio",
         "--no-default-browser-check",
         "--disable-logging",
-        "--disable-permissions-api",
-        "--disable-notifications",
         "--disable-popup-blocking",
         "--disable-prompt-on-repost",
         "--disable-hang-monitor",
@@ -106,7 +158,8 @@ class PlaywrightSliderService:
         self,
         user_id: str = "default",
         enable_learning: bool = True,
-        headless: bool = True
+        headless: bool = True,
+        use_external_wsl_chrome: bool = False,
     ):
         """
         初始化滑块验证服务
@@ -121,11 +174,18 @@ class PlaywrightSliderService:
 
         self.user_id = user_id
         self.enable_learning = enable_learning
-        # Docker环境下强制无头模式（容器内无显示器，有头模式会报错）
-        if not headless and os.environ.get("BROWSER_HEADLESS", "").lower() == "true":
+        self.use_external_wsl_chrome = bool(use_external_wsl_chrome)
+        # 外部 WSL Chrome 已由桌面会话以有头模式启动；只有项目自己启动
+        # Chromium 时才受容器 BROWSER_HEADLESS 默认值约束。
+        if (
+            not self.use_external_wsl_chrome
+            and not headless
+            and os.environ.get("BROWSER_HEADLESS", "").lower() == "true"
+        ):
             logger.info(f"【{user_id}】检测到BROWSER_HEADLESS=true，强制使用无头模式")
             headless = True
-        self.headless = headless
+        self.headless = False if self.use_external_wsl_chrome else headless
+        self._external_cdp_connected = False
 
         self.pure_user_id = concurrency_manager._extract_pure_user_id(user_id)
 
@@ -133,6 +193,7 @@ class PlaywrightSliderService:
         self.browser: Optional[Browser] = None
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
+        self.cdp_session = None
 
         # 持久化用户数据目录（参照旧框架）
         self.user_data_dir = os.path.join(os.getcwd(), 'browser_data', f'user_{self.pure_user_id}')
@@ -261,6 +322,33 @@ class PlaywrightSliderService:
             self.playwright = sync_playwright().start()
             logger.info(f"【{self.pure_user_id}】Playwright启动成功")
 
+            if self.use_external_wsl_chrome:
+                websocket_url, host_header = _discover_external_cdp_websocket()
+                logger.info(
+                    f"【{self.pure_user_id}】连接已登录的 WSL Chrome（有头外部 CDP）"
+                )
+                self.browser = self.playwright.chromium.connect_over_cdp(
+                    websocket_url,
+                    headers={"Host": host_header},
+                    timeout=10000,
+                )
+                # From this point cleanup must never close the persistent
+                # context, even if creating the dedicated tab fails.
+                self._external_cdp_connected = True
+                if not self.browser.contexts:
+                    raise RuntimeError("WSL Chrome 没有可复用的浏览器上下文")
+                self.context = self.browser.contexts[0]
+                self.page = self.context.new_page()
+                if not self.page:
+                    raise RuntimeError("WSL Chrome 验证页面创建失败")
+                logger.info(
+                    f"【{self.pure_user_id}】WSL Chrome 验证标签页已创建；"
+                    "保留浏览器原始登录态、UA 与语言环境"
+                )
+                self.element_finder = SliderElementFinder(self.page, self.user_id)
+                self.verification_checker = VerificationChecker(self.page, self.user_id)
+                return self.page
+
             browser_features = get_random_browser_features()
 
             # 构建启动参数
@@ -277,7 +365,7 @@ class PlaywrightSliderService:
                 'headless': self.headless,
                 'args': args,
                 'viewport': {'width': 1980, 'height': 1024},
-                'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+                'user_agent': browser_features['user_agent'],
                 'locale': 'zh-CN',
                 'accept_downloads': True,
                 'ignore_https_errors': True,
@@ -341,6 +429,49 @@ class PlaywrightSliderService:
             if not self.page:
                 raise Exception("页面创建失败")
             logger.info(f"【{self.pure_user_id}】页面创建成功（{'最大化窗口模式' if not self.headless else '无头模式'}）")
+
+            # ``user_agent`` 只覆盖传统 UA。Chromium 仍可能在 UA-CH 中暴露
+            # HeadlessChrome/真实二进制版本，形成请求头与页面脚本不一致。
+            try:
+                major = str(chrome_major())
+                brands = [
+                    {"brand": "Not;A=Brand", "version": "99"},
+                    {"brand": "Google Chrome", "version": major},
+                    {"brand": "Chromium", "version": major},
+                ]
+                full_version = f"{major}.0.0.0"
+                self.cdp_session = self.context.new_cdp_session(self.page)
+                self.cdp_session.send(
+                    "Emulation.setUserAgentOverride",
+                    {
+                        "userAgent": browser_features["user_agent"],
+                        "acceptLanguage": browser_features["accept_lang"],
+                        "platform": "Win32",
+                        "userAgentMetadata": {
+                            "brands": brands,
+                            "fullVersionList": [
+                                {"brand": "Not;A=Brand", "version": "99.0.0.0"},
+                                {"brand": "Google Chrome", "version": full_version},
+                                {"brand": "Chromium", "version": full_version},
+                            ],
+                            "fullVersion": full_version,
+                            "platform": "Windows",
+                            "platformVersion": "10.0.0",
+                            "architecture": "x86",
+                            "model": "",
+                            "mobile": False,
+                            "bitness": "64",
+                            "wow64": False,
+                        },
+                    },
+                )
+                logger.info(
+                    f"【{self.pure_user_id}】浏览器 UA/UA-CH 已统一为 Chrome {major}"
+                )
+            except Exception as cdp_e:
+                logger.warning(
+                    f"【{self.pure_user_id}】统一 UA metadata 失败: {type(cdp_e).__name__}"
+                )
 
             # 添加增强反检测脚本（密码登录时不需要，参照旧框架）
             if add_stealth_script:
@@ -547,7 +678,13 @@ class PlaywrightSliderService:
         try:
             # 初始化浏览器
             self.init_browser()
-            self._inject_cookies_from_string(existing_cookies_str)
+            if self.use_external_wsl_chrome:
+                logger.info(
+                    f"【{self.pure_user_id}】复用 WSL Chrome 自身登录态，"
+                    "不向该浏览器注入项目 Cookie"
+                )
+            else:
+                self._inject_cookies_from_string(existing_cookies_str)
             # Freeze the caller/profile state before navigation.  Both manual
             # and automatic completion must prove that this attempt changed
             # x5sec; a value already present in the profile is not evidence.
@@ -652,21 +789,8 @@ class PlaywrightSliderService:
                 return False, None
             if any(keyword in page_content for keyword in ["验证码", "captcha", "滑块", "slider"]):
                 logger.info(f"【{self.pure_user_id}】页面内容包含验证码相关关键词")
-
-                manual_cookies = self._wait_for_manual_takeover(
-                    browser_start_time,
-                    browser_timeout,
-                    manual_takeover_seconds,
-                    attempt_cookies_before,
-                )
-                if manual_cookies:
-                    logger.info(
-                        f"【{self.pure_user_id}】人工观察窗口内检测到风控真通过，"
-                        "采用本轮新 x5sec（值已脱敏）"
-                    )
-                    return True, manual_cookies
-
-                # 处理滑块验证（带超时检查）
+                # 新鲜验证链接先立即用于自动滑动。旧流程会先空等完整人工窗口，
+                # 使短时效 challenge 在自动动作发生前已经老化，并吞掉一半引擎预算。
                 success = self._solve_slider_with_timeout(browser_start_time, browser_timeout)
 
                 if success:
@@ -704,6 +828,36 @@ class PlaywrightSliderService:
                     return True, changed
                 else:
                     logger.warning(f"【{self.pure_user_id}】滑块验证失败")
+
+                    # 可见调试模式下，自动动作失败后再刷新一条 challenge，留给
+                    # 操作者人工接管。人工窗口使用独立预算，并继续要求页面离开
+                    # punish 且本轮收到新 x5sec，不能把纯视觉变化当成功。
+                    if not self.headless and manual_takeover_seconds > 0:
+                        manual_before = self._read_all_cookies_dict()
+                        retry_url = _get_fresh_url()
+                        if retry_url == CAPTCHA_NOT_REQUIRED:
+                            logger.info(
+                                f"【{self.pure_user_id}】自动滑动后重取链接时 token 已可用，"
+                                "无需人工接管"
+                            )
+                            return True, None
+                        if retry_url:
+                            manual_start = time.time()
+                            browser_start_time = manual_start
+                            page_content = _load_and_read(retry_url)
+                            if page_content is not None:
+                                manual_cookies = self._wait_for_manual_takeover(
+                                    manual_start,
+                                    max(1, int(manual_takeover_seconds)),
+                                    manual_takeover_seconds,
+                                    manual_before,
+                                )
+                                if manual_cookies:
+                                    logger.info(
+                                        f"【{self.pure_user_id}】人工接管窗口内检测到风控真通过，"
+                                        "采用本轮新 x5sec（值已脱敏）"
+                                    )
+                                    return True, manual_cookies
                     return False, None
             else:
                 logger.info(f"【{self.pure_user_id}】页面内容不包含验证码相关关键词，可能不需要验证")
@@ -734,10 +888,8 @@ class PlaywrightSliderService:
         if self.headless or requested_seconds <= 0 or not self.context or not self.page:
             return None
 
-        # Preserve enough of the caller's browser budget for one automatic
-        # attempt if no human interaction occurs.
         remaining = max(0.0, float(browser_timeout) - (time.time() - browser_start_time))
-        wait_seconds = min(float(requested_seconds), max(0.0, remaining - 10.0))
+        wait_seconds = min(float(requested_seconds), remaining)
         if wait_seconds <= 0:
             return None
 
@@ -1002,10 +1154,13 @@ class PlaywrightSliderService:
                         continue
 
                     # 检查验证结果
-                    # 二次确认（等 x5sec 落盘）的等待上限按"距浏览器超时的剩余预算"动态给定，
-                    # 预留 3 秒安全边际给后续取 cookie，避免二次确认等太久被超时守护强杀。
+                    # 服务端拒绝通常会立即保留 punish 页面。单次确认最多 5 秒，
+                    # 避免第一次视觉变化耗尽全部预算，让后续重试永远无法执行。
                     elapsed = time.time() - browser_start_time
-                    confirm_budget = max(1.0, browser_timeout - elapsed - 3.0)
+                    confirm_budget = min(
+                        5.0,
+                        max(1.0, browser_timeout - elapsed - 3.0),
+                    )
                     success = self.verification_checker.check_verification_success_fast(
                         slider_button, max_confirm_wait=confirm_budget
                     )
@@ -1179,27 +1334,6 @@ class PlaywrightSliderService:
                 self.page.mouse.up()
                 time.sleep(random.uniform(0.01, 0.03))
 
-                # 触发click事件
-                try:
-                    slider_button.evaluate(f"""
-                        (slider) => {{
-                            const event = new MouseEvent('click', {{
-                                bubbles: true,
-                                cancelable: true,
-                                view: window,
-                                clientX: {current_x},
-                                clientY: {current_y},
-                                button: 0
-                            }});
-                            slider.dispatchEvent(event);
-                        }}
-                    """)
-                except Exception as e:
-                    logger.debug(
-                        f"【{self.pure_user_id}】触发click事件失败（可忽略）: "
-                        f"{type(e).__name__}"
-                    )
-
                 elapsed_time = time.time() - start_time
                 logger.info(f"【{self.pure_user_id}】滑动完成: 耗时={elapsed_time:.2f}秒, 最终位置=({current_x:.1f}, {current_y:.1f})")
 
@@ -1305,6 +1439,13 @@ class PlaywrightSliderService:
     def _cleanup(self):
         """清理资源 - 与旧框架保持一致的简洁实现"""
         pure_id = getattr(self, 'pure_user_id', 'unknown')
+
+        if getattr(self, 'cdp_session', None):
+            try:
+                self.cdp_session.detach()
+            except Exception:
+                pass
+            self.cdp_session = None
         
         # 关闭页面
         try:
@@ -1317,22 +1458,29 @@ class PlaywrightSliderService:
             if "cannot switch to a different thread" not in str(e):
                 logger.warning(f"【{pure_id}】关闭页面时出错: {type(e).__name__}")
 
-        # 关闭上下文（持久化上下文模式下，关闭context即可）
-        try:
-            if hasattr(self, 'context') and self.context:
-                self.context.close()
-                logger.debug(f"【{pure_id}】上下文已关闭")
-                self.context = None
-        except Exception as e:
-            # 忽略线程错误，这是正常的清理过程
-            if "cannot switch to a different thread" not in str(e):
-                logger.warning(f"【{pure_id}】关闭上下文时出错: {type(e).__name__}")
+        # 外部 CDP 模式复用用户正在使用的持久浏览器上下文，只关闭本次创建的
+        # 标签页，绝不能 context.close() 结束整个 WSL Chrome 会话。
+        if getattr(self, '_external_cdp_connected', False):
+            self.context = None
+        else:
+            try:
+                if hasattr(self, 'context') and self.context:
+                    self.context.close()
+                    logger.debug(f"【{pure_id}】上下文已关闭")
+                    self.context = None
+            except Exception as e:
+                # 忽略线程错误，这是正常的清理过程
+                if "cannot switch to a different thread" not in str(e):
+                    logger.warning(f"【{pure_id}】关闭上下文时出错: {type(e).__name__}")
 
         # 持久化上下文模式下，browser可能为None，跳过关闭
         try:
             if hasattr(self, 'browser') and self.browser:
                 self.browser.close()
-                logger.info(f"【{pure_id}】浏览器已关闭")
+                logger.info(
+                    f"【{pure_id}】"
+                    f"{'已断开 WSL Chrome CDP（浏览器保持运行）' if getattr(self, '_external_cdp_connected', False) else '浏览器已关闭'}"
+                )
                 self.browser = None
         except Exception as e:
             # 忽略线程错误，这是正常的清理过程
@@ -1424,6 +1572,7 @@ def run_slider_verification(
     url_provider: Optional[Callable[[], Optional[str]]] = None,
     existing_cookies_str: str = "",
     manual_takeover_seconds: float = 0.0,
+    use_external_wsl_chrome: bool = False,
 ) -> Tuple[bool, Optional[Dict[str, str]]]:
     """在独立进程中运行滑块验证（模块级别函数，支持ProcessPoolExecutor）
     
@@ -1444,7 +1593,8 @@ def run_slider_verification(
         slider = PlaywrightSliderService(
             user_id=user_id,
             enable_learning=enable_learning,
-            headless=headless
+            headless=headless,
+            use_external_wsl_chrome=use_external_wsl_chrome,
         )
         return slider.run(
             url,

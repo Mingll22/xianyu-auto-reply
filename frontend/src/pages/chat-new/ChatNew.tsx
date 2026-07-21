@@ -317,6 +317,25 @@ function ChatNewWorkspace() {
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ==================== 连接/断开 ====================
+  const connectFailureMessage = (result: Awaited<ReturnType<typeof connectAccount>>) => {
+    const retryHint = result.retry_after_seconds
+      ? `，约 ${result.retry_after_seconds} 秒后可重试`
+      : ''
+    switch (result.connector_error_code) {
+      case 'connector_requires_manual_verification':
+        return `平台要求安全验证，请先完成账号验证${retryHint}`
+      case 'connector_token_rejected':
+        return '账号登录状态已失效，请更新账号凭证后再连接'
+      case 'connector_cookie_missing':
+      case 'connector_configuration_invalid':
+        return '账号登录信息不完整，请先更新账号凭证'
+      case 'connector_unavailable':
+        return `即时消息连接暂时不可用，请稍后重试${retryHint}`
+      default:
+        return result.message || '连接失败'
+    }
+  }
+
   const handleConnect = async (accountId: string) => {
     setConnectingId(accountId)
     try {
@@ -329,7 +348,7 @@ function ChatNewWorkspace() {
         // 手机端：连接成功后自动切到"会话"Tab（桌面端不受影响）
         setMobileTab('convs')
       } else {
-        addToast({ message: res.message || '连接失败', type: 'error' })
+        addToast({ message: connectFailureMessage(res), type: 'error' })
       }
     } catch (e: any) {
       addToast({ message: e.message || '连接失败', type: 'error' })

@@ -19,6 +19,12 @@ from app.api import deps
 from app.services.websocket_client import websocket_client
 from common.models.user import User
 from common.schemas.common import ApiResponse
+from common.services.captcha.runtime_config import (
+    BROWSER_HEADLESS_KEY,
+    KEEP_CHALLENGE_OPEN_KEY,
+    USE_EXTERNAL_WSL_CHROME_KEY,
+    parse_bool,
+)
 
 router = APIRouter(prefix="/captcha", tags=["验证码"])
 
@@ -68,6 +74,9 @@ class RemoteConfigUpdate(BaseModel):
     # real_mouse 过滑块本地/远程排队权重（>=0），多来源同时排队时按比例放行，默认 1:1
     local_weight: float = 1
     remote_weight: float = 1
+    browser_headless: bool = False
+    keep_challenge_open: bool = True
+    use_external_wsl_chrome: bool = False
 
 
 # 远程过滑块全局配置存储 key（system_settings，全局唯一，仅管理员可读写）
@@ -600,6 +609,9 @@ async def get_remote_config(
                 REMOTE_CONFIG_PASS_COOKIES_KEY,
                 REMOTE_CONFIG_WEIGHT_LOCAL_KEY,
                 REMOTE_CONFIG_WEIGHT_REMOTE_KEY,
+                BROWSER_HEADLESS_KEY,
+                KEEP_CHALLENGE_OPEN_KEY,
+                USE_EXTERNAL_WSL_CHROME_KEY,
             ])
         )
     )).scalars().all()
@@ -610,6 +622,11 @@ async def get_remote_config(
         "pass_cookies": (m.get(REMOTE_CONFIG_PASS_COOKIES_KEY, "") or "").strip().lower() == "true",
         "local_weight": _sanitize_weight(m.get(REMOTE_CONFIG_WEIGHT_LOCAL_KEY), 1.0),
         "remote_weight": _sanitize_weight(m.get(REMOTE_CONFIG_WEIGHT_REMOTE_KEY), 1.0),
+        "browser_headless": parse_bool(m.get(BROWSER_HEADLESS_KEY), False),
+        "keep_challenge_open": parse_bool(m.get(KEEP_CHALLENGE_OPEN_KEY), True),
+        "use_external_wsl_chrome": parse_bool(
+            m.get(USE_EXTERNAL_WSL_CHROME_KEY), False
+        ),
     })
 
 
@@ -640,5 +657,20 @@ async def update_remote_config(
         REMOTE_CONFIG_WEIGHT_REMOTE_KEY,
         str(_sanitize_weight(request.remote_weight, 1.0)),
         "real_mouse过滑块远程排队权重",
+    )
+    await svc.set_setting(
+        BROWSER_HEADLESS_KEY,
+        "true" if request.browser_headless else "false",
+        "滑块验证浏览器是否无头运行",
+    )
+    await svc.set_setting(
+        KEEP_CHALLENGE_OPEN_KEY,
+        "true" if request.keep_challenge_open else "false",
+        "可见滑块浏览器是否保留有界人工接管窗口",
+    )
+    await svc.set_setting(
+        USE_EXTERNAL_WSL_CHROME_KEY,
+        "true" if request.use_external_wsl_chrome else "false",
+        "滑块验证是否复用WSL有头Chrome",
     )
     return ApiResponse(success=True, message="保存成功")

@@ -29,6 +29,13 @@ class ImSessionManager:
 
     _instance: Optional["ImSessionManager"] = None
 
+    _RETRYABLE_REASON = {
+        "connector_requires_manual_verification",
+        "connector_token_rejected",
+        "connector_unavailable",
+        "connector_error",
+    }
+
     def __init__(self):
         # account_id -> GoofishImClient
         self.clients: Dict[str, GoofishImClient] = {}
@@ -81,11 +88,20 @@ class ImSessionManager:
 
             failed_at = self._connect_failures.get(account_id)
             if failed_at is not None:
+                failure_reason = self._connect_failure_reasons.get(account_id)
                 remaining = CONNECT_FAILURE_COOLDOWN_SECONDS - (
                     time.monotonic() - failed_at
                 )
+                # 后台同步/自动重连不具备发起交互验证的权限。一旦账号已明确
+                # 进入人工验证状态，就保持锁定；只有用户显式连接
+                # (allow_captcha=True) 才能在冷却后重新探测平台状态。
+                if failure_reason == "connector_requires_manual_verification" and not allow_captcha:
+                    raise ImManualVerificationRequiredError(
+                        "平台要求交互式安全验证，后台自动重试已暂停；"
+                        "请由用户显式完成账号验证"
+                    )
                 if remaining > 0:
-                    if self._connect_failure_reasons.get(account_id) == "manual_verification":
+                    if failure_reason == "connector_requires_manual_verification":
                         raise ImManualVerificationRequiredError(
                             "平台要求交互式安全验证，自动重试已暂停；"
                             f"请完成账号验证后等待 {max(1, int(remaining + 0.999))} 秒再连接"
@@ -106,14 +122,20 @@ class ImSessionManager:
             success = await client.connect(allow_captcha=allow_captcha)
             if not success:
                 self._connect_failures[account_id] = time.monotonic()
-                if client.requires_manual_verification:
-                    self._connect_failure_reasons[account_id] = "manual_verification"
+                failure_reason = (
+                    "connector_requires_manual_verification"
+                    if client.requires_manual_verification
+                    else client.last_connect_error_code
+                )
+                if failure_reason not in self._RETRYABLE_REASON:
+                    failure_reason = "connector_unavailable"
+                self._connect_failure_reasons[account_id] = failure_reason
+                if failure_reason == "connector_requires_manual_verification":
                     raise ImManualVerificationRequiredError(
                         "平台要求交互式安全验证，自动重试已暂停；"
                         "自动保活不能代替平台验证"
                     )
-                self._connect_failure_reasons[account_id] = "connect_failed"
-                raise Exception(f"IM连接失败: {account_id}")
+                raise Exception("IM连接失败")
 
             self._connect_failures.pop(account_id, None)
             self._connect_failure_reasons.pop(account_id, None)
@@ -123,6 +145,25 @@ class ImSessionManager:
             # 连接成功后，如果有前端WS客户端在等待，挂载推送回调
             await self._setup_push_callback_after_connect(account_id, client)
             return client
+
+    def get_connect_failure_context(self, account_id: str) -> dict[str, object] | None:
+        failure_reason = self._connect_failure_reasons.get(account_id)
+        if not failure_reason:
+            return None
+
+        remaining = None
+        failed_at = self._connect_failures.get(account_id)
+        if failed_at is not None:
+            delta = CONNECT_FAILURE_COOLDOWN_SECONDS - (time.monotonic() - failed_at)
+            if delta > 0:
+                remaining = max(1, int(delta + 0.999))
+
+        payload: dict[str, object] = {
+            "connector_error_code": failure_reason,
+        }
+        if remaining is not None:
+            payload["retry_after_seconds"] = remaining
+        return payload
 
     async def disconnect(self, account_id: str):
         """

@@ -38,8 +38,11 @@ class XYRiskControlLog(Base):
     event_description: Mapped[str | None] = mapped_column(Text, comment="事件描述")
     processing_result: Mapped[str | None] = mapped_column(Text, comment="处理结果")
     processing_status: Mapped[str] = mapped_column(String(32), default="processing", comment="处理状态")
-    # 验证通过的引擎：playwright-主引擎 / drissionpage-兜底引擎 / real_mouse-真人鼠标引擎；未涉及验证或失败时为 NULL
-    captcha_engine: Mapped[str | None] = mapped_column(String(32), comment="验证通过引擎：playwright-主引擎/drissionpage-兜底引擎/real_mouse-真人鼠标引擎")
+    # 验证执行引擎；失败时也可保留 wsl_chrome 以证明没有回退到其他环境。
+    captcha_engine: Mapped[str | None] = mapped_column(
+        String(32),
+        comment="验证引擎：wsl_chrome/playwright/drissionpage/real_mouse/remote",
+    )
     # 调用类型：local-本机（系统内部触发）/ remote-远程（外部凭秘钥调用过滑块接口）
     call_type: Mapped[str] = mapped_column(String(16), default="local", comment="调用类型：local-本机/remote-远程(外部凭秘钥调用)")
     # 调用用户：仅远程调用时记录，按传入秘钥查到的用户名；本机调用为 NULL

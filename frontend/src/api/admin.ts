@@ -150,7 +150,16 @@ export const testRemoteSliderSolve = async (
 }
 
 // 读取远程过滑块全局配置（仅管理员）
-export const getRemoteCaptchaConfig = async (): Promise<ApiResponse<{ url: string; secret_key: string; pass_cookies: boolean; local_weight: number; remote_weight: number }>> => {
+export const getRemoteCaptchaConfig = async (): Promise<ApiResponse<{
+  url: string
+  secret_key: string
+  pass_cookies: boolean
+  local_weight: number
+  remote_weight: number
+  browser_headless: boolean
+  keep_challenge_open: boolean
+  use_external_wsl_chrome: boolean
+}>> => {
   return get(`${API_PREFIX}/captcha/remote-config`)
 }
 
@@ -162,8 +171,20 @@ export const saveRemoteCaptchaConfig = async (
   pass_cookies: boolean,
   local_weight: number,
   remote_weight: number,
+  browser_headless: boolean,
+  keep_challenge_open: boolean,
+  use_external_wsl_chrome: boolean,
 ): Promise<ApiResponse> => {
-  return put(`${API_PREFIX}/captcha/remote-config`, { url, secret_key, pass_cookies, local_weight, remote_weight })
+  return put(`${API_PREFIX}/captcha/remote-config`, {
+    url,
+    secret_key,
+    pass_cookies,
+    local_weight,
+    remote_weight,
+    browser_headless,
+    keep_challenge_open,
+    use_external_wsl_chrome,
+  })
 }
 
 // ========== 风控日志 ==========
