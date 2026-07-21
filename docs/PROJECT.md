@@ -62,11 +62,11 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - Provider 输出状态明确区分 `CALL_TOOL`、`CONTINUE`、`ANSWER`、`CORRECT_ANSWER`。完整 `ANSWER` 直接进入安全校验，不再额外调用 final generation；只有工具结果评估没有用户可见正文时才执行独立回答生成，校验修正继续作为独立模型调用。
 - 新 Debug Event 受控保存各 Step 专属的数据流快照：运行环境加载完整展示当前业务 Prompt、公开销售政策和实际选中的回复策略内容；模型步骤保存安全消息与解析输出，工具步骤保存稳定工具名及映射后参数/结果，校验步骤保存候选回复和逐条证据。平台安全 Prompt 仍只显示隐藏标识和 hash；禁止 reasoning_content、Credential、Authorization/Cookie、raw Provider/库存响应及受保护价格。
 - 当前业务 Prompt 要求所有商品事实由工具 grounding；对 `V3`、`Pro`、`98` 等模糊型号优先澄清品牌、完整型号或商品类型，禁止幻觉补全。商品库无结果、Prompt injection 和价格未就绪均采用明确的 fail-closed 回复。
-- Agent 商品配置已拆为模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略六个独立页面；Agent 概览同时展示咨询任务、模型调用、工具调用的 1d/7d/30d 数据库聚合健康矩阵。
+- Agent 商品配置已拆为模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略六个独立页面；Agent 概览同时展示咨询任务、模型调用、工具调用的 1d/7d/30d 数据库聚合健康矩阵。矩阵统一以 Run 的实际开始时间分桶，Tool Call 继承所属 Run 的时钟事实，避免 MySQL 本地 `created_at` 被误当 UTC 后落到未来；24h、7d、30d 分别固定为 24 个 1h、21 个 8h、30 个 1d 时段，区间总计与桶内数据使用同一边界。
 - 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；主搜索只在提交或回车后请求，输入过程不逐字调用商品源。分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
 - 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
-- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v6` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或口语化说明拿不准，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。完整契约见 `docs/agent-safety-policy-v6.md`。
+- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v7` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。v7 将旧注册表的回复片段上限确定性升级为 5，使“最多 4 个商品 + 1 句补充”与 fallback、最终校验保持一致；失败 Run 的对话主视图直接投影 Execution Event 中最新一条非空安全候选及拦截原因，历史未保存候选仍明确显示不可恢复。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或口语化说明拿不准，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。完整检查器契约沿用 `docs/agent-safety-policy-v6.md`，本节记录当前注册表版本与迁移差异。
 - 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～5 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
 - 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多五条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
@@ -84,7 +84,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 6. 关键工程约束
 
-### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v6 取代）
+### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v7 取代）
 
 以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v6.md`。
 

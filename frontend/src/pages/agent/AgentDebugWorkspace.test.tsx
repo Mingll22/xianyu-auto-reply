@@ -5,6 +5,7 @@ import { AgentExecutionStepDrawer } from './AgentExecutionStepDrawer'
 import { AgentExecutionStepTimeline } from './AgentExecutionStepTimeline'
 import { AgentPageHeader, AgentPageShell } from './AgentPageLayout'
 import { presentAgentError } from './agentErrorPresentation'
+import { blockedCandidateFromTrace } from './AgentDebugPage'
 
 describe('Agent debug workspace contracts', () => {
   it('uses a full-width shared shell for ordinary and workspace pages', () => {
@@ -78,5 +79,14 @@ describe('Agent debug workspace contracts', () => {
     expect(presentAgentError('provider_schema_incompatible')?.retryable).toBe(false)
     expect(presentAgentError('source_timeout')?.stage).toBe('tool_execution')
     expect(presentAgentError('source_schema_invalid')?.action).toContain('响应映射')
+  })
+
+  it('projects the latest non-empty blocked candidate into the failed run card', () => {
+    const steps: DebugTraceEvent[] = [
+      { sequence: 1, status: 'failed', title: '回复安全校验', summary: '候选回复为空', detail: { candidate_answer: '' } },
+      { sequence: 2, status: 'failed', title: '回复安全复验', summary: '片段过多', detail: { candidate_answer: '商品一；商品二；商品三；商品四' } },
+    ]
+
+    expect(blockedCandidateFromTrace(steps)).toBe('商品一；商品二；商品三；商品四')
   })
 })

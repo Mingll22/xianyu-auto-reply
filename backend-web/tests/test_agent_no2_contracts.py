@@ -161,7 +161,7 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert SAFETY_REGISTRY_VERSION == "agent-safety-v6"
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v7"
     assert len([rule for rule in rules if rule["hard_rule"]]) == 8
     assert {rule["code"] for rule in rules} >= {
         "grounded_product_claims",
@@ -390,6 +390,15 @@ def test_safety_registry_v2_upgrade_replaces_old_metadata_but_keeps_owner_values
     assert current["example"]
     assert current["enabled"] is False
     assert current["value"] == 120
+
+
+def test_v7_upgrade_aligns_legacy_reply_segments_with_four_product_contract() -> None:
+    legacy_rules = default_safety_policy_rules()
+    next(rule for rule in legacy_rules if rule["code"] == "reply_segment_count")["value"] = 3
+
+    upgraded = upgrade_safety_policy_rules(legacy_rules, "agent-safety-v6")
+
+    assert next(rule for rule in upgraded if rule["code"] == "reply_segment_count")["value"] == 5
 
 
 def test_missing_policy_validation_is_owned_by_the_service_policy_rule() -> None:
@@ -682,7 +691,7 @@ def test_admin_product_catalog_accepts_fixed_twenty_item_page() -> None:
 def test_health_matrix_has_exact_bucket_contracts() -> None:
     assert AgentObservabilityService._range_definition("24h") == (24, timedelta(hours=1))
     assert AgentObservabilityService._range_definition("7d") == (21, timedelta(hours=8))
-    assert AgentObservabilityService._range_definition("30d") == (90, timedelta(hours=8))
+    assert AgentObservabilityService._range_definition("30d") == (30, timedelta(days=1))
 
 
 def test_health_bucket_reports_cache_p95_and_tool_results() -> None:
@@ -697,17 +706,25 @@ def test_health_bucket_reports_cache_p95_and_tool_results() -> None:
         SimpleNamespace(status="validation_failed", total_duration_ms=900, completed_at=end, finished_at=end),
     ]
     tools = [
-        SimpleNamespace(success=True, latency_ms=40, tool_name="product.search_products", result_summary_json={"result_count": 3}, created_at=end),
-        SimpleNamespace(success=False, latency_ms=60, tool_name="product.search_products", result_summary_json={}, created_at=end),
+        SimpleNamespace(id=21, success=True, latency_ms=40, tool_name="product.search_products", result_summary_json={"result_count": 3}, created_at=end),
+        SimpleNamespace(id=22, success=False, latency_ms=60, tool_name="product.search_products", result_summary_json={}, created_at=end),
     ]
-    bucket = AgentObservabilityService._metric_bucket(start, end, providers, runs, tools)
+    actual_tool_time = end - timedelta(minutes=5)
+    bucket = AgentObservabilityService._metric_bucket(
+        start,
+        end,
+        providers,
+        runs,
+        tools,
+        {21: actual_tool_time, 22: actual_tool_time},
+    )
     assert bucket.agent_success_rate == 0.5
     assert bucket.agent_p95_latency_ms == 900
     assert bucket.provider_p95_latency_ms == 300
     assert bucket.tool_p95_latency_ms == 60
     assert bucket.agent_last_completed_at == end
     assert bucket.provider_last_completed_at == end
-    assert bucket.tool_last_completed_at == end
+    assert bucket.tool_last_completed_at == actual_tool_time
     assert bucket.cache_rate == 0.4
     assert bucket.tool_result_count == 3
     assert bucket.tool_name_summary == {"product.search_products": 2}

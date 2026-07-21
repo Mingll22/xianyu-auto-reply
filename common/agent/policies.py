@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 
-SAFETY_REGISTRY_VERSION = "agent-safety-v6"
+SAFETY_REGISTRY_VERSION = "agent-safety-v7"
 DELIMITER_VERSION = "fullwidth-semicolon-v1"
 
 
@@ -245,6 +245,12 @@ def upgrade_safety_policy_rules(rules: Iterable[dict[str, Any]], registry_versio
             for key in ("value", "min_value", "max_value"):
                 if key in rule and key in previous:
                     rule[key] = previous[key]
+            # v7 aligns the persisted reply-group limit with the product-list
+            # contract: up to four products plus one short follow-up.  Older
+            # registries used three segments, which made the deterministic
+            # four-product fallback fail its own output validator.
+            if rule["code"] == "reply_segment_count":
+                rule["value"] = 5
         previous_keywords = previous.get("owner_keywords")
         if "owner_keywords" in rule["editable_fields"] and isinstance(previous_keywords, list):
             rule["owner_keywords"] = previous_keywords

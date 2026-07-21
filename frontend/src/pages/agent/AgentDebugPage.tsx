@@ -264,12 +264,16 @@ function HeaderFact({
 
 function RunFailure({
   run,
+  blockedCandidate,
+  failureReason,
   busy,
   onRerun,
   onNavigate,
   onOpenFailure,
 }: {
   run: DebugRunHistory;
+  blockedCandidate?: string | null;
+  failureReason?: string | null;
   busy: boolean;
   onRerun: () => void;
   onNavigate: (path: string) => void;
@@ -291,6 +295,13 @@ function RunFailure({
       <div className="min-w-0 self-center">
         <div className="flex items-center gap-2"><span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-rose-700">Failed</span><p className="font-semibold">{error?.message || "本次运行未生成回答"}</p></div>
         <p className="mt-2 leading-6 opacity-90">{error?.safe_detail || "运行在生成最终回答前结束。"}</p>
+        {blockedCandidate && (
+          <div className="mt-3 rounded-xl border border-rose-200/80 bg-white/85 px-3.5 py-3 shadow-sm dark:border-rose-900 dark:bg-slate-950/30">
+            <p className="text-[10px] font-bold uppercase tracking-[.14em] text-rose-600 dark:text-rose-300">被拦截的候选回复（安全投影）</p>
+            <p className="mt-1.5 whitespace-pre-wrap break-words leading-6 text-slate-900 dark:text-slate-100">{normalizeChatPlainText(blockedCandidate)}</p>
+            {failureReason && <p className="mt-2 border-t border-rose-100 pt-2 text-xs leading-5 text-rose-800 dark:border-rose-900/70 dark:text-rose-200">拦截原因：{failureReason}</p>}
+          </div>
+        )}
         <p className="mt-2 inline-flex rounded-lg bg-white/75 px-2.5 py-1.5 text-xs opacity-75 shadow-sm dark:bg-slate-950/25">{error?.action} · <span className="ml-1 font-mono">{error?.code || run.error_code || "agent_run_failed"}</span></p>
       </div>
       <div className="flex min-w-[136px] flex-col items-stretch justify-center gap-2 border-l border-rose-200/70 pl-5">
@@ -339,6 +350,15 @@ function preferredFailureStep(steps: DebugTraceEvent[]): DebugTraceEvent | null 
     failed[0] ||
     null
   );
+}
+
+export function blockedCandidateFromTrace(steps: DebugTraceEvent[]): string | null {
+  for (const step of [...steps].reverse()) {
+    if (step.status !== "failed") continue;
+    const candidate = step.detail?.candidate_answer;
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return null;
 }
 
 export function AgentDebugPage() {
@@ -1433,6 +1453,8 @@ export function AgentDebugPage() {
                 !current.final_reply && (
                   <RunFailure
                     run={current}
+                    blockedCandidate={blockedCandidateFromTrace(trace?.trace || [])}
+                    failureReason={preferredFailureStep(trace?.trace || [])?.summary}
                     busy={rerunBusy}
                     onRerun={() => void rerun(current)}
                     onNavigate={navigate}

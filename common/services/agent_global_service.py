@@ -13,7 +13,7 @@ from typing import Literal
 import asyncio
 
 import aiohttp
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.core.config import get_settings
@@ -544,7 +544,7 @@ class AgentObservabilityService:
         mapping = {
             "24h": (24, timedelta(hours=1)),
             "7d": (21, timedelta(hours=8)),
-            "30d": (90, timedelta(hours=8)),
+            "30d": (30, timedelta(days=1)),
         }
         if range_name not in mapping:
             raise ValueError("range 仅支持 24h、7d 或 30d")
@@ -565,6 +565,7 @@ class AgentObservabilityService:
         logs: list[AgentProviderCallLog],
         runs: list[AgentRun],
         tools: list[AgentToolCall],
+        tool_timestamps: dict[int, datetime] | None = None,
     ) -> MetricsBucket:
         calls = len(logs)
         success_count = sum(1 for log in logs if log.success)
@@ -587,7 +588,14 @@ class AgentObservabilityService:
         cached_tokens = sum(log.cached_prompt_tokens or 0 for log in logs)
         agent_completed_values = [value for run in runs if (value := _as_utc(run.completed_at or run.finished_at)) is not None]
         provider_completed_values = [value for log in logs if (value := _as_utc(log.finished_at)) is not None]
-        tool_completed_values = [value for tool in tools if (value := _as_utc(tool.created_at)) is not None]
+        tool_completed_values = [
+            value
+            for tool in tools
+            if (
+                value := (tool_timestamps or {}).get(getattr(tool, "id", -1))
+                or _as_utc(tool.created_at)
+            ) is not None
+        ]
         completed_values = agent_completed_values + provider_completed_values + tool_completed_values
         return MetricsBucket(
             start_at=start_at,
@@ -636,18 +644,33 @@ class AgentObservabilityService:
         if credential_id is not None:
             stmt = stmt.where(AgentProviderCallLog.credential_id == credential_id)
         logs = list((await self.session.execute(stmt.order_by(AgentProviderCallLog.started_at.asc()))).scalars())
+        run_time_condition = or_(
+            AgentRun.started_at >= start,
+            and_(AgentRun.started_at.is_(None), AgentRun.created_at >= start),
+        )
         runs = list((await self.session.execute(
             select(AgentRun).where(
                 AgentRun.platform_user_id == platform_user_id,
-                AgentRun.created_at >= start,
+                run_time_condition,
             ).order_by(AgentRun.created_at.asc())
         )).scalars())
         tools = list((await self.session.execute(
             select(AgentToolCall).join(AgentRun, AgentRun.id == AgentToolCall.agent_run_id).where(
                 AgentRun.platform_user_id == platform_user_id,
-                AgentToolCall.created_at >= start,
+                run_time_condition,
             ).order_by(AgentToolCall.created_at.asc())
         )).scalars())
+        run_timestamps = {
+            run.id: _as_utc(run.started_at or run.created_at)
+            for run in runs
+        }
+        tool_timestamps = {
+            tool.id: run_timestamps.get(tool.agent_run_id) or _as_utc(tool.created_at)
+            for tool in tools
+        }
+        logs = [log for log in logs if start <= _as_utc(log.started_at) < now]
+        runs = [run for run in runs if (timestamp := run_timestamps.get(run.id)) is not None and start <= timestamp < now]
+        tools = [tool for tool in tools if (timestamp := tool_timestamps.get(tool.id)) is not None and start <= timestamp < now]
         buckets: list[MetricsBucket] = []
         for index in range(bucket_count):
             bucket_start = start + bucket_width * index
@@ -656,10 +679,10 @@ class AgentObservabilityService:
                 log for log in logs
                 if bucket_start <= _as_utc(log.started_at) < bucket_end
             ]
-            bucket_runs = [run for run in runs if bucket_start <= _as_utc(run.created_at) < bucket_end]
-            bucket_tools = [tool for tool in tools if bucket_start <= _as_utc(tool.created_at) < bucket_end]
-            buckets.append(self._metric_bucket(bucket_start, bucket_end, bucket_logs, bucket_runs, bucket_tools))
-        total = self._metric_bucket(start, now, logs, runs, tools)
+            bucket_runs = [run for run in runs if bucket_start <= run_timestamps[run.id] < bucket_end]
+            bucket_tools = [tool for tool in tools if bucket_start <= tool_timestamps[tool.id] < bucket_end]
+            buckets.append(self._metric_bucket(bucket_start, bucket_end, bucket_logs, bucket_runs, bucket_tools, tool_timestamps))
+        total = self._metric_bucket(start, now, logs, runs, tools, tool_timestamps)
         setting = await AgentGlobalSettingsService(self.session).get_or_create()
         last_success = next((log for log in reversed(logs) if log.success), None)
         last_error = next((log for log in reversed(logs) if not log.success), None)
