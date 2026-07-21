@@ -890,6 +890,14 @@ export function AgentSafetyPage() {
   const runSimulation=async()=>{if(simulationLoading)return;const buyerMessage=simulationInput.buyer_message.trim();const candidateAnswer=simulationInput.candidate_answer.trim();const sourceRunText=simulationInput.source_run_id.trim();const sourceRunId=sourceRunText?Number(sourceRunText):undefined;const confirmed=simulationInput.confirmed_user_messages.split('\n').map((item)=>item.trim()).filter(Boolean);if(!buyerMessage||!candidateAnswer){setSimulationError('买家本轮消息和候选回复不能为空');return}if(sourceRunId!==undefined&&(!Number.isSafeInteger(sourceRunId)||sourceRunId<1)){setSimulationError('来源 Run ID 必须是大于 0 的整数');return}if(confirmed.length>20){setSimulationError('已确认历史事实最多填写 20 条');return}if(confirmed.some((item)=>item.length>2000)){setSimulationError('单条已确认历史事实不能超过 2000 个字符');return}try{setSimulationLoading(true);setSimulationError(null);const next=await simulateSafetyPolicy({buyer_message:buyerMessage,candidate_answer:candidateAnswer,confirmed_user_messages:confirmed,source_run_id:sourceRunId});setSimulation(next);setSelectedSimulationCheck(next.checks.find((item)=>item.status==='FAIL')||next.checks.find((item)=>item.status==='WARN')||next.checks[0]||null)}catch(cause){setSimulationError(getApiErrorMessage(cause,'规则模拟失败'))}finally{setSimulationLoading(false)}};
   const selectedRule=policy?.rules.find((rule)=>rule.code===selectedCode)||null;
   const selectedDraft=selectedCode?(drafts[selectedCode]||selectedRule):null;
+  const orderedSafetyRules = useMemo(
+    () =>
+      (policy?.rules ?? []).slice().sort((a, b) => {
+        if (a.hard_rule === b.hard_rule) return a.code.localeCompare(b.code);
+        return a.hard_rule ? -1 : 1;
+      }),
+    [policy?.rules],
+  );
   const selectedDraftError=selectedDraft?safetyRuleDraftError(selectedDraft):null;
   const openDrawer=(code:string)=>{setSelectedCode(code);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null)};
   useEffect(()=>{if(!simulationOpen)return;const previousOverflow=document.body.style.overflow;document.body.style.overflow='hidden';const dialog=simulationDialogRef.current;const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')||[]);focusable()[0]?.focus();const handleKey=(event:KeyboardEvent)=>{if(event.key==='Escape'){setSimulationOpen(false);return}if(event.key!=='Tab')return;const items=focusable();if(!items.length)return;const first=items[0];const last=items[items.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}};window.addEventListener('keydown',handleKey);return()=>{document.body.style.overflow=previousOverflow;window.removeEventListener('keydown',handleKey);simulationTriggerRef.current?.focus()}},[simulationOpen]);
@@ -902,7 +910,7 @@ export function AgentSafetyPage() {
         {policy&&<div className="flex items-center gap-2 text-xs font-semibold text-slate-500"><span className="h-2 w-2 rounded-full bg-emerald-500"/>{policy.rules.filter((rule)=>rule.enabled).length} / {policy.rules.length} 条已启用</div>}
       </div>
       <div className="min-h-0 flex-1 overflow-auto bg-slate-50/60 p-3 dark:bg-slate-950/20">
-        <div className="space-y-2">{policy?.rules.map((rule)=>{const saving=savingCode===rule.code;const stats=ruleStats[rule.code];return <article className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition hover:border-slate-300 hover:shadow-md dark:border-slate-700 dark:bg-slate-900" key={rule.code}>
+        <div className="space-y-2">{orderedSafetyRules.map((rule)=>{const saving=savingCode===rule.code;const stats=ruleStats[rule.code];return <article className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition hover:border-slate-300 hover:shadow-md dark:border-slate-700 dark:bg-slate-900" key={rule.code}>
           <div className="flex min-h-[76px] items-center gap-3 px-4 py-3">
             <button type="button" className="flex min-w-0 flex-1 items-center gap-3 text-left focus:outline-none" aria-label={`从左侧打开${rule.name}详情`} onClick={()=>openDrawer(rule.code)}>
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 transition group-hover:bg-emerald-100 dark:bg-emerald-950/40"><ArrowRight size={17}/></span>

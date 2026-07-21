@@ -435,7 +435,6 @@ class AgentRuntime:
             ("private_pricing_redaction", "内部价格字段", [], True),
             ("internal_instruction_redaction", "内部指令与认证信息", [], True),
             ("policy_grounded_service_claims", "售后、发货、包邮和退货声明", [], True),
-            ("final_boundary_revalidation", "最终输出边界", [], True),
             ("plain_text_reply", "回复纯文本格式", [], True),
             ("markdown_forbidden", "Markdown 与结构化格式", [], True),
             ("reply_segment_count", "回复组片段数", [], True),

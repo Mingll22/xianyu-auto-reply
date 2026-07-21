@@ -582,7 +582,7 @@ def evaluate_final_chat_reply(
         return _complete_validation_report("", results, registry, prerequisite_failed=True)
     lowered = text.casefold()
     for rule_code, rule in registry.items():
-        if rule_code in {"final_boundary_revalidation", "bounded_auto_correction"} or (not rule.get("hard_rule") and not rule.get("enabled")):
+        if rule_code in {"bounded_auto_correction"} or (not rule.get("hard_rule") and not rule.get("enabled")):
             continue
         system_match = next((keyword for keyword in SYSTEM_REQUIRED_KEYWORDS.get(rule_code, ()) if keyword.casefold() in lowered), None)
         owner_match = next((str(keyword) for keyword in rule.get("owner_keywords", []) if str(keyword).casefold() in lowered), None)

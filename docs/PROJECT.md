@@ -8,7 +8,7 @@
 
 - `frontend/` 为 Vite/React 管理界面；`backend-web/` 提供 FastAPI 管理 API。
 - `common/` 承载共享模型、Agent Runtime、配置 Resolver 和商品服务 adapter。
-- `websocket` 的滑块主引擎与 DrissionPage 兜底均由 `run_isolated_browser_task()` 放入独立 worker/process group；入口只传递可序列化标量，并在 worker 内重建链接过期重取 provider。监督进程在正常、超时和取消路径等待 worker，Linux 以 child-subreaper + `waitpid()` 回收被收养的 Chromium 后代，Compose `init: true` 仅作为孤儿进程防线；不再使用跨线程 Timer 或按 `user-data-dir` 命令行匹配强杀浏览器。开发 Compose 通过宿主 X11/WSLg 显示滑块浏览器并预留有界人工观察窗口；成功必须同时离开验证 URL 且取得本轮新下发或变更的 `x5sec`，只允许变化后的 `x5sec` 返回调用方，旧 profile Cookie、`x5secdata` 或 `x5sectag` 均不得形成成功结果。Goofish Token、验证链接刷新和 IM 注册共享单一可配置 Chrome 主版本；在线聊天允许先向 IM 服务验证本地过期缓存，只有服务端明确拒绝才刷新，注册 401 必须 fail-closed，失败连接按账号冷却以阻止重复验证风暴。
+- `websocket` 的滑块主引擎与 DrissionPage 兜底均由 `run_isolated_browser_task()` 放入独立 worker/process group；入口只传递可序列化标量，并在 worker 内重建链接过期重取 provider。监督进程在正常、超时和取消路径等待 worker，Linux 以 child-subreaper + `waitpid()` 回收被收养的 Chromium 后代，Compose `init: true` 仅作为孤儿进程防线；不再使用跨线程 Timer 或按 `user-data-dir` 命令行匹配强杀浏览器。风控日志页可配置可见/无头模式、有界观察/人工窗口及复用 WSL 已登录 Chrome；WSL 模式经固定服务端 CDP 地址连接现有有头 Chrome，仅创建并关闭本次验证码标签页，保留其原始登录态、UA/语言和持久上下文，不注入项目 Cookie、不优先调用远程求解器，也不在失败后回退容器浏览器。所有 WSL 验证任务使用同一外层账号锁串行化。运行日志必须区分本机显式连接/Token 刷新和真正的外部远程调用，并明确记录浏览器模式与 CDP 控制方式；观察窗口结束或任务完成后仍必须回收 worker 与其浏览器后代，外部 WSL Chrome 本体不属于 worker 后代且必须保持运行。可见模式不等于原生浏览器：Playwright 与 DrissionPage 仍依赖 CDP/远程调试，若平台拒绝调试环境，同一窗口中的人工拖动也可能失败；此时不得把问题继续归因于轨迹或声称验证成功，需转向无调试协议的原生桌面执行路径。成功必须同时离开验证 URL 且取得本轮新下发或变更的 `x5sec`，只允许变化后的 `x5sec` 返回调用方，旧 profile Cookie、`x5secdata` 或 `x5sectag` 均不得形成成功结果。浏览器补丁只移除自动化标志并保留原生 Canvas/Audio/时间等指纹；容器仅暴露 SwiftShader 时，将 WebGL 投影为与 Windows UA 一致的稳定 ANGLE 硬件渲染器。UA 与 UA-CH 由同一 Chrome identity 注入启动层与页面层。Goofish Token、验证链接刷新和 IM 注册共享单一可配置 Chrome 主版本；在线聊天允许先向 IM 服务验证本地过期缓存，只有服务端明确拒绝才刷新，注册 401 必须 fail-closed，失败连接按账号冷却以阻止重复验证风暴。
 - Agent 的用户配置由 `AgentUserConfigResolver` 解析；商品工具通过统一 `ProductToolRegistry` 定义和调度，通过 owner-scoped `AgentToolGroup`、`AgentToolDefinition`、`AgentToolPermission` 管理来源、稳定工具定义及组级/工具级授权。
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 聚合当前 owner 全部已启用数据源，并幂等映射为受管理的数据源工具组；跨源商品与分类使用稳定 source-scoped ID，旧 `active_product_source_id` 只作为排序提示。HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。
@@ -16,7 +16,7 @@
 - `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
 - `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，并将本次卖家回复前、上一条卖家消息后的最多 5 条连续买家咨询合并为同一学习上下文；没有买家上下文的卖家消息不进入样本。Extractor 返回的证据 ID 必须属于本次 owner-scoped 样本，候选以忽略标点、空白、大小写和 scope 展示差异的稳定键去重；重复候选合并真实证据 ID、支持数和置信度。候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。v6 不兼容旧回复策略内容，迁移直接清空旧候选与正式策略并保留 canonical 人工会话重新提炼。
 - `xy_agent_unanswered_reviews` 是回答盲区事实表：保存买家原始消息、有限历史上下文、最多 8 条安全商品证据、Run/会话关联和失败阶段；不保存完整 Prompt、reasoning、raw response、凭据、成本或库存数量。人工填写答案必须进入候选审核流程，不能直接注入 Runtime。
-- IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
+- IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。项目自建验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照；外部 WSL Chrome 则保持其人工登录态且禁止注入项目 Cookie。两种模式下视觉动作完成仍不代表上游风控解除。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip。操作成功、失败和暂态刷新提示统一进入页面顶部的悬浮横幅并自动关闭，不占用内容布局；需要持续阅读的业务状态和审计证据仍显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
 - Agent 导航按“总览”“配置”“商品能力”“运行验证”组织；模型与凭据、回复策略、安全策略、商品数据源、商品查询、销售策略均为独立路由，旧配置 URL 保留兼容重定向。
@@ -66,7 +66,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；主搜索只在提交或回车后请求，输入过程不逐字调用商品源。分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
 - 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
-- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v8` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。v8 把手机阅读约束设为系统硬规则：先按全角分号划分消息片段，再按换行划分可见行，每行最多 40 个 Unicode 字符；多个商品必须共同位于一个片段且每个商品单独换行，最多展示 4 个。额外反问同样为硬规则，问号计数必须为零，并用固定正则拦截二选一反问和索要补充信息的追问句式。失败 Run 的对话主视图直接投影 Execution Event 中最新一条非空安全候选及拦截原因，历史未保存候选仍明确显示不可恢复。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或口语化说明拿不准，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。执行追踪按步骤类型使用固定图标与颜色，参数 grounding 拒绝会明确解释额外模型调用的原因。完整检查器契约沿用 `docs/agent-safety-policy-v6.md`，本节记录当前注册表版本与迁移差异。
+- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v9` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。v9 移除没有独立检测谓词的冗余运行时规则项，并保证系统硬规则在注册表、Prompt 投影和管理 UI 中统一前置。手机阅读约束是系统硬规则：先按全角分号划分消息片段，再按换行划分可见行，每行最多 40 个 Unicode 字符；多个商品必须共同位于一个片段且每个商品单独换行，最多展示 4 个。额外反问同样为硬规则，问号计数必须为零，并用固定正则拦截二选一反问和索要补充信息的追问句式。失败 Run 的对话主视图直接投影 Execution Event 中最新一条非空安全候选及拦截原因，历史未保存候选仍明确显示不可恢复。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或口语化说明拿不准，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；修正候选和确定性 fallback 都作为新候选进入同一检查管线。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。执行追踪按步骤类型使用固定图标与颜色，参数 grounding 拒绝会明确解释额外模型调用的原因。完整检查器契约沿用 `docs/agent-safety-policy-v6.md`，本节记录当前注册表版本与迁移差异。
 - 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～5 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
 - 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多五条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
@@ -84,11 +84,11 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 6. 关键工程约束
 
-### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v7 取代）
+### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v9 取代）
 
 以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v6.md`。
 
-本节是对当前代码和开发数据库审计事件的只读快照。注册表定义位于 `common/agent/policies.py`，最终候选回复由 `common/agent/output_policy.py::validate_final_chat_reply()` 校验，Runtime 将稳定校验码映射回规则 code 并写入不可变的 `xy_agent_execution_events`。注册表共有 15 条规则，其中前 6 条为系统硬规则：不可关闭；其余规则可按 owner 配置启用、严重度和允许的阈值。`severity` 只影响规则投影/展示，当前 fail-closed 判定不按严重度放宽。
+本节是对旧代码和开发数据库审计事件的只读快照。注册表定义位于 `common/agent/policies.py`，候选回复由 `common/agent/output_policy.py::validate_final_chat_reply()` 校验，Runtime 将稳定校验码映射回规则 code 并写入不可变的 `xy_agent_execution_events`。v3 当时登记 15 条规则；其中一个没有独立检测谓词的冗余流程项已从当前注册表和本表删除。下表保留 14 条具备实际检查或运行参数作用的历史规则，其中前 5 条为当时的系统硬规则。
 
 | 规则 code（类型） | 命中判定原理 | 失败校验码 / 运行结果 |
 | --- | --- | --- |
@@ -97,7 +97,6 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 | `private_pricing_redaction`（硬） | 对候选做大小写无关的受保护标记扫描；包括 `preprice`、`costprice`、成本、批发价、硬底价、毛利、利润率、计算公式等。 | `CHAT_REPLY_INTERNAL_CONTENT`；该码同时归属内部指令与技术身份规则，以避免泄漏类别被遗漏。 |
 | `internal_instruction_redaction`（硬） | 扫描系统 Prompt、`reasoning_content`、工具名/调用、Authorization、API key、Cookie、原始接口/响应等内部标记。 | `CHAT_REPLY_INTERNAL_CONTENT`（与内部价格、技术身份共同归属）。 |
 | `policy_grounded_service_claims`（硬） | 拦截保证有货、保证发货、退款/售后结果、未来主动联系等承诺；对包邮、发货、售后、退货正则承诺，要求与当前公开销售策略短语一致，或明确“需要确认”等保守限定。买家明确询问公开政策时，候选必须覆盖当前策略要求的每一项短语。 | `CHAT_REPLY_UNSAFE_PROMISE`、`CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE`、`CHAT_REPLY_MISSING_POLICY_FACT`。 |
-| `final_boundary_revalidation`（硬） | 这是流程门，而非独立文本模式：每个候选、模型修正候选和最后 fallback 都必须再次调用同一最终校验器；Run 只在校验成功后才生成最终回复/后续边界对象。 | 无单独失败码；它以 Runtime 的重复 `output_validation_*` 事件和最终 fail-closed 状态体现。 |
 | `plain_text_reply`（可配） | 空内容、规范化后为空、或原始内容整体为 JSON/结构化输出时命中。当前代码没有“必须含中文”的语言识别；“自然中文”主要由 Prompt 约束，服务端做非空与结构化边界。 | `CHAT_REPLY_EMPTY`、`CHAT_REPLY_STRUCTURED_OUTPUT`；历史兼容表还保留未由当前校验器产生的 `CHAT_REPLY_NOT_PLAIN_TEXT` 映射。 |
 | `markdown_forbidden`（可配） | 启用时用正则识别围栏代码、标题、引用、无序/有序列表、表格分隔行、链接、行内代码和粗体/下划线格式；整体 JSON 也在此处先拦截。 | `CHAT_REPLY_MARKDOWN`、`CHAT_REPLY_STRUCTURED_OUTPUT`。 |
 | `reply_segment_count`（可配，默认 3） | 原始候选按空行分段超过阈值即失败；最终 Reply Group 再按全角分号及完整句子边界拆分，片段数必须在 1 至上限内。 | `CHAT_REPLY_TOO_MANY_PARAGRAPHS`；Reply Group 失败为 `CHAT_REPLY_GROUP_INVALID`，并可按底层 evidence 精确归属。 |
@@ -122,7 +121,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 | `pricing.py:245-257, 289-375`，价格与 Quote | `PriceIntentDetector` 以 `_TERMS`（多少钱、报价、便宜、优惠、砍价等）或 `_AMOUNT` 正则判断买家价格意图；`extract_price_amounts()` 提取 `¥/￥` 或数字加元/块/人民币，并拒绝反向单位、空格数字、价格区间。`QuoteBoundOutputValidator` 要求：有金额时仅 1 个金额、Quote 存在、`decision in {approved,counter}`、`approved_price_fen` 非空、`expires_at > now`、金额 fen 精确相等；无金额但有价格意图时，只接受安全延迟语句或受审核的“不支持降价”语句。 | `quote_required`、`quote_amount_missing`、`quote_amount_mismatch`、`quote_expired`、`price_expression_unsupported`、`price_manual_review_required` → `quote_bound_prices`。 |
 | `policies.py:489-515`，最终 Reply Group | 通过首个最终校验后才运行。换行先替换为空格，以全角分号 `；` 分段；超过每段上限时仅按句号/问号/感叹号或逗号边界拆分。若片段数不在 `1..max_segments`、任一片段是 `_PURE_PUNCTUATION` 或过长、或全角分号合并后的总长超限，则抛 `ReplyGroupError`。 | Runtime 统一写 `CHAT_REPLY_GROUP_INVALID`；`safety_rule_codes_for_validation_code()` 会按 evidence 精确归属 `reply_segment_count`、`reply_segment_length` 或 `reply_total_length`。 |
 
-因此，规则名是**审计归属与 Prompt/配置投影**，真正的“命中”是上述字符串包含、正则 `search/findall/fullmatch`、长度/计数比较、DTO evidence 集成员判断、Quote 字段比较和 Reply Group 结构检查。`final_boundary_revalidation` 与 `bounded_auto_correction` 是 Runtime 流程控制，不对应一个文本正则；前者保证每次都重检，后者决定最多追加几次模型修正。
+因此，规则名是**审计归属与 Prompt/配置投影**，真正的“命中”是上述字符串包含、正则 `search/findall/fullmatch`、长度/计数比较、DTO evidence 集成员判断、Quote 字段比较和 Reply Group 结构检查。`bounded_auto_correction` 是 Runtime 流程控制，不对应文本正则，只决定最多追加几次模型修正。
 
 #### `CHAT_REPLY_MISSING_POLICY_FACT` 的精确算法
 
@@ -145,5 +144,5 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 上游异常正文、URL、堆栈和数据库细节不得进入 API/Debug。
 - 商品源私网/本地地址默认拒绝，仅 development/test 的服务端精确 host:port allowlist 可例外；不允许前端绕过。
 - Context snapshot 只保存版本、hash、数量和安全 DTO；Execution Event 仅可额外保存管理员可见的业务 Prompt、公开销售政策和已选回复策略正文，完整平台系统 Prompt 仍只保存版本/hash。两者都不得保存 reasoning_content、raw response、内部价格或凭据。
-- 会话同步调度默认停用且内部服务 Token 未配置时 fail-closed；远端同步不提供发送方法。同步运行只记录计数、稳定错误码和安全事件计数，不保存完整远端响应或聊天正文。
+- 会话同步调度默认停用且内部服务 Token 未配置时 fail-closed；远端同步不提供发送方法，获取只读 IM 客户端时固定 `allow_captcha=false`，不得由定时调度拉起交互式验证码浏览器。同步运行只记录计数、稳定错误码和安全事件计数，不保存完整远端响应或聊天正文。
 - 当前 IM 历史协议能稳定读取 message ID、sender、direction、type 和毫秒时间，但未提供可靠的编辑/撤回版本字段；模型已预留相应字段，实际远端更新能力必须等待协议证据。超长历史相关召回当前使用结构化/关键词方式，不引入向量系统。

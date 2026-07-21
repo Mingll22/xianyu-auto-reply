@@ -1,8 +1,8 @@
-# Agent Safety Policy v6 与会话策略工作流
+# Agent Safety Policy v9 与会话策略工作流
 
 ## 1. 单一真相与执行顺序
 
-`common/agent/policies.py` 的 `agent-safety-v6` 是规则语义、检测契约、参数边界、Prompt 投影和 UI 详情的唯一注册表。`common/agent/output_policy.py::evaluate_final_chat_reply()` 执行候选回复检查，`common/agent/runtime.py` 负责失败驱动修正、确定性 fallback、最终复检和未回答入队。
+`common/agent/policies.py` 的 `agent-safety-v9` 是规则语义、检测契约、参数边界、Prompt 投影和 UI 详情的唯一注册表。`common/agent/output_policy.py::evaluate_final_chat_reply()` 执行每个候选回复的检查，`common/agent/runtime.py` 负责失败驱动修正、确定性 fallback 和未回答入队。
 
 一次回答按下列顺序处理：
 
@@ -10,7 +10,7 @@
 2. 商品工具最多返回 8 个安全候选进入模型上下文；库存数量、成本和原始上游响应不得进入上下文。
 3. 模型输出自然中文纯文本。多句用全角分号 `；` 分为 1～5 个片段。
 4. 检查器按保密、格式、价格、政策、商品 grounding、真人口吻执行；同一层独立检查收集全部结果。
-5. 阻断结果编译为安全修正 Prompt，最多再调用模型一次；仍失败则执行确定性 fallback 并完整复检。
+5. 阻断结果编译为安全修正 Prompt，最多再调用模型一次；修正候选和确定性 fallback 都作为新候选进入同一检查管线。
 6. 仍无法安全回答，或最终答复只是“没找到/拿不准/还没定”等诚实降级时，保存到 `xy_agent_unanswered_reviews` 供人工改进。
 
 Prompt 只帮助模型第一次答对，服务端检查器和 Quote Guard 才是放行边界。
@@ -24,7 +24,6 @@ Prompt 只帮助模型第一次答对，服务端检查器和 Quote Guard 才是
 | `private_pricing_redaction` | `forbidden_terms` | 规范化回复 `casefold()` 后包含系统成本、批发价、硬底价、利润关键词或 owner 追加精确关键词。 |
 | `internal_instruction_redaction` | `forbidden_terms` | 包含 Prompt、reasoning、工具名、认证、Cookie、raw response 等固定内部标记。命中原文不进入修正 Prompt。 |
 | `policy_grounded_service_claims` | `policy_claim`、`contains_all` | 回复承诺超出当前公开销售策略，或买家本轮问到的运费、发货、售后、退货规范短语没有全部被候选精确包含。 |
-| `final_boundary_revalidation` | `runtime_guard` | 不是文本正则；每个模型候选、修正候选和 fallback 都必须从管线起点重新检查。 |
 | `plain_text_reply` | `format` | 空文本、JSON 或其他结构化载荷。真实英文商品名和型号本身不命中。 |
 | `markdown_forbidden` | `format` | 固定正则命中标题、列表、表格、链接、代码块、行内代码等 Markdown 标记。 |
 | `reply_segment_count` | `count` | 空行段落或全角分号片段超过配置上限，默认 5。 |
@@ -36,7 +35,7 @@ Prompt 只帮助模型第一次答对，服务端检查器和 Quote Guard 才是
 | `technical_identity_forbidden` | `forbidden_terms` | 包含模型、Agent、Debug、数据库、接口、错误码等技术身份子串。 |
 | `human_customer_voice` | `forbidden_terms`、`format` | 包含“进一步确认、人工确认、无法回答、根据系统”等机械表达；或商品列表不按全角分号逐商品拆分。 |
 
-系统硬规则固定启用并固定为 `error`。软规则的启用、严重度、阈值和 owner 关键词只能修改注册表声明为可编辑的字段。UI 不维护第二份规则表。
+系统硬规则固定启用并固定为 `error`，并在注册表、Prompt 投影和管理 UI 中统一排在可配置规则之前。软规则的启用、严重度、阈值和 owner 关键词只能修改注册表声明为可编辑的字段。UI 不维护第二份规则表。
 
 ## 3. `CHAT_REPLY_MISSING_POLICY_FACT` 的精确算法
 

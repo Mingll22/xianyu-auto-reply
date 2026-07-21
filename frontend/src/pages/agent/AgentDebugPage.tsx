@@ -359,6 +359,13 @@ export function blockedCandidateFromTrace(steps: DebugTraceEvent[]): string | nu
   return null;
 }
 
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+type LoadSessionOptions = {
+  preferredRunId?: number | null;
+};
+
 export function AgentDebugPage() {
   const navigate = useNavigate();
   const { _hasHydrated: authReady } = useAuthStore();
@@ -576,7 +583,11 @@ export function AgentDebugPage() {
   }, []);
 
   const selectSession = useCallback(
-    (sessionId: string, runId: number | null = null) => {
+    (
+      sessionId: string,
+      runId: number | null = null,
+      preserveContent = false,
+    ) => {
       sessionRequest.current += 1;
       traceRequest.current += 1;
       localStorage.setItem(AGENT_DEBUG_SESSION_STORAGE_KEY, sessionId);
@@ -587,8 +598,10 @@ export function AgentDebugPage() {
         setSelectedRun(runId);
         setSelectedStep(null);
         setRunSummaryOpen(false);
-        setHistory(null);
-        setRuns([]);
+        if (!preserveContent) {
+          setHistory(null);
+          setRuns([]);
+        }
         setTrace(null);
         setSelectedSource(null);
         setHistoryState("loading");
@@ -658,7 +671,11 @@ export function AgentDebugPage() {
   }, []);
 
   const loadSession = useCallback(
-    async (sessionId: string, preserve = false) => {
+    async (
+      sessionId: string,
+      preserve = false,
+      { preferredRunId }: LoadSessionOptions = {},
+    ) => {
       const identity = ++sessionRequest.current;
       if (!preserve) {
         setHistory(null);
@@ -692,8 +709,13 @@ export function AgentDebugPage() {
             : "empty",
         );
         setError(null);
-        const requested = selectedRunRef.current;
-        const nextRunId = requested || nextRuns.items[0]?.run_id || null;
+        const requested = preferredRunId ?? selectedRunRef.current;
+        const hasRequestedRun =
+          requested != null &&
+          nextRuns.items.some((item) => item.run_id === requested);
+        const nextRunId = hasRequestedRun
+          ? requested
+          : nextRuns.items[0]?.run_id || null;
         if (nextRunId) {
           selectedRunRef.current = nextRunId;
           setSelectedRun(nextRunId);
@@ -724,6 +746,24 @@ export function AgentDebugPage() {
     },
     [loadTrace, refreshSessions, resetNewSession],
   );
+
+  const waitForRunInSession = useCallback(async (sessionId: string, runId: number) => {
+    const deadline = Date.now() + 15_000;
+    const pageSize = 50;
+    while (Date.now() < deadline) {
+      try {
+        const page = await getAgentDebugRuns(sessionId, {
+          page: 1,
+          page_size: pageSize,
+        });
+        if (page.items.some((run) => run.run_id === runId)) return true;
+      } catch {
+        // ignore transient fetch errors and retry until timeout
+      }
+      await sleep(700);
+    }
+    return false;
+  }, []);
 
   const selectRun = useCallback(
     (runId: number) => {
@@ -911,13 +951,20 @@ export function AgentDebugPage() {
           crypto.randomUUID(),
         );
         if (!result.run_id) throw new Error("重新运行未创建新的 Run");
-        const reloadCurrentSession =
-          result.session_id === selectedSessionRef.current;
-        selectSession(result.session_id, result.run_id);
+        // Keep the failed Run visible until the replacement Run is queryable.
+        // Clearing first races the selection effect with persistence and leaves
+        // the three-column workspace in an empty projection until a refresh.
+        selectSession(result.session_id, result.run_id, true);
+        const runVisible = await waitForRunInSession(
+          result.session_id,
+          result.run_id,
+        );
+        if (!runVisible)
+          throw new Error("新 Run 已创建，但列表同步超时，请稍后重试");
         await Promise.all([
-          reloadCurrentSession
-            ? loadSession(result.session_id)
-            : Promise.resolve(),
+          loadSession(result.session_id, true, {
+            preferredRunId: result.run_id,
+          }),
           refreshSessions(1, ""),
         ]);
         setNotice(
@@ -930,7 +977,7 @@ export function AgentDebugPage() {
         setRerunBusy(false);
       }
     },
-    [loadSession, refreshSessions, selectSession],
+    [loadSession, refreshSessions, selectSession, waitForRunInSession],
   );
 
   const renameSession = async (item: DebugSessionListItem) => {

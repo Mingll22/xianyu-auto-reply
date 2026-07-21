@@ -161,8 +161,11 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert SAFETY_REGISTRY_VERSION == "agent-safety-v8"
-    assert len([rule for rule in rules if rule["hard_rule"]]) == 10
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v9"
+    assert len([rule for rule in rules if rule["hard_rule"]]) == 9
+    hard_rule_count = len([rule for rule in rules if rule["hard_rule"]])
+    assert all(rule["hard_rule"] for rule in rules[:hard_rule_count])
+    assert all(not rule["hard_rule"] for rule in rules[hard_rule_count:])
     assert {rule["code"] for rule in rules} >= {
         "grounded_product_claims",
         "quote_bound_prices",
