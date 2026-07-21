@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { DebugTraceEvent } from '@/api/agent'
 import { AgentExecutionStepDrawer } from './AgentExecutionStepDrawer'
-import { AgentExecutionStepTimeline } from './AgentExecutionStepTimeline'
+import { AgentExecutionStepTimeline, executionStepVisual } from './AgentExecutionStepTimeline'
 import { AgentPageHeader, AgentPageShell } from './AgentPageLayout'
 import { presentAgentError } from './agentErrorPresentation'
 import { blockedCandidateFromTrace } from './AgentDebugPage'
@@ -26,12 +26,15 @@ describe('Agent debug workspace contracts', () => {
     expect(markup).toContain('Agent 调试')
   })
 
-  it('uses status-coloured Step labels without duplicate status prose or icons', () => {
+  it('uses consistent type icons and required semantic colours', () => {
     const steps: DebugTraceEvent[] = [
       { id: 'zero', sequence: 0, kind: 'context_build', status: 'success', title: 'scope', summary: '已记录安全摘要。', detail: { event_type: 'user_scope_resolved' } },
       { id: 'one', sequence: 1, kind: 'provider_call', phase: 'decision', status: 'running', title: 'start', summary: '正在执行。', detail: { attempt: 1, event_type: 'provider_decision_started' } },
       { id: 'two', sequence: 2, kind: 'tool_call', status: 'success', title: 'tool', summary: '已记录安全摘要。', detail: { tool_name: 'product.search_products' } },
+      { id: 'two-validation', sequence: 2.5, kind: 'tool_validation', status: 'failed', title: 'tool validation', summary: '搜索词缺少买家依据。', detail: { event_type: 'tool_argument_validation_failed' } },
       { id: 'three', sequence: 3, kind: 'provider_call', phase: 'final_generation', status: 'failed', title: 'failed', summary: '模型请求超时', error_code: 'provider_timeout', retryable: true, detail: { attempt: 2, correlation_id: 'AR-0000002A' } },
+      { id: 'four', sequence: 4, kind: 'output_validation', status: 'success', title: 'validation', summary: '逐条安全规则通过。', detail: { event_type: 'output_validation_completed' } },
+      { id: 'five', sequence: 5, kind: 'run_result', status: 'success', title: 'final', summary: '回答就绪。', detail: { event_type: 'final_answer_ready' } },
     ]
     const markup = renderToStaticMarkup(<AgentExecutionStepTimeline steps={steps} onSelect={() => undefined}/>)
 
@@ -46,8 +49,19 @@ describe('Agent debug workspace contracts', () => {
     expect(markup).not.toContain('Provider 决策')
     expect(markup).toContain('Attempt 2')
     expect(markup).toContain('provider_timeout')
-    expect(markup).not.toContain('lucide-circle-check')
-    expect(markup).not.toContain('lucide-circle-x')
+    expect(markup).toContain('lucide-settings2')
+    expect(markup).toContain('lucide-brain-circuit')
+    expect(markup).toContain('lucide-wrench')
+    expect(markup).toContain('text-sky-600')
+    expect(markup).toContain('text-violet-600')
+    expect(markup).toContain('text-teal-600')
+    expect(markup).toContain('text-amber-600')
+    expect(markup).toContain('text-orange-600')
+    expect(markup).toContain('text-emerald-600')
+
+    expect(executionStepVisual({ sequence: 5, kind: 'output_validation', status: 'success', title: '回复安全校验', summary: '通过', detail: {} }).key).toBe('validation')
+    expect(executionStepVisual({ sequence: 5.5, kind: 'tool_validation', status: 'failed', title: '工具参数校验', summary: '失败', detail: { event_type: 'tool_argument_validation_failed' } }).key).toBe('tool-validation')
+    expect(executionStepVisual({ sequence: 6, kind: 'run_result', status: 'success', title: '最终回答就绪', summary: '就绪', detail: { event_type: 'final_answer_ready' } }).key).toBe('final')
   })
 
   it('shows failure evidence, remediation and correlation without generic empty fields', () => {

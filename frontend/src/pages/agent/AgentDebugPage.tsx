@@ -305,21 +305,19 @@ function RunFailure({
         <p className="mt-2 inline-flex rounded-lg bg-white/75 px-2.5 py-1.5 text-xs opacity-75 shadow-sm dark:bg-slate-950/25">{error?.action} · <span className="ml-1 font-mono">{error?.code || run.error_code || "agent_run_failed"}</span></p>
       </div>
       <div className="flex min-w-[136px] flex-col items-stretch justify-center gap-2 border-l border-rose-200/70 pl-5">
-        {error?.retryable && (
-          <button
-            type="button"
-            className={agentSecondaryButtonClass}
-            disabled={busy}
-            onClick={onRerun}
-          >
-            {busy ? (
-              <Loader2 className="animate-spin" size={14} />
-            ) : (
-              <RefreshCw size={14} />
-            )}
-            重新运行
-          </button>
-        )}
+        <button
+          type="button"
+          className={agentSecondaryButtonClass}
+          disabled={busy}
+          onClick={onRerun}
+        >
+          {busy ? (
+            <Loader2 className="animate-spin" size={14} />
+          ) : (
+            <RefreshCw size={14} />
+          )}
+          重新运行
+        </button>
         {configTarget && (
           <button
             type="button"
@@ -902,11 +900,7 @@ export function AgentDebugPage() {
 
   const rerun = useCallback(
     async (run: DebugRunHistory) => {
-      if (
-        rerunBusyRef.current ||
-        !presentAgentError(run.error_code, run.error)?.retryable
-      )
-        return;
+      if (rerunBusyRef.current) return;
       rerunBusyRef.current = true;
       setRerunBusy(true);
       setError(null);
@@ -1405,7 +1399,7 @@ export function AgentDebugPage() {
                     </div>
                     {message.role === "assistant" && message.reply_group ? (
                       <div className="mt-2 space-y-1.5" aria-label={`Agent 回复组，共 ${message.reply_group.segment_count} 条短消息`}>
-                        {message.reply_group.segments.map((segment,index)=><p key={`${message.reply_group!.reply_group_id}:${index}`} className="w-fit max-w-full rounded-2xl rounded-bl-md bg-white px-3 py-2 text-sm leading-6 text-slate-900 shadow-sm ring-1 ring-slate-200 dark:bg-slate-900 dark:text-slate-100 dark:ring-slate-700">{normalizeChatPlainText(segment)}</p>)}
+                        {message.reply_group.segments.map((segment,index)=><p key={`${message.reply_group!.reply_group_id}:${index}`} className="w-fit max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-bl-md bg-white px-3 py-2 text-sm leading-6 text-slate-900 shadow-sm ring-1 ring-slate-200 dark:bg-slate-900 dark:text-slate-100 dark:ring-slate-700">{normalizeChatPlainText(segment)}</p>)}
                       </div>
                     ) : <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-slate-900 dark:text-slate-100">{normalizeChatPlainText(message.content)}</p>}
                     <div

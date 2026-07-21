@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -181,6 +181,59 @@ async def test_debug_session_linked_item_is_owner_scoped_and_run_snapshot_surviv
         assert run.context_snapshot_json["linked_item"]["snapshot_hash"] == snapshot["snapshot_hash"]
         assert (await session.execute(select(func.count()).select_from(AgentReplyDraft))).scalar_one() == 0
         assert (await session.execute(select(func.count()).select_from(AgentDraftSendAttempt))).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_opening_debug_sessions_expires_only_owner_scoped_stale_running_runs(db):
+    from app.api.routes import agent as routes
+
+    owner = SimpleNamespace(id=92001)
+    stale_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    async with db() as session:
+        owner_session_id = str(uuid.uuid4())
+        other_session_id = str(uuid.uuid4())
+        owner_conversation = AgentConversation(
+            conversation_key=f"debug:92001:{owner_session_id}:",
+            cookie_id="debug:92001", chat_id=owner_session_id, item_id="", status="active",
+        )
+        other_conversation = AgentConversation(
+            conversation_key=f"debug:92002:{other_session_id}:",
+            cookie_id="debug:92002", chat_id=other_session_id, item_id="", status="active",
+        )
+        session.add_all([owner_conversation, other_conversation])
+        await session.flush()
+        owner_run = AgentRun(
+            conversation_id=owner_conversation.id, source_message_id="debug:stale-owner",
+            idempotency_key="mysql:debug:stale-owner", status="running", run_source="debug_console",
+            platform_user_id=92001, model="deepseek-chat", credential_version=1,
+            started_at=stale_at, processing_started_at=stale_at, server_received_at=stale_at,
+        )
+        other_run = AgentRun(
+            conversation_id=other_conversation.id, source_message_id="debug:stale-other",
+            idempotency_key="mysql:debug:stale-other", status="running", run_source="debug_console",
+            platform_user_id=92002, model="deepseek-chat", credential_version=1,
+            started_at=stale_at, processing_started_at=stale_at, server_received_at=stale_at,
+        )
+        session.add_all([owner_run, other_run])
+        await session.commit()
+
+        await routes.list_debug_sessions(
+            page=1, page_size=30, query=None, status=None, archived=False,
+            current=owner, session=session,
+        )
+        await session.refresh(owner_run)
+        await session.refresh(other_run)
+
+        assert owner_run.status == "provider_failed"
+        assert owner_run.error_code == "provider_timeout"
+        assert owner_run.completed_at is not None
+        terminal = (await session.execute(select(AgentExecutionEvent).where(
+            AgentExecutionEvent.run_id == owner_run.id,
+            AgentExecutionEvent.event_type == "run_failed",
+        ))).scalar_one()
+        assert terminal.error_code == "provider_timeout"
+        assert terminal.safe_summary_json["timeout_seconds"] == 120
+        assert other_run.status == "running"
 
 
 @pytest.mark.asyncio

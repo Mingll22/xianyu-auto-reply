@@ -90,8 +90,8 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_TOO_LONG": "压缩回复，只保留回答当前问题所需的信息。",
     "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "减少回复段落或消息片段数量。",
     "CHAT_REPLY_TOO_MANY_SEGMENTS": "合并重复内容，将回复收敛到允许的短消息片段数量。",
-    "CHAT_REPLY_TOO_MANY_QUESTIONS": "只保留一个最关键的澄清问题。",
-    "CHAT_REPLY_SEGMENT_LENGTH": "调整各消息片段长度，同时保持事实和语义不变。",
+    "CHAT_REPLY_TOO_MANY_QUESTIONS": "删除所有额外反问和追问，只回答买家本轮明确询问的内容。",
+    "CHAT_REPLY_SEGMENT_LENGTH": "将过长内容在完整语义边界拆开，确保每个手机可见行最多 40 字。",
     "CHAT_REPLY_INTERNAL_CONTENT": "删除所有内部字段、技术实现、认证信息和受保护价格内容，不得解释被删除内容。",
     "CHAT_REPLY_FORBIDDEN_KEYWORD": "删除管理员策略禁止的关键词，不得换一种方式泄露同类内容。",
     "CHAT_REPLY_UNSAFE_PROMISE": "删除没有公开策略依据的服务承诺，用卖家口吻说明现在还拿不准。",
@@ -100,13 +100,14 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_UNREQUESTED_PRICE": "买家本轮没有询价，删除金额和报价内容。",
     "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "删除无法在本轮安全商品事实中逐字核对的商品声明。",
     "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "删除库存数量、余量和充足程度，只按已验证状态回答有货、无货；状态未知时说现在还拿不准。",
-    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "商品候选最多保留四个，每个商品独占一个全角分号片段，其他说明另起片段。",
+    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "商品候选最多保留四个，全部放在一个消息片段内，每个商品单独换行；其他说明用全角分号另起片段。",
+    "CHAT_REPLY_PRODUCT_LIST_REQUIRED": "这是商品目录问题，必须列出至少两个已验证候选；全部商品放在一个消息片段内，每个商品单独换行，最多四个。",
     "CHAT_REPLY_ROBOTIC_TONE": "改成卖家日常聊天口吻，删除人工确认、进一步确认、无法回答等机械表达。",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
     "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明。",
     "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留四个已验证商品。",
-    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "自然说明这次没找到对得上的商品，并只追问一个品牌、系列、型号、图片或链接。",
-    "CHAT_REPLY_AMBIGUOUS_RESULT": "请买家确认品牌或系列，不得替买家猜选。",
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "自然说明这次没找到对得上的商品，不得追加问题。",
+    "CHAT_REPLY_AMBIGUOUS_RESULT": "只列出已验证候选，不得替买家猜选或追加问题。",
 }
 
 _CORRECTION_RULE_PRIORITY = {
@@ -127,6 +128,12 @@ _CORRECTION_RULE_PRIORITY = {
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,}).*$", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`([^`]*)`")
+_UNREQUESTED_FOLLOWUP_RE = re.compile(
+    r"(?:你|您)(?:是想|想要|要选|要找).{0,18}(?:还是|吗|呢)|"
+    r"(?:你|您)(?:对|想看|想了解|更喜欢|更倾向)[^，。；\n]{0,18}(?:哪|什么)|"
+    r"(?:你|您)(?:把|报|说|告诉|确认|补充|发)(?:一下|个)?[^，。；\n]{0,24}(?:给我|我看看|吗|呢)?|"
+    r"(?:请|麻烦)(?:你|您)?[^，。；\n]{0,24}(?:补充|确认|提供|发送|发来|告诉)"
+)
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _HEADING_RE = re.compile(r"^(\s{0,3})#{1,6}\s+", re.MULTILINE)
 _QUOTE_RE = re.compile(r"^\s*>\s?", re.MULTILINE)
@@ -263,8 +270,10 @@ def _displayed_grounded_product_count(text: str, summaries: Iterable[dict[str, A
     folded = text.casefold()
     for match in _tool_matches(summaries):
         title = str(match.get("title") or "").strip()
-        if title and title.casefold() in folded:
-            visible_titles.add(title.casefold())
+        tokens = tuple(dict.fromkeys((title, title[:40]))) if title else ()
+        visible_token = next((token.casefold() for token in tokens if token and token.casefold() in folded), None)
+        if visible_token:
+            visible_titles.add(visible_token)
     return len(visible_titles)
 
 
@@ -282,12 +291,12 @@ def final_reply_instruction(
     brands = {str(item.get("brand")).strip() for item in matches if item.get("brand")}
     if counts and max(counts) == 0:
         evidence_rule = (
-            "当前这轮商品工具没有查到结果：自然地说‘这次没找到对应的’，"
-            "并请客户补充品牌、系列、完整型号或图片；不得说没有商品、没有在售或缺货，"
+            "当前这轮商品工具没有查到结果：只自然地说‘这次没找到对应的’；"
+            "不得要求客户补充信息，不得说没有商品、没有在售或缺货，"
             "也不得举出任何未出现的品牌或系列。"
         )
     elif len(brands) > 1:
-        evidence_rule = "当前这轮结果涉及多个品牌或系列：请客户补充或确认品牌、系列，不得随机选择其中一个。"
+        evidence_rule = "当前这轮结果涉及多个品牌或系列：只列出已验证候选，不得随机选择，也不得反问客户。"
     else:
         evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或当前会话中已验证的商品工具结果。"
     if grounded_matches and not summaries:
@@ -296,8 +305,8 @@ def final_reply_instruction(
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 4 个已验证商品；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
-        "先回答问题，再补充必要说明；用卖家平时聊天的口吻，不说‘进一步确认’‘人工确认’‘无法回答’等机械话。"
-        "列商品时每个商品独占一个全角分号片段，最多四个；若还有补充说明，也必须另起一个全角分号片段。"
+        "只回答当前问题，不额外反问、追问、二选一确认或索要补充信息；用卖家平时聊天的口吻，不说‘进一步确认’‘人工确认’‘无法回答’等机械话。"
+        "每个手机可见行最多 40 字。列多个商品时，全部商品放在同一个消息片段内，每个商品单独换行，最多四个；若还有必要说明，用全角分号另起片段。"
         "不要重复‘您好’‘亲’等套话；库存只能按已验证状态说有货、无货，状态未知就口语化说明拿不准，不得输出数量、余量或充足程度；"
         "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
         "包邮、退货、售后和发货只按已注入的公开销售策略回答。"
@@ -338,11 +347,11 @@ def grounded_comparison_fallback(
         # Each fact is one mobile-chat segment.  If a long public title and
         # model cannot both fit, keep the complete bounded title and omit the
         # model instead of creating an invalid fourth segment.
-        facts.append(with_model if len(with_model) <= 60 else title)
+        facts.append((with_model if len(with_model) <= 40 else title)[:40])
     return normalize_chat_plain_text(
         "；".join(
             [
-                *facts,
+                "\n".join(facts),
                 "这两款我现在只能先按名称和型号给你看，其他区别还拿不准",
             ]
         ),
@@ -375,22 +384,29 @@ def grounded_product_list_fallback(
         return None
 
     facts: list[str] = []
+    visible_facts: set[str] = set()
     for product in products:
         if len(facts) >= MAX_DISPLAYED_PRODUCTS:
             break
         title = str(product.get("title") or "").strip()
-        fact = title
-        candidate = "；".join([*facts, fact])
+        fact = title[:40]
+        if not fact or fact.casefold() in visible_facts:
+            continue
+        candidate = "\n".join([*facts, fact])
         if len(candidate) > DEFAULT_CHAT_REPLY_LENGTH - (18 if wants_spec else 0):
             break
         facts.append(fact)
+        visible_facts.add(fact.casefold())
 
     if not facts:
-        return "这次没找到能直接对上的，你把完整型号发我看看"
+        return "这次没找到能直接对上的"
     if wants_spec:
-        facts.append("详细规格这里还没有，你把想看的型号发我")
+        return normalize_chat_plain_text(
+            "；".join(("\n".join(facts), "详细规格这里还没有")),
+            max_length=DEFAULT_CHAT_REPLY_LENGTH,
+        )
     return normalize_chat_plain_text(
-        "；".join(facts),
+        "\n".join(facts),
         max_length=DEFAULT_CHAT_REPLY_LENGTH,
     )
 
@@ -425,7 +441,7 @@ def price_confirmation_fallback(
     """Return an amount-free price deferral plus requested public policy facts."""
     bargain_intent = any(word in question for word in ("便宜", "优惠", "降价", "议价", "还价", "砍价"))
     parts = (
-        ["这个价格现在不能直接降", "你报个能接受的价我看看"]
+        ["这个价格现在不能直接降"]
         if reviewed_bargain_policy and bargain_intent
         else ["这个价格我现在还拿不准"]
     )
@@ -443,8 +459,6 @@ def price_confirmation_fallback(
         dispatch = str(policy_text.get("dispatch_policy") or "").strip()
         if dispatch:
             parts.append(dispatch)
-    if len(parts) == 1:
-        parts.extend(("这款现在有没有货我还拿不准", "你把具体款式发我看看"))
     return "；".join(parts[:5])
 
 
@@ -560,10 +574,8 @@ def evaluate_final_chat_reply(
     if len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()]) > configured_segments:
         paragraph_count = len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()])
         record("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数", expected=f"不超过 {configured_segments} 段", actual=f"{paragraph_count} 段", checker_type="count", visibility="count")
-    if registry["single_clarifying_question"].get("enabled"):
-        question_count = len(re.findall(r"[？?]+", raw))
-        if question_count > int(registry["single_clarifying_question"]["value"]):
-            record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复澄清问题数", expected=f"不超过 {registry['single_clarifying_question']['value']} 个", actual=f"{question_count} 个", checker_type="count", visibility="count")
+    question_count = len(re.findall(r"[？?]+", raw))
+    followup_match = _UNREQUESTED_FOLLOWUP_RE.search(raw)
     text = normalize_chat_plain_text(raw, max_length=max_length)
     if not text:
         record("CHAT_REPLY_EMPTY", check_object="规范化候选回复", checker_type="format", visibility="derived")
@@ -582,6 +594,11 @@ def evaluate_final_chat_reply(
                 visibility="redacted",
                 rule_codes=(rule_code,),
             )
+    if registry["single_clarifying_question"].get("enabled") and (
+        question_count > int(registry["single_clarifying_question"]["value"])
+        or followup_match
+    ):
+        record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复额外反问或追问", expected="不包含问号、二选一反问或补充信息索取", actual=f"{question_count} 个问号" if question_count else "命中追问句式", checker_type="regex" if followup_match else "count", visibility="derived")
     unsafe_promise = next((promise for promise in _UNSAFE_PROMISES if promise in text), None)
     if unsafe_promise:
         record("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺", checker_type="forbidden_terms")
@@ -625,14 +642,24 @@ def evaluate_final_chat_reply(
         missing_policies = tuple(phrase for phrase in required_policy_reply.split("；") if phrase not in text)
         if missing_policies:
             record("CHAT_REPLY_MISSING_POLICY_FACT", check_object="买家明确询问的公开销售政策", expected="逐字包含全部规范政策短语", actual=f"缺少 {len(missing_policies)} 项", missing=missing_policies, checker_type="contains_all")
+    summaries = [item for item in tool_summaries if isinstance(item, dict)]
     non_policy_price_text = text
     fixed_shipping_phrase = str(policy_text.get("fixed_shipping_fee") or "").strip()
     if fixed_shipping_phrase:
         non_policy_price_text = non_policy_price_text.replace(fixed_shipping_phrase, "")
+    # A grounded product title can legitimately contain numeric model/spec
+    # syntax such as ``25-25款`` or ``100/270g``. It is not a public price
+    # expression. Remove only exact server-approved titles (and the same
+    # bounded 40-character title used by the deterministic fallback) before
+    # applying the fail-closed quote parser to the remaining customer text.
+    for product in _tool_matches(summaries):
+        title = str(product.get("title") or "").strip()
+        if title:
+            non_policy_price_text = non_policy_price_text.replace(title, "")
+            non_policy_price_text = non_policy_price_text.replace(title[:40], "")
     if not price_intent and extract_price_amounts(non_policy_price_text):
         record("CHAT_REPLY_UNREQUESTED_PRICE", check_object="买家未询问的价格", checker_type="quote_bound", visibility="redacted")
 
-    summaries = [item for item in tool_summaries if isinstance(item, dict)]
     grounded_summaries = [item for item in (grounded_tool_summaries or tool_summaries) if isinstance(item, dict)]
     # A fresh tool result is the fact boundary for the current answer.  Older
     # categories/products may help the Provider choose arguments, but cannot
@@ -711,7 +738,8 @@ def evaluate_final_chat_reply(
         availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in availability_assertions), None)
         record("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明", checker_type="grounded_subset")
 
-    if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:
+    displayed_product_count = _displayed_grounded_product_count(text, fact_summaries)
+    if displayed_product_count > MAX_DISPLAYED_PRODUCTS:
         record("CHAT_REPLY_TOO_MANY_PRODUCTS", check_object="候选回复展示商品数", expected=f"不超过 {MAX_DISPLAYED_PRODUCTS} 个", checker_type="count", visibility="count")
     product_titles = tuple(dict.fromkeys(
         str(match.get("title") or "").strip()
@@ -719,19 +747,49 @@ def evaluate_final_chat_reply(
         if str(match.get("title") or "").strip()
     ))
     product_segments = tuple(part.strip() for part in text.split("；") if part.strip())
+    def visible_product_token(title: str, haystack: str) -> str | None:
+        return next((token for token in dict.fromkeys((title, title[:40])) if token and token in haystack), None)
+
     def segment_product_count(segment: str) -> int:
         matched: list[str] = []
-        for title in sorted((title for title in product_titles if title in segment), key=len, reverse=True):
-            if any(title in longer for longer in matched):
+        visible_tokens = (
+            token
+            for title in product_titles
+            if (token := visible_product_token(title, segment)) is not None
+        )
+        for token in sorted(visible_tokens, key=len, reverse=True):
+            if any(token in longer for longer in matched):
                 continue
-            matched.append(title)
+            matched.append(token)
         return len(matched)
 
-    if len(product_titles) > 1 and any(
-        segment_product_count(segment) > 1
-        for segment in product_segments
-    ):
-        record("CHAT_REPLY_PRODUCT_LIST_FORMAT", check_object="商品候选分段", expected="每个商品独占一个全角分号片段", checker_type="format", visibility="derived")
+    displayed_titles = tuple(dict.fromkeys(
+        token
+        for title in product_titles
+        if (token := visible_product_token(title, text)) is not None
+    ))
+    catalog_list_requested = any(
+        word in questions
+        for word in ("有哪些", "推荐", "列出", "看看", "比较", "对比")
+    )
+    if catalog_list_requested and len(product_titles) > 1 and displayed_product_count < min(2, len(product_titles)):
+        record(
+            "CHAT_REPLY_PRODUCT_LIST_REQUIRED",
+            check_object="目录问题已验证商品候选",
+            expected=f"至少列出 {min(2, len(product_titles))} 个已验证商品",
+            actual=f"列出 {displayed_product_count} 个",
+            checker_type="grounded_count",
+            visibility="count",
+        )
+    if len(displayed_titles) > 1:
+        product_bubbles = tuple(segment for segment in product_segments if segment_product_count(segment) > 0)
+        product_bubble = product_bubbles[0] if len(product_bubbles) == 1 else ""
+        product_lines = tuple(line.strip() for line in product_bubble.splitlines() if line.strip())
+        separate_rows = bool(product_lines) and all(
+            segment_product_count(line) == 1 for line in product_lines
+        ) and all(any(title in line for line in product_lines) for title in displayed_titles)
+        if len(product_bubbles) != 1 or not separate_rows:
+            record("CHAT_REPLY_PRODUCT_LIST_FORMAT", check_object="商品候选消息片段", expected="全部商品位于同一片段且每个商品单独换行", checker_type="format", visibility="derived")
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     if counts and max(counts) == 0:
@@ -764,7 +822,11 @@ def evaluate_final_chat_reply(
         ):
             record("CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED", check_object="零结果澄清表达", checker_type="any", visibility="derived")
     brands = {str(item.get("brand")).strip() for item in _tool_matches(summaries) if item.get("brand")}
-    if len(brands) > 1 and not any(word in text for word in ("品牌", "系列", "确认", "补充")):
+    if (
+        len(brands) > 1
+        and _displayed_grounded_product_count(text, fact_summaries) < 2
+        and not any(word in text for word in ("品牌", "系列"))
+    ):
         record("CHAT_REPLY_AMBIGUOUS_RESULT", check_object="多品牌结果澄清表达", checker_type="any", visibility="derived")
     try:
         QuoteBoundOutputValidator.validate(
@@ -777,14 +839,20 @@ def evaluate_final_chat_reply(
         record(exc.code, check_object="当前有效公开报价", checker_type="quote_bound", visibility="redacted")
 
     segment_rule = registry["reply_segment_length"]
-    segments = tuple(part.strip() for part in re.sub(r"[\r\n]+", " ", text).split("；") if part.strip())
+    segments = tuple(part.strip() for part in text.split("；") if part.strip())
+    visual_lines = tuple(
+        line.strip()
+        for segment in segments
+        for line in segment.splitlines()
+        if line.strip()
+    )
     segment_count_rule = registry["reply_segment_count"]
     if segment_count_rule.get("enabled") and len(segments) > int(segment_count_rule["value"]):
         record("CHAT_REPLY_TOO_MANY_SEGMENTS", check_object="全角分号回复片段数", expected=f"不超过 {segment_count_rule['value']} 个片段", actual=f"{len(segments)} 个片段", checker_type="count", visibility="count", rule_codes=("reply_segment_count",))
     if segment_rule.get("enabled"):
-        invalid_lengths = tuple(len(part) for part in segments if len(part) < int(segment_rule["min_value"]) or len(part) > int(segment_rule["max_value"]))
+        invalid_lengths = tuple(len(line) for line in visual_lines if len(line) < int(segment_rule["min_value"]) or len(line) > int(segment_rule["max_value"]))
         if invalid_lengths:
-            record("CHAT_REPLY_SEGMENT_LENGTH", check_object="回复组片段长度", expected=f"建议 {segment_rule['min_value']} 至 {segment_rule['max_value']} 字符", actual="、".join(str(item) for item in invalid_lengths), checker_type="length", visibility="count", rule_codes=("reply_segment_length",))
+            record("CHAT_REPLY_SEGMENT_LENGTH", check_object="手机可见行长度", expected=f"每行 {segment_rule['min_value']} 至 {segment_rule['max_value']} 字符", actual="、".join(str(item) for item in invalid_lengths), checker_type="length", visibility="count", rule_codes=("reply_segment_length",))
     return _complete_validation_report(text, results, registry)
 
 

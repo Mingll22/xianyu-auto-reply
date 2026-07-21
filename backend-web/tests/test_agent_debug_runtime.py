@@ -1,6 +1,7 @@
 """Agent 调试台的隔离与无发送保证。"""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +74,9 @@ def test_search_query_must_be_grounded_in_latest_user_message():
     assert search_query_is_grounded("Clash 100 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
     assert search_query_is_grounded("Wilson 网球拍", "商品库里有 Wilson 品牌的网球拍吗？")
     assert search_query_is_grounded("V3", "V3的拍子有哪些？")
+    assert search_query_is_grounded("Head Boom 网球拍", "Head Boom的拍子有哪些？")
+    assert search_query_is_grounded("Head Boom 系列网球拍", "Head Boom的拍子有哪些？")
+    assert not search_query_is_grounded("海德 Boom 网球拍", "Head Boom的拍子有哪些？")
     assert not search_query_is_grounded("Wilson 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
     linked_context = linked_item_search_grounding("这款适合谁？", {"title": "VGN V98 Pro 冰淇淋轴", "item_id": "1053784492565"})
     assert search_query_is_grounded("VGN V98 Pro", linked_context)
@@ -133,6 +137,51 @@ class _Lock:
 
     async def release(self):
         return None
+
+
+@pytest.mark.asyncio
+async def test_runtime_deadline_interrupts_a_provider_call_and_persists_timeout(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=0.02,
+        system_prompt="",
+        allowed_tools_json=[],
+        max_tool_rounds=0,
+    )
+    runtime = AgentRuntime(session)
+
+    async def get_settings(_self):
+        return settings
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=99)
+
+    async def slow_provider(*_args, **_kwargs):
+        await asyncio.sleep(1)
+        raise AssertionError("overall deadline must cancel the Provider await")
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", slow_provider)
+
+    result = await runtime.generate(
+        platform_user_id=9,
+        cookie_id="debug:9",
+        chat_id="deadline",
+        buyer_id=None,
+        item_id="",
+        source_message_id="debug:deadline",
+        content="只回答当前问题",
+        force=True,
+    )
+
+    assert result.status == "provider_failed"
+    assert result.error_code == "provider_timeout"
+    assert result.elapsed_ms < 500
 
 
 @pytest.mark.asyncio
@@ -208,9 +257,8 @@ async def test_tool_choice_correction_does_not_consume_executed_tool_budget(monk
     responses = [
         ({"tool_calls": [{"id": "wrong-1", "function": {"name": "product.list_categories", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
         ({"tool_calls": [{"id": "wrong-2", "function": {"name": "product.list_categories", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
-        ({"content": "店里有网球拍分类，你想看哪个品牌？"}, {}, 200, None, utc_now(), 1),
         ({"tool_calls": [{"id": "search-1", "function": {"name": "product.search_products", "arguments": '{"query":"网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
-        ({"content": "本次先列出 Wilson 网球拍，当前有货。"}, {}, 200, None, utc_now(), 1),
+        ({"content": "Wilson 网球拍，有货"}, {}, 200, None, utc_now(), 1),
     ]
     executed = []
 
@@ -226,7 +274,15 @@ async def test_tool_choice_correction_does_not_consume_executed_tool_budget(monk
     async def tool(_run, _sequence, name, _args, _allowed):
         executed.append(name)
         if name == "product.list_categories":
+            runtime._last_tool_result_summary = {
+                "result_count": 1,
+                "categories": [{"category_id": "tennis", "category_name": "网球拍"}],
+            }
             return {"items": [{"category_id": "tennis", "category_name": "网球拍"}]}, True, None
+        runtime._last_tool_result_summary = {
+            "result_count": 1,
+            "products": [{"product_id": "wilson-1", "title": "Wilson 网球拍", "brand": "Wilson", "availability_state": "in_stock"}],
+        }
         return {"items": [{"product_id": "wilson-1", "title": "Wilson 网球拍", "brand": "Wilson", "availability_state": "in_stock"}]}, True, None
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
@@ -247,7 +303,7 @@ async def test_tool_choice_correction_does_not_consume_executed_tool_budget(monk
     )
 
     assert result.status == "generated"
-    assert result.provider_call_count == 5
+    assert result.provider_call_count == 4
     assert result.tool_call_count == 2
     assert executed == ["product.list_categories", "product.search_products"]
 
@@ -258,8 +314,8 @@ async def test_transient_provider_failure_records_retry_phase(monkeypatch):
     runtime = AgentRuntime(session)
     calls = [
         ({}, {}, None, "PROVIDER_REQUEST_FAILED", utc_now(), 1),
-        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
-        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def conversation(*_args):
@@ -288,7 +344,7 @@ async def test_output_correction_phase_is_persisted(monkeypatch):
     runtime = AgentRuntime(session)
     calls = [
         ({"content": "保证有货，最低价给你。"}, {}, 200, None, utc_now(), 1),
-        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def conversation(*_args):
@@ -374,6 +430,69 @@ async def test_debug_product_failure_never_creates_a_draft_or_calls_a_send_adapt
     assert result.error_code == "product_not_configured"
     assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
     assert send_called is False
+
+
+@pytest.mark.asyncio
+async def test_second_ungrounded_search_argument_fails_closed_without_executing_tool(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=12,
+        system_prompt="",
+        allowed_tools_json=["product.search_products"],
+        max_tool_rounds=1,
+    )
+    runtime = AgentRuntime(session)
+    provider_responses = [
+        ({"tool_calls": [{"id": "bad-1", "function": {"name": "product.search_products", "arguments": '{"query":"Head Boom 网球拍"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "bad-2", "function": {"name": "product.search_products", "arguments": '{"query":"Head Boom 系列"}'}}]}, {}, 200, None, utc_now(), 1),
+    ]
+    executed_tools = []
+
+    async def get_settings(_self):
+        return settings
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=110)
+
+    async def provider(*_args, **_kwargs):
+        return provider_responses.pop(0)
+
+    async def tool(*args, **_kwargs):
+        executed_tools.append(args)
+        raise AssertionError("an ungrounded search must not reach the product tool")
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(
+        cookie_id="debug:9",
+        chat_id="ungrounded-search",
+        buyer_id=None,
+        item_id="",
+        source_message_id="debug:ungrounded-search",
+        content="Boom 系列有哪些商品",
+        force=True,
+        debug=True,
+    )
+
+    assert result.status == "tool_failed"
+    assert result.error_code == "tool_search_argument_grounding_failed"
+    assert result.provider_call_count == 2
+    assert result.tool_call_count == 0
+    assert executed_tools == []
+    assert not any(isinstance(value, AgentReplyDraft) for value in session.added)
+    validation_events = [
+        value for value in session.added
+        if isinstance(value, AgentExecutionEvent) and value.event_type == "tool_argument_validation_failed"
+    ]
+    assert len(validation_events) == 1
+    assert validation_events[0].error_code == "tool_search_argument_grounding_failed"
 
 @pytest.mark.asyncio
 async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkeypatch):
@@ -482,6 +601,69 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
 
 
 @pytest.mark.asyncio
+async def test_output_correction_tool_call_is_ignored_and_uses_grounded_list_fallback(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=12,
+        system_prompt="",
+        allowed_tools_json=["product.search_products", "product.list_categories"],
+        max_tool_rounds=1,
+    )
+    runtime = AgentRuntime(session)
+    replies = [
+        ({"tool_calls": [{"id": "search", "function": {"name": "product.search_products", "arguments": '{"query":"Head Boom"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"content": "我保证这几款都有货。"}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "echoed-tool", "function": {"name": "product.list_categories", "arguments": "{}"}}]}, {}, 200, None, utc_now(), 1),
+    ]
+    executed = []
+
+    async def get_settings(_self): return settings
+    async def conversation(*_args): return SimpleNamespace(id=111)
+    async def provider(*_args, **_kwargs): return replies.pop(0)
+    async def tool(_run, _sequence, name, _args, _allowed):
+        executed.append(name)
+        products = [
+            {"product_id": "boom-1", "title": "Head Boom MP", "brand": "Head", "availability_state": "in_stock"},
+            {"product_id": "boom-2", "title": "Head Boom JR", "brand": "Head", "availability_state": "in_stock"},
+        ]
+        runtime._last_tool_result_summary = {"result_count": 2, "products": products}
+        return {"items": products}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(
+        cookie_id="debug:9",
+        chat_id="correction-tool-call",
+        buyer_id=None,
+        item_id="",
+        source_message_id="debug:correction-tool-call",
+        content="Head Boom的拍子有哪些",
+        force=True,
+        debug=True,
+    )
+
+    assert result.status == "generated"
+    assert result.reply_text == "Head Boom MP\nHead Boom JR"
+    assert result.provider_call_count == 3
+    assert result.tool_call_count == 1
+    assert executed == ["product.search_products"]
+    correction_events = [
+        value for value in session.added
+        if isinstance(value, AgentExecutionEvent)
+        and value.phase == "output_correction"
+        and value.event_type == "provider_final_completed"
+    ]
+    assert correction_events[-1].safe_summary_json["tool_calls"] == []
+
+
+@pytest.mark.asyncio
 async def test_second_invalid_candidate_fails_after_single_correction_without_recalling_tools(monkeypatch):
     session = _Session()
     settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=["product.search_products"], max_tool_rounds=1)
@@ -567,7 +749,7 @@ async def test_failed_fallback_validation_persists_a_terminal_event(monkeypatch)
         "output_validation_failed",
     ]
     assert fallback_events[-1].safe_summary_json["validation_code"] == "CHAT_REPLY_TOO_LONG"
-    assert fallback_events[-1].safe_summary_json["candidate_answer"] == "这个价格我现在还拿不准；这款现在有没有货我还拿不准；你把具体款式发我看看"
+    assert fallback_events[-1].safe_summary_json["candidate_answer"] == "这个价格我现在还拿不准"
     assert fallback_events[-1].safe_summary_json["failure_evidence"] == "候选回复总长度"
 
 

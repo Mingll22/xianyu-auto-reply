@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 import json
 import os
@@ -66,6 +66,7 @@ from common.models import (
 from pydantic import BaseModel, ConfigDict, Field
 import uuid
 from common.services.agent_global_service import AgentObservabilityService, AgentProviderCallRecorder
+from common.services.agent_execution_events import ExecutionEventWriter
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.product_intelligence_service import normalize_product_intelligence_error_code
 from common.services.product_source_router import (
@@ -1538,6 +1539,7 @@ def _safe_error(code: str | None) -> dict | None:
         "provider_request_failed": ("Provider 请求失败", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 请求未能完成。"),
         "provider_http_error": ("Provider 服务返回异常", True, "请稍后重试；如持续发生，请检查 Provider 服务状态。", "Provider 返回了非成功状态。"),
         "agent_timeout": ("Agent 运行超时", True, "请稍后重试；如持续发生，请检查运行超时设置。", "运行在限定时间内未完成。"),
+        "agent_run_interrupted": ("Agent 运行被中断", True, "请重新运行；如持续发生，请检查服务进程和请求链路。", "运行在终态写入前被请求取消或进程中断。"),
         "agent_no_active_credential": ("未配置可用凭据", False, "请在 Agent 设置中配置并启用当前用户的凭据。", "当前用户没有可用于调用 Provider 的凭据。"),
     }
     message, retryable, action, safe_detail = provider_errors.get(normalized, ("Agent 运行失败", False, "请查看本次运行的安全诊断信息。", "系统未能识别具体失败类型。"))
@@ -1606,6 +1608,77 @@ def _run_has_terminal_failure(status: str | None) -> bool:
     """
 
     return status in {"failed", "provider_failed", "tool_failed", "validation_failed"}
+
+
+_DEBUG_RUN_STALE_AFTER_SECONDS = 135
+
+
+def _elapsed_ms(started_at: datetime | None, completed_at: datetime) -> int | None:
+    if started_at is None:
+        return None
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    return max(0, round((completed_at - started_at).total_seconds() * 1000))
+
+
+async def _expire_stale_debug_runs(
+    session: AsyncSession,
+    owner_id: int,
+    *,
+    conversation_id: int | None = None,
+) -> int:
+    """Lazily close Debug runs orphaned by a cancelled HTTP request/process.
+
+    The configured runtime timeout is capped at 120 seconds.  A 15-second
+    persistence grace keeps active requests safe while ensuring old
+    ``running`` rows become an explicit, retryable timeout the next time the
+    owner opens Debug.
+    """
+    conditions = [
+        *_debug_conversation_conditions(owner_id),
+        AgentRun.run_source == "debug_console",
+        AgentRun.status == "running",
+        AgentRun.processing_started_at < datetime.now(timezone.utc) - timedelta(seconds=_DEBUG_RUN_STALE_AFTER_SECONDS),
+    ]
+    if conversation_id is not None:
+        conditions.append(AgentRun.conversation_id == conversation_id)
+    rows = (await session.execute(
+        select(AgentRun, AgentConversation.chat_id)
+        .join(AgentConversation, AgentConversation.id == AgentRun.conversation_id)
+        .where(*conditions)
+        .with_for_update()
+    )).all()
+    if not rows:
+        return 0
+    completed_at = datetime.now(timezone.utc)
+    for row in rows:
+        run = row.AgentRun
+        run.status = "provider_failed"
+        run.error_code = "provider_timeout"
+        run.error_message_summary = "Debug Run 超过 120 秒仍未写入终态，已自动中止。"
+        run.finished_at = completed_at
+        run.completed_at = completed_at
+        run.processing_duration_ms = _elapsed_ms(run.processing_started_at or run.started_at, completed_at)
+        run.total_duration_ms = _elapsed_ms(run.server_received_at or run.started_at, completed_at)
+        writer = ExecutionEventWriter(
+            session,
+            platform_user_id=owner_id,
+            run_id=run.id,
+            debug_session_id=row.chat_id,
+            config_snapshot_hash=run.resolved_config_hash,
+            context_hash=run.context_hash,
+        )
+        writer.sequence = int((await session.execute(
+            select(func.max(AgentExecutionEvent.sequence)).where(AgentExecutionEvent.run_id == run.id)
+        )).scalar_one_or_none() or 0)
+        await writer.emit(
+            "run_failed",
+            status="failed",
+            summary={"error": "provider_timeout", "timeout_seconds": 120, "retryable": True},
+            error_code="provider_timeout",
+        )
+    await session.commit()
+    return len(rows)
 
 
 def _debug_run_item(run: AgentRun, *, credential_id: int | None = None, credential_name: str | None = None, retry_count: int | None = None) -> dict:
@@ -1849,6 +1922,7 @@ async def list_debug_sessions(
     page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=50), query: str | None = Query(None, max_length=100), status: str | None = Query(None, max_length=32), archived: bool = Query(False),
     current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session),
 ):
+    await _expire_stale_debug_runs(session, current.id)
     renamed_title = select(AgentConversationMessage.content).where(AgentConversationMessage.conversation_id == AgentConversation.id, AgentConversationMessage.message_type == _DEBUG_TITLE_MESSAGE_TYPE).order_by(AgentConversationMessage.id.desc()).limit(1).scalar_subquery()
     first_user = select(AgentConversationMessage.content).where(AgentConversationMessage.conversation_id == AgentConversation.id, AgentConversationMessage.role == "user", AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE).order_by(AgentConversationMessage.created_at.asc()).limit(1).scalar_subquery()
     last_message = select(AgentConversationMessage.content).where(AgentConversationMessage.conversation_id == AgentConversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE).order_by(AgentConversationMessage.created_at.desc()).limit(1).scalar_subquery()
@@ -1985,6 +2059,7 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
     session_id = str(session_id)
     conversation = await _debug_conversation(session, current.id, session_id)
     if not conversation: raise HTTPException(404,"调试会话不存在")
+    await _expire_stale_debug_runs(session, current.id, conversation_id=conversation.id)
     message_query = select(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE)
     total_messages = (await session.execute(select(func.count()).select_from(AgentConversationMessage).where(AgentConversationMessage.conversation_id == conversation.id, AgentConversationMessage.message_type != _DEBUG_TITLE_MESSAGE_TYPE))).scalar_one()
     rows=list((await session.execute(message_query.order_by(AgentConversationMessage.created_at.desc(), AgentConversationMessage.id.desc()).offset((page - 1) * page_size).limit(page_size))).scalars())
@@ -2008,6 +2083,7 @@ async def get_debug_session(session_id: uuid.UUID, page: int = Query(1, ge=1), p
 async def get_debug_session_runs(session_id: uuid.UUID, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=50), status: str | None = Query(None, max_length=32), current: User = Depends(deps.get_current_admin_user), session: AsyncSession = Depends(deps.get_db_session)):
     conversation = await _debug_conversation(session, current.id, str(session_id))
     if not conversation: raise HTTPException(404, "调试会话不存在")
+    await _expire_stale_debug_runs(session, current.id, conversation_id=conversation.id)
     credential_name = select(AgentProviderCallLog.credential_name_snapshot).where(AgentProviderCallLog.agent_run_id == AgentRun.id).order_by(AgentProviderCallLog.id.asc()).limit(1).scalar_subquery()
     credential_id = select(AgentProviderCallLog.credential_id).where(AgentProviderCallLog.agent_run_id == AgentRun.id).order_by(AgentProviderCallLog.id.asc()).limit(1).scalar_subquery()
     retry_count = select(func.count()).select_from(AgentProviderCallLog).where(AgentProviderCallLog.agent_run_id == AgentRun.id, AgentProviderCallLog.attempt > 1).scalar_subquery()
@@ -2097,11 +2173,10 @@ async def rerun_debug_run(run_id: int, payload: DebugRerunPayload, current: User
     ))).scalar_one_or_none()
     if source_run is None:
         raise HTTPException(404, "调试 Run 不存在")
-    error = _safe_error(source_run.error_code)
     if source_run.status in {"queued", "running"}:
         raise HTTPException(409, "debug_run_in_progress")
-    if not error or not error.get("retryable"):
-        raise HTTPException(409, "debug_run_not_retryable")
+    if not _run_has_terminal_failure(source_run.status):
+        raise HTTPException(409, "debug_run_not_failed")
     conversation = await session.get(AgentConversation, source_run.conversation_id)
     source_message = (await session.execute(select(AgentConversationMessage).where(
         AgentConversationMessage.conversation_id == source_run.conversation_id,

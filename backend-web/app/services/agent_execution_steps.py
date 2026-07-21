@@ -10,6 +10,7 @@ from common.agent.product_tools import (
     safe_historical_product_projection,
 )
 from common.agent.policies import reconcile_safety_validation_checks, safety_validation_reason
+from common.agent.runtime import linked_item_search_grounding, search_query_is_grounded
 
 
 _PHASE_TITLES = {
@@ -125,6 +126,8 @@ class AgentExecutionTraceProjector:
             return "context_build"
         if event_type.startswith("provider_"):
             return "provider_call"
+        if event_type.startswith("tool_argument_validation"):
+            return "tool_validation"
         if event_type.startswith("tool_"):
             return "tool_call"
         if event_type.startswith("output_validation") or event_type == "validation_completed":
@@ -144,12 +147,27 @@ class AgentExecutionTraceProjector:
         if event_type == "request_received": return "收到咨询请求"
         if event_type in _ENVIRONMENT_EVENTS or event_type == "environment_loaded": return "运行环境加载"
         if event_type in _CONTEXT_EVENTS or event_type == "context_packaged": return "上下文封装"
+        if event_type.startswith("tool_argument_validation"):
+            return "工具参数校验"
         if event_type.startswith("tool_"):
             return "工具调用"
         if event_type.startswith("output_validation") or event_type == "validation_completed": return "回复安全复验" if phase == "output_revalidation" or int(summary.get("attempt") or 1) > 1 else "回复安全校验"
         if event_type == "final_answer_ready": return "最终回答就绪"
         if event_type.startswith("provider_"): return "模型调用"
         return _EVENT_TITLES.get(event_type, "执行事件")
+
+    @staticmethod
+    def _provider_argument_guard(summary: dict[str, Any]) -> str | None:
+        user_message = str(summary.get("user_message") or "")
+        linked_item = summary.get("linked_item") if isinstance(summary.get("linked_item"), dict) else None
+        grounding = linked_item_search_grounding(user_message, linked_item)
+        for call in summary.get("tool_calls") or []:
+            if not isinstance(call, dict) or call.get("name") != "product.search_products":
+                continue
+            arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            if not search_query_is_grounded(arguments.get("query"), grounding):
+                return "search_query_not_grounded"
+        return None
 
     def _step(self, start: object, terminal: object | None = None) -> dict[str, Any]:
         event = terminal or start
@@ -187,6 +205,9 @@ class AgentExecutionTraceProjector:
             detail["child_calls"] = _safe_child_calls(summary.get("child_calls"))
         if kind == "provider_call":
             detail["safe_history"] = self._project_trace_messages(summary.get("safe_history"))
+            decision_guard = self._provider_argument_guard(summary)
+            if decision_guard:
+                detail["decision_guard"] = decision_guard
         detail.update({
             "event_type": event_type, "event_sequence_start": start_sequence,
             "event_sequence_end": end_sequence, "raw_event_sequences": [start_sequence] if start_sequence == end_sequence else [start_sequence, end_sequence],
@@ -209,6 +230,8 @@ class AgentExecutionTraceProjector:
                 history_count = int(summary.get("message_window_count") or 0)
                 text = f"封装 {history_count} 条历史消息 + 本轮咨询 · 商品意图：{'是' if (summary.get('intent_details') or {}).get('product_intent') else '否'}"
             elif status == "running": text = "操作仍在执行。"
+            elif kind == "provider_call" and detail.get("decision_guard") == "search_query_not_grounded":
+                text = "搜索词超出买家原话，未执行工具并要求模型改用原词"
             elif kind == "provider_call" and (summary.get("decision_type") == "CALL_TOOL" or summary.get("tool_calls")):
                 tool_names = [str(call.get("name")) for call in (summary.get("tool_calls") or []) if isinstance(call, dict) and call.get("name")]
                 text = f"决定并行调用 {len(tool_names)} 个工具" if len(tool_names) > 1 else f"决定调用 {tool_names[0] if tool_names else '工具'}"
@@ -238,15 +261,20 @@ class AgentExecutionTraceProjector:
             "environment_loaded": "在调用模型前加载当前用户稳定配置、执行边界和授权能力。",
             "context_packaged": "封装本轮问题、关联商品快照、对话窗口、意图与输入预算。",
             "tool_call": "模型需要查询真实库存商品，避免根据语言模型记忆猜测品牌、型号和库存。",
+            "tool_validation": "在商品工具执行前校验参数只来自买家原话或当前会话已确认商品依据。",
             "output_validation": "在回复展示给用户前，验证商品事实、价格、内部信息和 Prompt 安全约束。",
             "final_answer_ready": "服务端确认候选回复满足安全约束，允许在 Debug 中展示。",
         }
         if kind == "provider_call":
-            why_text = {
+            why_text = (
+                "模型给出的搜索参数含买家本轮未提供的词，服务端在工具执行前拒绝该参数，并触发一次受限的模型参数修正。"
+                if detail.get("decision_guard") == "search_query_not_grounded"
+                else {
                 "decision": "判断是否需要调用商品工具，并选择下一项有证据的动作。",
                 "final_generation": "根据用户问题、会话上下文和工具事实生成面向用户的候选回复。",
                 "output_correction": "根据上一轮校验错误修正候选回复，不再次调用商品工具。",
-            }.get(str(phase or ""), "评估当前安全上下文并决定下一动作。")
+                }.get(str(phase or ""), "评估当前安全上下文并决定下一动作。")
+            )
         else:
             why_text = why.get(event_type) or why.get(kind) or "记录该串行操作的安全输入、处理结果和耗时。"
         detail["why"] = why_text
@@ -259,7 +287,7 @@ class AgentExecutionTraceProjector:
             flow_input = "本轮问题、关联商品快照与会话窗口"
         elif kind == "provider_call":
             flow_input = f"{len(summary.get('safe_history') or [])} 条安全消息 · {len(summary.get('tool_names') or [])} 个工具 schema"
-        elif kind == "tool_call":
+        elif kind in {"tool_call", "tool_validation"}:
             arguments = _safe_tool_arguments(summary.get("arguments"))
             flow_input = ", ".join(f"{key}={value}" for key, value in arguments.items()) or "已校验工具参数"
         elif kind == "output_validation":
@@ -279,7 +307,7 @@ class AgentExecutionTraceProjector:
             )
             duration_ms = measured if measured and measured > 0 else None
         group = "request_context"
-        if kind in {"provider_call", "tool_call"} and phase not in {"final_generation", "output_correction"}:
+        if kind in {"provider_call", "tool_call", "tool_validation"} and phase not in {"final_generation", "output_correction"}:
             group = "model_tools"
         if kind in {"output_validation", "run_result"} or phase in {"final_generation", "output_correction", "output_revalidation"}:
             group = "final_reply"
@@ -462,6 +490,32 @@ class AgentExecutionTraceProjector:
             if step["detail"].get("event_type") == "context_packaged" and linked_item and not step["detail"].get("linked_item"):
                 step["detail"]["linked_item"] = linked_item
         steps.sort(key=lambda step: (step["event_sequence_start"] or 0, step["event_sequence_end"] or 0))
+        for index, step in enumerate(steps[:-1]):
+            if step["detail"].get("decision_guard") != "search_query_not_grounded":
+                continue
+            next_step = steps[index + 1]
+            if next_step.get("kind") == "tool_call":
+                step["summary"] = "搜索词超出买家原话；该历史 Run 随后仍执行了工具"
+                step["detail"]["why"] = (
+                    "该历史 Run 已记录参数 grounding 不通过，但旧版在一次修正耗尽后仍继续执行工具。"
+                    "当前 Runtime 已改为第二次不合格即 fail-closed。"
+                )
+                if isinstance(step["detail"].get("data_flow"), dict):
+                    step["detail"]["data_flow"]["output"] = step["summary"]
+        if _value(run, "error_code") == "tool_search_argument_grounding_failed":
+            guarded_steps = [
+                step for step in steps
+                if step["detail"].get("decision_guard") == "search_query_not_grounded"
+            ]
+            if guarded_steps:
+                terminal_guard = guarded_steps[-1]
+                terminal_guard["summary"] = "搜索词再次超出买家原话，未执行工具并终止 Run"
+                terminal_guard["detail"]["why"] = (
+                    "第一次参数越界后 Runtime 已要求模型只使用买家原词；"
+                    "第二次仍越界，因此服务端 fail-closed，未执行商品工具。"
+                )
+                if isinstance(terminal_guard["detail"].get("data_flow"), dict):
+                    terminal_guard["detail"]["data_flow"]["output"] = terminal_guard["summary"]
         for display_order, step in enumerate(steps, 1):
             step["sequence"] = display_order
             step["display_order"] = display_order

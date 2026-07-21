@@ -6,7 +6,7 @@ export type TraceGroup = 'request' | 'execution' | 'final'
 export const TRACE_FILTER_STORAGE_KEY = 'agent-debug:trace-filter:v1'
 
 const groupOf = (step: DebugTraceEvent): TraceGroup => {
-  if (step.kind === 'tool_call' || (step.kind === 'provider_call' && step.phase === 'decision')) return 'execution'
+  if (step.kind === 'tool_call' || step.kind === 'tool_validation' || (step.kind === 'provider_call' && step.phase === 'decision')) return 'execution'
   if (step.kind === 'provider_call' || step.kind === 'output_validation' || step.kind === 'run_result') return 'final'
   return 'request'
 }

@@ -29,6 +29,7 @@ _ERRORS = {
     "product_stale": ProductIntelligenceErrorInfo("product_stale", "商品依据已过期", "tool_execution", False, "请重新搜索商品。", "详情查询依据不再有效。"),
     "invalid_cursor": ProductIntelligenceErrorInfo("invalid_cursor", "分页游标无效", "tool_execution", False, "请从第一页重新查询。", "游标不符合当前工具契约。"),
     "tool_argument_invalid": ProductIntelligenceErrorInfo("tool_argument_invalid", "工具参数不合法", "tool_execution", False, "请按工具 Schema 提供参数。", "工具参数未通过 Schema 校验。"),
+    "tool_search_argument_grounding_failed": ProductIntelligenceErrorInfo("tool_search_argument_grounding_failed", "商品搜索词缺少买家依据", "tool_execution", False, "请只使用买家本轮明确说出的商品词。", "模型连续两次补入买家没有提供的搜索词，工具未执行。"),
     "tool_argument_grounding_failed": ProductIntelligenceErrorInfo("tool_argument_grounding_failed", "商品查询参数缺少已确认依据", "tool_execution", False, "请先搜索后再查询详情。", "详情商品 ID 未通过当前会话依据校验。"),
     "tool_not_allowed": ProductIntelligenceErrorInfo("tool_not_allowed", "当前工具未获授权", "tool_execution", False, "请检查当前用户的工具授权。", "工具未在当前用户允许列表中。"),
 }

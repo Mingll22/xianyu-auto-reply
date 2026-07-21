@@ -3,10 +3,10 @@ import asyncio, hashlib, json, re, time, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
-from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall, AgentUnansweredReview, AgentUserSettings, CanonicalConversation, PricingQuoteDecision, AgentToolDefinition, AgentToolGroup, AgentProductSource
+from common.models import AgentConversation, AgentConversationMessage, AgentExecutionEvent, AgentReplyDraft, AgentRun, AgentToolCall, AgentUnansweredReview, AgentUserSettings, CanonicalConversation, PricingQuoteDecision, AgentToolDefinition, AgentToolGroup, AgentProductSource
 from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
@@ -94,14 +94,29 @@ def required_product_tool_for_message(content: str) -> str | None:
 
 
 def search_query_is_grounded(query: object, current_user_message: str) -> bool:
-    """Fail closed when a Provider backfills a prior search into this turn."""
+    """Allow bounded catalog aliases while rejecting invented brands/models."""
     if not isinstance(query, str) or not query.strip():
         return False
     message = str(current_user_message or "").casefold()
-    tokens = re.findall(r"[a-z][a-z0-9-]{1,}|\d{2,}|[\u4e00-\u9fff]{2,}", query.casefold())
-    if not tokens:
+    normalized_query = query.casefold()
+    latin_or_number_tokens = re.findall(r"[a-z][a-z0-9-]{1,}|\d{2,}", normalized_query)
+    if any(token not in message for token in latin_or_number_tokens):
         return False
-    return all(token in message for token in tokens)
+    chinese_tokens = re.findall(r"[\u4e00-\u9fff]{2,}", normalized_query)
+    generic_catalog_terms = re.compile(r"网球拍|球拍|拍子|系列|商品|产品|款式|款|型号|现货|库存")
+    meaningful_chinese = [
+        part
+        for token in chinese_tokens
+        for part in generic_catalog_terms.split(token)
+        if len(part) >= 2
+    ]
+    if any(token not in message for token in meaningful_chinese):
+        return False
+    if not latin_or_number_tokens and not meaningful_chinese:
+        return any(cue in message for cue in ("拍", "商品", "产品", "现货", "库存"))
+    if not latin_or_number_tokens and not chinese_tokens:
+        return False
+    return True
 
 
 def linked_item_search_grounding(message: str, linked_item: dict[str, Any] | None) -> str:
@@ -643,9 +658,67 @@ class AgentRuntime:
             return validate_final_chat_reply(content, confirmed_user_messages=confirmed_user_messages or [], tool_summaries=tool_summaries or [])
         except ChatReplyValidationError:
             return None
+
+    async def _finalize_interrupted_run(
+        self,
+        run_id: int,
+        *,
+        error_code: str,
+        server_received_at: datetime,
+        processing_started_at: datetime,
+        debug_session_id: str | None,
+    ) -> None:
+        """Fail-close a persisted Run when its request task is interrupted.
+
+        Debug accepts and commits the Run before the external Provider call so
+        a reload can observe it.  Cancellation therefore needs its own durable
+        terminal transition; releasing only the conversation lock leaves a
+        permanently misleading ``running`` row.
+        """
+        rollback = getattr(self.session, "rollback", None)
+        if callable(rollback):
+            await rollback()
+        persisted = await self.session.get(AgentRun, run_id)
+        if persisted is None or persisted.status != "running":
+            return
+        completed_at = utc_now()
+        persisted.status = "provider_failed"
+        persisted.error_code = error_code
+        persisted.error_message_summary = "Agent 请求在终态写入前中断。"
+        persisted.finished_at = completed_at
+        persisted.completed_at = completed_at
+        persisted.processing_duration_ms = max(
+            0, round((completed_at - processing_started_at).total_seconds() * 1000)
+        )
+        persisted.total_duration_ms = max(
+            0, round((completed_at - server_received_at).total_seconds() * 1000)
+        )
+        writer = ExecutionEventWriter(
+            self.session,
+            platform_user_id=int(persisted.platform_user_id or 0),
+            run_id=persisted.id,
+            debug_session_id=debug_session_id,
+            config_snapshot_hash=persisted.resolved_config_hash,
+            context_hash=persisted.context_hash,
+        )
+        writer.sequence = int((await self.session.execute(
+            select(func.max(AgentExecutionEvent.sequence)).where(
+                AgentExecutionEvent.run_id == persisted.id
+            )
+        )).scalar_one_or_none() or 0)
+        await writer.emit(
+            "run_failed",
+            status="failed",
+            summary={"error": error_code, "retryable": True},
+            error_code=error_code,
+        )
+        await self.session.commit()
+
     async def generate(self, *, platform_user_id:int|None=None, cookie_id:str, chat_id:str, buyer_id:str|None, item_id:str|None, source_message_id:str, content:str, force:bool=False, debug:bool=False, resolved_config: ResolvedAgentConfig|None=None, client_submitted_at:datetime|None=None, server_received_at:datetime|None=None, source_canonical_conversation_id:int|None=None, pending_source_message_ids:set[str]|None=None)->AgentRunResult:
         overall_timer=time.perf_counter()
         server_received_at = server_received_at or utc_now()
+        run: AgentRun | None = None
+        processing_started_at: datetime | None = None
         try:
             config = resolved_config or await AgentUserConfigResolver(self.session).resolve(
                 platform_user_id, request_source="debug" if debug else "runtime", xy_account_id=cookie_id,
@@ -831,7 +904,7 @@ class AgentRuntime:
                         + "。其中 item_id 是闲鱼商品标识，不是库存数据源的 Product ID，"
                         "绝不能直接传给 product.get_product_detail。需要库存商品事实时，"
                         "先用安全标题调用 product.search_products，只能使用搜索结果返回的 product_id 查询详情；"
-                        "搜索无结果时用卖家口吻直接说这次没找到能对上的，并请买家补充完整型号。"
+                        "搜索无结果时用卖家口吻直接说这次没找到能对上的，不得追加问题。"
                     ),
                 })
             if canonical_history.summary_text:
@@ -1080,8 +1153,31 @@ class AgentRuntime:
                 failed_event = "provider_decision_failed" if phase == "decision" else "provider_final_failed"
                 for provider_attempt in range(1, 3):
                     await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
-                    message,usage,http_status,error,started,latency=await self._call_provider(config,credential,messages,tools_enabled=request_tools,allowed_tools=allowed); prompt_tokens,completion_tokens,cached_prompt_tokens,cache_miss_prompt_tokens,total_tokens=self._usage_breakdown(usage); run.provider_call_count+=1; run.prompt_tokens+=prompt_tokens;run.completion_tokens+=completion_tokens;run.cached_prompt_tokens=(run.cached_prompt_tokens or 0)+cached_prompt_tokens;run.total_tokens+=total_tokens
-                    calls = message.get("tool_calls") or []
+                    provider_attempt_timer = time.monotonic()
+                    remaining_seconds = deadline - provider_attempt_timer
+                    if remaining_seconds <= 0:
+                        message, usage, http_status, error = {}, {}, None, "provider_timeout"
+                        started, latency = utc_now(), 0
+                    else:
+                        try:
+                            message,usage,http_status,error,started,latency = await asyncio.wait_for(
+                                self._call_provider(config,credential,messages,tools_enabled=request_tools,allowed_tools=allowed),
+                                timeout=remaining_seconds,
+                            )
+                        except TimeoutError:
+                            message, usage, http_status, error = {}, {}, None, "provider_timeout"
+                            latency = max(0, round((time.monotonic() - provider_attempt_timer) * 1000))
+                    prompt_tokens,completion_tokens,cached_prompt_tokens,cache_miss_prompt_tokens,total_tokens=self._usage_breakdown(usage); run.provider_call_count+=1; run.prompt_tokens+=prompt_tokens;run.completion_tokens+=completion_tokens;run.cached_prompt_tokens=(run.cached_prompt_tokens or 0)+cached_prompt_tokens;run.total_tokens+=total_tokens
+                    returned_calls = message.get("tool_calls") or []
+                    # Output correction is a text-only phase. Providers can
+                    # still echo a tool call from the preceding tool-enabled
+                    # turn even though no tool schema was supplied. Treat it
+                    # as an invalid correction candidate and let the bounded
+                    # validator/fallback path resolve it; never execute it or
+                    # consume another tool round.
+                    calls = [] if phase == "output_correction" else returned_calls
+                    if phase == "output_correction" and returned_calls:
+                        message["tool_calls"] = []
                     await AgentProviderCallRecorder(self.session).record(config,credential,request_type="debug_agent" if debug else "agent_completion",success=not error,started_at=started,finished_at=utc_now(),agent_run_id=run.id,http_status=http_status,error_code=error,latency_ms=latency,prompt_tokens=prompt_tokens,completion_tokens=completion_tokens,total_tokens=total_tokens,cached_prompt_tokens=cached_prompt_tokens,cache_miss_prompt_tokens=cache_miss_prompt_tokens,tool_call_count=len(calls),phase=phase,attempt=provider_attempt)
                     safe_assistant_content = self._safe_assistant_observation(message.get("content"))
                     safe_tool_calls = self._safe_provider_tool_calls(calls, self.tool_registry)
@@ -1150,16 +1246,32 @@ class AgentRuntime:
                     ):
                         ungrounded_search = True
                         break
-                if ungrounded_search and not forced_argument_decision:
-                    forced_argument_decision = True
-                    messages.append({
-                        "role": "system",
-                        "content": (
-                            "搜索参数包含当前最后一条 user 消息没有提供的品牌、型号或关键词。"
-                            "不要补答历史问题；请只用当前最后一条 user 消息中的核心商品词重新调用 product.search_products。"
-                        ),
-                    })
-                    continue
+                if ungrounded_search:
+                    if not forced_argument_decision:
+                        forced_argument_decision = True
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                "搜索参数包含当前最后一条 user 消息没有提供的品牌、型号或关键词。"
+                                "不要补答历史问题；请只用当前最后一条 user 消息中的核心商品词重新调用 product.search_products。"
+                            ),
+                        })
+                        continue
+                    run.status = "tool_failed"
+                    run.error_code = "tool_search_argument_grounding_failed"
+                    await self._event_writer.emit(
+                        "tool_argument_validation_failed",
+                        phase="tool_validation",
+                        status="failed",
+                        summary={
+                            "operation_kind": "tool_argument_validation",
+                            "tool_name": "product.search_products",
+                            "validation": "search_query_not_grounded",
+                            "retryable": False,
+                        },
+                        error_code=run.error_code,
+                    )
+                    break
                 ungrounded_detail = False
                 for call in calls:
                     function = call.get("function") if isinstance(call, dict) else None
@@ -1184,7 +1296,7 @@ class AgentRuntime:
                         "content": (
                             "详情查询参数不是当前会话中商品搜索返回的 Product ID。"
                             "闲鱼 item_id 不能作为库存 Product ID；先按关联商品标题搜索，"
-                            "只可查询搜索结果中的 product_id。若搜索无结果，请用卖家口吻说明这次没找到，并只追问一个关键信息。"
+                            "只可查询搜索结果中的 product_id。若搜索无结果，只用卖家口吻说明这次没找到，不得追加问题。"
                         ),
                     })
                     continue
@@ -1743,4 +1855,25 @@ class AgentRuntime:
             if callable(commit):
                 await commit()
             return AgentRunResult(run.id,run.status,run.final_reply,run.provider_call_count,run.tool_call_count,run.prompt_tokens,run.completion_tokens,run.total_tokens,run.error_code,history_message_count,len(allowed),run.total_duration_ms,bool(item_id),run.cached_prompt_tokens)
-        finally: await lock.release()
+        except asyncio.CancelledError:
+            if run is not None and processing_started_at is not None:
+                await asyncio.shield(self._finalize_interrupted_run(
+                    run.id,
+                    error_code="agent_run_interrupted",
+                    server_received_at=server_received_at,
+                    processing_started_at=processing_started_at,
+                    debug_session_id=chat_id if debug else None,
+                ))
+            raise
+        except Exception:
+            if run is not None and processing_started_at is not None:
+                await asyncio.shield(self._finalize_interrupted_run(
+                    run.id,
+                    error_code="agent_run_interrupted",
+                    server_received_at=server_received_at,
+                    processing_started_at=processing_started_at,
+                    debug_session_id=chat_id if debug else None,
+                ))
+            raise
+        finally:
+            await lock.release()

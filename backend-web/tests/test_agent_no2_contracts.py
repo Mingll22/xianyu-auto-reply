@@ -161,8 +161,8 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert SAFETY_REGISTRY_VERSION == "agent-safety-v7"
-    assert len([rule for rule in rules if rule["hard_rule"]]) == 8
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v8"
+    assert len([rule for rule in rules if rule["hard_rule"]]) == 10
     assert {rule["code"] for rule in rules} >= {
         "grounded_product_claims",
         "quote_bound_prices",
@@ -612,13 +612,11 @@ def test_reply_group_rejects_unsafe_segment_shapes(text: str) -> None:
         normalize_reply_group(text, source_run_id=1)
 
 
-def test_reply_group_segment_length_warning_allows_but_error_blocks() -> None:
-    assert normalize_reply_group("x" * 61, source_run_id=1).canonical_text == "x" * 61
-    rules = default_safety_policy_rules()
-    length_rule = next(rule for rule in rules if rule["code"] == "reply_segment_length")
-    length_rule["severity"] = "error"
+def test_reply_group_segment_length_hard_rule_blocks_over_forty_chars() -> None:
     with pytest.raises(ReplyGroupError, match="reply_segment_invalid"):
-        normalize_reply_group("x" * 61, source_run_id=1, safety_rules=rules)
+        normalize_reply_group("x" * 41, source_run_id=1)
+    group = normalize_reply_group("x" * 40 + "\n" + "y" * 40, source_run_id=1)
+    assert group.segment_count == 1
 
 
 def test_history_merge_prefers_session_deduplicates_and_merges_reply_fragments() -> None:

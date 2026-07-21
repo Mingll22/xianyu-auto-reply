@@ -45,15 +45,15 @@ def test_final_reply_rejects_unrecoverable_internal_or_unsafe_content(text):
         validate_final_chat_reply(text, confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[])
 
 
-def test_weak_entity_zero_result_only_allows_clarification_without_guessing_clash():
-    reply = "目前只凭“V3”还不能确定具体品牌或系列。你可以补充品牌、系列名称，或者发一下商品图片，我再帮你查。"
+def test_weak_entity_zero_result_only_states_known_scope_without_guessing_clash():
+    reply = "目前只凭“V3”还不能确定具体品牌或系列。"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[_summary()]) == reply
     with pytest.raises(ChatReplyValidationError, match="UNGROUNDED"):
-        validate_final_chat_reply("你指的是 Wilson Clash V3 吗？", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[_summary()])
+        validate_final_chat_reply("你指的是 Wilson Clash V3。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[_summary()])
 
 
 def test_current_buyer_model_is_grounding_for_conservative_zero_result_reply():
-    reply = "这次没找到能和 V98 Pro 对上的，你把商品链接发我看看？"
+    reply = "这次没找到能和 V98 Pro 对上的"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
@@ -61,7 +61,7 @@ def test_current_buyer_model_is_grounding_for_conservative_zero_result_reply():
     ) == reply
     with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_AVAILABILITY"):
         validate_final_chat_reply(
-            "查了一下，目前店里没有 V98 Pro 这个商品。请补充完整型号。",
+            "查了一下，目前店里没有 V98 Pro 这个商品。",
             confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
             tool_summaries=[_summary(query="V98 Pro")],
         )
@@ -79,10 +79,10 @@ def test_multiple_brands_require_narrowing_and_explicit_user_context_is_grounded
         {"product_id": "a", "title": "Wilson V3", "brand": "Wilson"},
         {"product_id": "b", "title": "Babolat V3", "brand": "Babolat"},
     )
-    assert "品牌" in validate_final_chat_reply("查到多个品牌的 V3 结果，麻烦确认一下品牌或系列，我再帮你细查。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi])
+    assert validate_final_chat_reply("Wilson V3\nBabolat V3", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi]) == "Wilson V3\nBabolat V3"
     with pytest.raises(ChatReplyValidationError, match="AMBIGUOUS"):
         validate_final_chat_reply("我给你看 Wilson V3。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi])
-    reply = "这次没找到能和 Wilson Clash V3 对上的，你把商品链接发我看看。"
+    reply = "这次没找到能和 Wilson Clash V3 对上的"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["Wilson Clash", "V3 呢"], tool_summaries=[_summary(query="Wilson Clash V3")]) == reply
 
 
@@ -188,27 +188,26 @@ def test_grounded_product_list_fallback_uses_only_current_safe_titles():
     ) == fallback
 
 
-def test_reply_group_splits_a_long_complete_sentence_only_at_comma_boundaries():
+def test_reply_group_keeps_explicit_mobile_segments_under_forty_characters():
     group = normalize_reply_group(
-        "目前库里有三款 V3 CLASH 网球拍，分别是 100UL 265g、100L 280g REVERSE 和 100UL 265g 法网版。"
-        "价格需要按具体哪一件来确认，你方便说一下对哪款感兴趣吗？",
+        "目前库里有三款 V3 CLASH 网球拍；100UL 265g\n100L 280g REVERSE\n100UL 265g 法网版；价格按具体商品执行销售策略",
         source_run_id=1,
     )
 
-    assert group.segment_count == 4
-    assert all(len(segment) <= 60 for segment in group.segments)
-    assert group.canonical_text.count("；") == 3
+    assert group.segment_count == 3
+    assert all(len(line) <= 40 for segment in group.segments for line in segment.splitlines())
+    assert group.canonical_text.count("；") == 2
 
 
-def test_reply_group_packs_a_three_item_list_and_follow_up_question():
+def test_reply_group_packs_three_products_in_one_newline_segment_without_followup():
     group = normalize_reply_group(
-        "店里最近有这几款：New Pure Drive Junior 25寸儿童拍、wilson BURN PINK 113 和 nordicdots model 99二代 300g。"
-        "你是想买给自己用，还是给孩子选？",
+        "New Pure Drive Junior 25寸儿童拍\nwilson BURN PINK 113\nnordicdots model 99二代 300g",
         source_run_id=1,
     )
 
-    assert 1 <= group.segment_count <= 3
-    assert all(len(segment) <= 60 for segment in group.segments)
+    assert group.segment_count == 1
+    assert group.segments[0].count("\n") == 2
+    assert all(len(line) <= 40 for line in group.segments[0].splitlines())
 
 
 def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
@@ -221,7 +220,7 @@ def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
         price_intent=True,
     ) == fallback
     group = normalize_reply_group(fallback, source_run_id=1)
-    assert group.segments == ("这个价格我现在还拿不准", "这款现在有没有货我还拿不准", "你把具体款式发我看看")
+    assert group.segments == ("这个价格我现在还拿不准",)
 
 
 def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refusal():
@@ -230,7 +229,7 @@ def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refus
         reviewed_bargain_policy=True,
     )
 
-    assert fallback == "这个价格现在不能直接降；你报个能接受的价我看看"
+    assert fallback == "这个价格现在不能直接降"
     assert "无法给出" not in fallback
     assert validate_final_chat_reply(
         fallback,
@@ -252,7 +251,7 @@ def test_grounded_product_list_fallback_ignores_inventory_numbers_without_invent
 
     fallback = grounded_product_list_fallback("这款还有多少支，具体是什么规格？", [summary])
 
-    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍；详细规格这里还没有，你把想看的型号发我"
+    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍；详细规格这里还没有"
     assert "39" not in fallback and "库存" not in fallback
     assert validate_final_chat_reply(
         fallback,
@@ -318,7 +317,7 @@ def test_safe_detail_specification_and_description_ground_final_reply():
         "specification": "STRING-BED 16x19",
         "description": "奶油白配色",
     })
-    reply = "Wilson Clash 100 是 STRING-BED 16x19，奶油白配色，现在有货。"
+    reply = "Wilson Clash 100 是 STRING-BED 16x19；奶油白配色，现在有货。"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
 
 
@@ -358,7 +357,7 @@ def test_category_names_are_grounded_by_safe_category_tool_summary():
             {"category_id": "10002", "category_name": "Babolat 网球拍", "path": "运动/Babolat 网球拍"},
         ],
     }
-    reply = "店里有 Wilson 网球拍和 Babolat 网球拍等分类，你想先了解哪个品牌？"
+    reply = "店里有 Wilson 网球拍和 Babolat 网球拍等分类。"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["你们主要卖什么？"], tool_summaries=[summary]) == reply
 
     with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_UNGROUNDED_ENTITY"):
@@ -383,9 +382,9 @@ def test_final_reply_allows_four_products_and_rejects_the_fifth_without_rewritin
         {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}
         for index in range(1, 6)
     ]
-    safe_reply = "；".join(row["title"] for row in products[:4])
+    safe_reply = "\n".join(row["title"] for row in products[:4])
     assert validate_final_chat_reply(safe_reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)]) == safe_reply
-    reply = "；".join(row["title"] for row in products)
+    reply = "\n".join(row["title"] for row in products)
     with pytest.raises(ChatReplyValidationError, match="TOO_MANY_PRODUCTS"):
         validate_final_chat_reply(reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)])
 
@@ -564,7 +563,41 @@ def test_fullwidth_semicolon_segments_and_consecutive_question_marks_use_registe
         confirmed_user_messages=["型号不确定"],
         tool_summaries=[],
     )
-    assert not any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in one_question.results)
+    assert any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in one_question.blocking_results)
+
+    implicit_followup = evaluate_final_chat_reply(
+        "目前店里有四款现货。\n你对哪款感兴趣，可以看看具体参数。",
+        confirmed_user_messages=["Head Boom的拍子有哪些"],
+        tool_summaries=[],
+    )
+    assert any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in implicit_followup.blocking_results)
+
+
+def test_multiple_products_occupy_one_dedicated_semicolon_fragment_with_one_row_each():
+    summary = _summary(
+        {"product_id": "p1", "title": "晨光一号"},
+        {"product_id": "p2", "title": "晨光二号"},
+    )
+    mixed_fragment = evaluate_final_chat_reply(
+        "这几款有记录：\n晨光一号\n晨光二号",
+        confirmed_user_messages=["有哪些商品"],
+        tool_summaries=[summary],
+    )
+    assert any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_FORMAT" for item in mixed_fragment.blocking_results)
+
+    dedicated_fragment = evaluate_final_chat_reply(
+        "这几款有记录；晨光一号\n晨光二号",
+        confirmed_user_messages=["有哪些商品"],
+        tool_summaries=[summary],
+    )
+    assert not any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_FORMAT" for item in dedicated_fragment.blocking_results)
+
+    incomplete = evaluate_final_chat_reply(
+        "目前店里有晨光系列",
+        confirmed_user_messages=["有哪些商品"],
+        tool_summaries=[summary],
+    )
+    assert any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_REQUIRED" for item in incomplete.blocking_results)
 
 
 def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_scopes_isolated():
@@ -581,7 +614,7 @@ def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_
             ("这款什么规格？", "这款规格我这里还看不到。", [], policy),
         ),
         (
-            ("有 V3 的拍子吗？", "请问您指的是哪个品牌的 V3？", [], None),
+            ("有 V3 的拍子吗？", "这次没找到能直接对上的", [], None),
             ("Wilson 的", "Wilson V3 CLASH 100UL 265g", [product_summary], None),
         ),
         (
@@ -641,12 +674,14 @@ def test_protected_keyword_reason_is_redacted_from_correction_prompt():
     assert "authorization:" not in prompt
 
 
-def test_warning_segment_length_does_not_block_reply():
+def test_mobile_line_length_is_a_hard_rule_and_short_reply_passes():
     reply = "短句"
     report = evaluate_final_chat_reply(reply, confirmed_user_messages=["在吗？"], tool_summaries=[])
     assert not report.blocking_results
-    assert any(item.rule_code == "reply_segment_length" and item.status == "WARN" for item in report.results)
+    assert any(item.rule_code == "reply_segment_length" and item.status == "PASS" for item in report.results)
     assert validate_final_chat_reply(reply, confirmed_user_messages=["在吗？"], tool_summaries=[]) == reply
+    with pytest.raises(ChatReplyValidationError, match="CHAT_REPLY_SEGMENT_LENGTH"):
+        validate_final_chat_reply("这是一段专门用于验证手机可见行长度硬规则的文字，它会稳定超过四十个字符并被服务端拦截。", confirmed_user_messages=["请说明"], tool_summaries=[])
 
 
 def test_public_fixed_shipping_amount_does_not_grant_product_price_permission():
@@ -692,6 +727,42 @@ def test_price_is_rejected_when_latest_buyer_message_did_not_ask_for_it():
             tool_summaries=[],
             price_intent=False,
         )
+
+
+def test_grounded_numeric_product_titles_are_not_parsed_as_price_ranges():
+    products = [
+        {"product_id": "head-25", "title": "Head Gravity Jr. 25-25款青少年网球拍", "availability_state": "in_stock"},
+        {"product_id": "head-26", "title": "Head Boom MP-100/270g", "availability_state": "in_stock"},
+    ]
+    reply = "Head Gravity Jr. 25-25款青少年网球拍\nHead Boom MP-100/270g"
+
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["Head的拍子有哪些"],
+        tool_summaries=[{"result_count": 2, "products": products}],
+        price_intent=False,
+    ) == reply
+
+
+def test_grounded_product_list_fallback_and_validator_share_the_40_char_title_boundary():
+    products = [
+        {"product_id": "boom-long-1", "title": "HEAD 26款BOOM-MP L 100/275g-325mm-16*19-一号商品完整名称", "availability_state": "in_stock"},
+        {"product_id": "boom-long-2", "title": "HEAD 26款BOOM-MP L 100/275g-325mm-16*19-二号商品完整名称", "availability_state": "in_stock"},
+        {"product_id": "boom-short", "title": "Head BOOM JR 25英寸-紫微星", "availability_state": "in_stock"},
+    ]
+    summaries = [{"result_count": 3, "products": products}]
+
+    reply = grounded_product_list_fallback("Head Boom的拍子有哪些", summaries)
+
+    assert reply is not None
+    assert len(reply.splitlines()) == len(set(reply.splitlines()))
+    assert all(len(line) <= 40 for line in reply.splitlines())
+    assert validate_final_chat_reply(
+        reply,
+        confirmed_user_messages=["Head Boom的拍子有哪些"],
+        tool_summaries=summaries,
+        price_intent=False,
+    ) == reply
 
 
 def test_future_contact_is_not_promised_without_a_send_path():

@@ -354,6 +354,133 @@ def test_run_308_legacy_fallback_is_contiguous_and_has_one_terminal_failure() ->
     assert all(step["title"] != "Run 失败" for step in steps)
 
 
+def test_persisted_provider_step_explains_grounding_guard_before_second_model_call() -> None:
+    def event(sequence, event_type, summary):
+        return SimpleNamespace(
+            id=sequence, run_id=449, sequence=sequence, event_type=event_type,
+            phase="decision", status="running" if event_type.endswith("started") else "success",
+            safe_summary_json=summary, started_at=NOW, completed_at=NOW,
+            latency_ms=12, error_code=None,
+        )
+
+    steps = build_persisted_execution_steps([
+        event(1, "provider_decision_started", {
+            "provider_call_index": 1,
+            "user_message": "Boom 系列有哪些商品",
+        }),
+        event(2, "provider_decision_completed", {
+            "provider_call_index": 1,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Head Boom 网球拍"}}],
+        }),
+        event(3, "provider_decision_started", {
+            "provider_call_index": 2,
+            "user_message": "Boom 系列有哪些商品",
+        }),
+        event(4, "provider_decision_completed", {
+            "provider_call_index": 2,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Boom 系列"}}],
+        }),
+    ], _safe_error)
+
+    assert len(steps) == 2
+    assert steps[0]["detail"]["decision_guard"] == "search_query_not_grounded"
+    assert steps[0]["summary"] == "搜索词超出买家原话，未执行工具并要求模型改用原词"
+    assert "服务端在工具执行前拒绝" in steps[0]["detail"]["why"]
+    assert "decision_guard" not in steps[1]["detail"]
+    assert steps[1]["summary"] == "决定调用 product.search_products"
+
+
+def test_historical_second_ungrounded_call_explains_old_tool_execution_bug() -> None:
+    def event(sequence, event_type, summary, *, phase="decision", status=None):
+        return SimpleNamespace(
+            id=sequence, run_id=449, sequence=sequence, event_type=event_type,
+            phase=phase,
+            status=status or ("running" if event_type.endswith("started") else "success"),
+            safe_summary_json=summary, started_at=NOW, completed_at=NOW,
+            latency_ms=12, error_code=None,
+        )
+
+    steps = build_persisted_execution_steps([
+        event(1, "provider_decision_started", {
+            "provider_call_index": 1,
+            "user_message": "Boom 系列有哪些商品",
+        }),
+        event(2, "provider_decision_completed", {
+            "provider_call_index": 1,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Head Boom 网球拍"}}],
+        }),
+        event(3, "provider_decision_started", {
+            "provider_call_index": 2,
+            "user_message": "Boom 系列有哪些商品",
+        }),
+        event(4, "provider_decision_completed", {
+            "provider_call_index": 2,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Head Boom 系列"}}],
+        }),
+        event(5, "tool_started", {
+            "tool_name": "product.search_products",
+            "operation_index": 1,
+            "arguments": {"query": "Head Boom 系列"},
+        }, phase="tool", status="running"),
+        event(6, "tool_completed", {
+            "tool_name": "product.search_products",
+            "operation_index": 1,
+            "result_count": 4,
+        }, phase="tool"),
+    ], _safe_error)
+
+    assert [step["kind"] for step in steps] == ["provider_call", "provider_call", "tool_call"]
+    assert steps[1]["summary"] == "搜索词超出买家原话；该历史 Run 随后仍执行了工具"
+    assert "旧版" in steps[1]["detail"]["why"]
+    assert "fail-closed" in steps[1]["detail"]["why"]
+
+
+def test_current_second_ungrounded_call_is_terminal_and_has_failed_validation_step() -> None:
+    def event(sequence, event_type, summary, *, phase="decision", status=None, error_code=None):
+        return SimpleNamespace(
+            id=sequence, run_id=450, sequence=sequence, event_type=event_type,
+            phase=phase,
+            status=status or ("running" if event_type.endswith("started") else "success"),
+            safe_summary_json=summary, started_at=NOW, completed_at=NOW,
+            latency_ms=12, error_code=error_code,
+        )
+
+    events = [
+        event(1, "provider_decision_started", {"provider_call_index": 1, "user_message": "Boom 系列有哪些商品"}),
+        event(2, "provider_decision_completed", {
+            "provider_call_index": 1,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Head Boom 网球拍"}}],
+        }),
+        event(3, "provider_decision_started", {"provider_call_index": 2, "user_message": "Boom 系列有哪些商品"}),
+        event(4, "provider_decision_completed", {
+            "provider_call_index": 2,
+            "decision_type": "CALL_TOOL",
+            "tool_calls": [{"name": "product.search_products", "arguments": {"query": "Head Boom 系列"}}],
+        }),
+        event(5, "tool_argument_validation_failed", {
+            "operation_kind": "tool_argument_validation",
+            "tool_name": "product.search_products",
+            "validation": "search_query_not_grounded",
+            "retryable": False,
+        }, phase="tool_validation", status="failed", error_code="tool_search_argument_grounding_failed"),
+    ]
+    run = SimpleNamespace(error_code="tool_search_argument_grounding_failed", context_snapshot_json={})
+
+    steps = build_persisted_execution_steps(events, _safe_error, run=run)
+
+    assert [step["kind"] for step in steps] == ["provider_call", "provider_call", "tool_validation"]
+    assert steps[1]["summary"] == "搜索词再次超出买家原话，未执行工具并终止 Run"
+    assert "fail-closed" in steps[1]["detail"]["why"]
+    assert steps[2]["title"] == "工具参数校验"
+    assert steps[2]["status"] == "failed"
+    assert steps[2]["error_code"] == "tool_search_argument_grounding_failed"
+
+
 def test_persisted_projector_reconciles_missing_policy_rule_for_run_433_shape() -> None:
     def event(sequence, event_type, status, summary, error_code=None):
         return SimpleNamespace(

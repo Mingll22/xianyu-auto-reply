@@ -202,7 +202,7 @@ export interface AgentErrorInfo {
   safe_detail: string
 }
 
-export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
+export type DebugStepKind = 'context_build' | 'provider_call' | 'tool_call' | 'tool_validation' | 'output_validation' | 'run_result' | 'preflight' | 'run_failed'
 export type ProductAvailabilityState = 'in_stock'|'out_of_stock'|'recorded'|'unknown'
 export interface DebugLinkedItem { catalog_id:number; item_id:string; title:string; status:string; image_url?:string|null; category?:string|null; linked_product_id?:string|null; detail_path:string; snapshot_hash:string }
 export interface DebugSourceConversation { id:number; buyer_name:string; account_name:string; item_title:string|null; last_message_preview:string|null; last_message_at:string|null; message_count:number; linked_item:DebugLinkedItem|null }

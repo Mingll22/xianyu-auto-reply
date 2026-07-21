@@ -1,4 +1,15 @@
 import { memo, useMemo } from 'react'
+import {
+  BrainCircuit,
+  CheckCircle2,
+  Layers3,
+  MessageCircleMore,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Wrench,
+  type LucideIcon,
+} from 'lucide-react'
 import type { DebugTraceEvent } from '@/api/agent'
 import { presentAgentError } from './agentErrorPresentation'
 import { executionStepDuration, executionStepTitle } from './agentExecutionSteps'
@@ -12,8 +23,40 @@ const GROUP_LABELS: Record<TraceGroup, string> = {
 
 const GROUP_ORDER: TraceGroup[] = ['request', 'execution', 'final']
 
+type StepVisual = { Icon: LucideIcon; tone: string; key: string }
+
+export function executionStepVisual(step: DebugTraceEvent): StepVisual {
+  const eventType = String(step.detail?.event_type || '')
+  const operationKind = String(step.detail?.operation_kind || '')
+  const title = executionStepTitle(step)
+  if (step.kind === 'provider_call' || eventType.startsWith('provider_')) {
+    return { Icon: BrainCircuit, tone: 'text-violet-600 dark:text-violet-300', key: 'model' }
+  }
+  if (step.kind === 'tool_validation' || eventType.startsWith('tool_argument_validation')) {
+    return { Icon: ShieldAlert, tone: 'text-amber-600 dark:text-amber-300', key: 'tool-validation' }
+  }
+  if (step.kind === 'tool_call' || eventType.startsWith('tool_')) {
+    return { Icon: Wrench, tone: 'text-teal-600 dark:text-teal-300', key: 'tool' }
+  }
+  if (operationKind === 'environment_load' || title === '运行环境加载') {
+    return { Icon: Settings2, tone: 'text-sky-600 dark:text-sky-300', key: 'environment' }
+  }
+  if (step.kind === 'output_validation' || eventType.startsWith('output_validation')) {
+    return { Icon: ShieldCheck, tone: 'text-orange-600 dark:text-orange-300', key: 'validation' }
+  }
+  if (eventType === 'final_answer_ready' || title === '最终回答就绪') {
+    return { Icon: CheckCircle2, tone: 'text-emerald-600 dark:text-emerald-300', key: 'final' }
+  }
+  if (eventType === 'request_received' || title === '收到咨询请求') {
+    return { Icon: MessageCircleMore, tone: 'text-rose-600 dark:text-rose-300', key: 'request' }
+  }
+  return { Icon: Layers3, tone: 'text-cyan-600 dark:text-cyan-300', key: 'context' }
+}
+
 function ExecutionStepItem({ step, onSelect }: { step: DebugTraceEvent; onSelect: (step: DebugTraceEvent) => void }) {
   const error = presentAgentError(step.error_code, step.detail?.error || step.error)
+  const visual = executionStepVisual(step)
+  const StepIcon = visual.Icon
   const stepTone = step.status === 'failed'
     ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
     : step.status === 'success'
@@ -30,8 +73,11 @@ function ExecutionStepItem({ step, onSelect }: { step: DebugTraceEvent; onSelect
     >
       <span className={`mt-0.5 rounded-md border px-2 py-1 text-[10px] font-bold tabular-nums ${stepTone}`}>Step {step.display_order || step.sequence}</span>
       <span className="min-w-0">
-        <span className="block truncate text-[13px] font-semibold text-slate-900 dark:text-slate-100">{executionStepTitle(step)}</span>
-        {secondary.some(Boolean) ? <span className="mt-1 block truncate text-[11px] font-medium text-emerald-700 dark:text-emerald-300">{secondary.filter(Boolean).join(' · ')}</span> : null}
+        <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+          <StepIcon aria-hidden="true" size={13} strokeWidth={2.2} className={`shrink-0 ${visual.tone}`} />
+          <span className="truncate">{executionStepTitle(step)}</span>
+        </span>
+        {secondary.some(Boolean) ? <span className={`mt-1 block truncate text-[11px] font-medium ${step.status === 'failed' ? 'text-rose-700 dark:text-rose-300' : 'text-slate-600 dark:text-slate-300'}`}>{secondary.filter(Boolean).join(' · ')}</span> : null}
         {Number(step.detail?.attempt || 1) > 1 ? <span className="mt-1 block text-[11px] font-medium text-amber-700 dark:text-amber-300">Attempt {step.detail?.attempt}</span> : null}
       </span>
       <span className="whitespace-nowrap pt-1 text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400">{executionStepDuration(step)}</span>
