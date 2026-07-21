@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.services.account_limit_service import AccountLimitService
 from common.models.xy_account import XYAccount
 from common.utils.cookie_refresh import mark_account_reauthenticated
+from common.utils.xianyu_utils import trans_cookies
 
 # UTC时区常量
 UTC = timezone.utc
@@ -426,12 +428,37 @@ class AccountService:
         await self.session.commit()
 
     async def get_account_by_unb(self, owner_id: int, unb: str) -> XYAccount | None:
+        normalized_unb = str(unb or "").strip()
+        if not normalized_unb:
+            return None
+
         stmt = select(XYAccount).where(
             XYAccount.owner_id == owner_id,
-            XYAccount.unb == unb,
+            XYAccount.unb == normalized_unb,
         )
         result = await self.session.execute(stmt)
-        return result.scalars().first()
+        direct_matches = list(result.scalars().all())
+        if len(direct_matches) > 1:
+            raise ValueError("同一用户存在多个相同闲鱼账号标识，请先清理重复账号")
+        if direct_matches:
+            return direct_matches[0]
+
+        # 早期账号只把 unb 保存在 Cookie 中，xy_accounts.unb 可能为空。
+        # 扫码重登必须精确复用该账号，否则会创建数字 account_id 的重复账号，
+        # 并切断原 account_id 关联的会话、订单和同步游标。
+        legacy_stmt = select(XYAccount).where(
+            XYAccount.owner_id == owner_id,
+            or_(XYAccount.unb.is_(None), XYAccount.unb == ""),
+        )
+        legacy_result = await self.session.execute(legacy_stmt)
+        legacy_matches = [
+            account
+            for account in legacy_result.scalars().all()
+            if trans_cookies(account.cookie or "").get("unb") == normalized_unb
+        ]
+        if len(legacy_matches) > 1:
+            raise ValueError("同一用户存在多个 Cookie 对应相同闲鱼账号，请先清理重复账号")
+        return legacy_matches[0] if legacy_matches else None
 
     async def _generate_unique_account_id(self, owner_id: int, base: str) -> str:
         # 全局唯一：account_id 在整个系统内不允许重复，生成候选时不区分 owner_id
@@ -492,7 +519,32 @@ class AccountService:
             created = True
 
         self.session.add(account)
-        await self.session.commit()
+        try:
+            await self.session.commit()
+        except IntegrityError:
+            # 两个扫码会话可能同时首次观察到“无账号”。数据库唯一身份约束
+            # 是最终仲裁：输掉竞争的一方回读胜出的原账号并更新同一行。
+            if not created or not unb:
+                raise
+            await self.session.rollback()
+            concurrent_account = await self.get_account_by_unb(owner_id, unb)
+            if concurrent_account is None:
+                raise
+            concurrent_account.cookie = cookies
+            concurrent_account.metadata_json = mark_account_reauthenticated(
+                concurrent_account.metadata_json
+            )
+            concurrent_account.status = "active"
+            concurrent_account.disable_reason = None
+            concurrent_account.login_method = login_method
+            concurrent_account.unb = unb
+            concurrent_account.last_login_at = datetime.now(tz=UTC)
+            if hasattr(concurrent_account, "updated_at"):
+                concurrent_account.updated_at = datetime.now(tz=UTC)
+            self.session.add(concurrent_account)
+            await self.session.commit()
+            account = concurrent_account
+            created = False
         if created:
             await self.session.refresh(account)
         return account, created

@@ -46,7 +46,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       WATCHFILES_FORCE_POLLING: "true"
       BROWSER_HEADLESS: "true"
-      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-149}
+      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-150}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TZ: Asia/Shanghai
     command: [uvicorn, main:app, --app-dir, /app/backend-web, --host, 0.0.0.0, --port, "8089", --reload, --reload-dir, /app/backend-web, --reload-dir, /app/common, --log-level, info]
@@ -112,7 +112,7 @@ services:
       BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
       CAPTCHA_DRISSIONPAGE_HEADLESS: ${CAPTCHA_DRISSIONPAGE_HEADLESS:-false}
       CAPTCHA_MANUAL_TAKEOVER_SECONDS: ${CAPTCHA_MANUAL_TAKEOVER_SECONDS:-30}
-      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-149}
+      GOOFISH_CHROME_MAJOR: ${GOOFISH_CHROME_MAJOR:-150}
       DISPLAY: ${DISPLAY:-:0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TZ: Asia/Shanghai

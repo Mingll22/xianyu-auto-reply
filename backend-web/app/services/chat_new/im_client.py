@@ -25,6 +25,7 @@ from app.services.websocket_client import websocket_client
 from common.db.session import async_session_maker
 from common.utils.cookie_refresh import (
     extract_cookies_from_response,
+    is_session_expired_error,
     merge_cookies,
     update_account_cookies_in_db,
 )
@@ -139,7 +140,7 @@ class GoofishImClient:
             if not self.token:
                 if self.requires_manual_verification:
                     self._last_connect_error_code = "connector_requires_manual_verification"
-                else:
+                elif self._last_connect_error_code is None:
                     self._last_connect_error_code = "connector_unavailable"
                 logger.error(f"【{self.account_id}】获取IM Token失败")
                 return False
@@ -784,6 +785,14 @@ class GoofishImClient:
             # 检查令牌过期，使用新Cookie重试（最多1次）
             ret = result.get("ret", [])
             ret_str = str(ret)
+            if is_session_expired_error(ret):
+                self._last_connect_error_code = "connector_session_expired"
+                self._last_connect_error_message = "账号登录 Session 已过期"
+                logger.warning(
+                    f"【{self.account_id}】账号登录 Session 已过期，需要可信重新登录"
+                )
+                return ""
+
             if ("令牌过期" in ret_str or "FAIL_SYS_TOKEN_EXOIRED" in ret_str
                     or "FAIL_SYS_TOKEN_EXPIRED" in ret_str):
                 if _retry < 1:

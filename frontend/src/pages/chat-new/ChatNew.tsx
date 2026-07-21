@@ -324,6 +324,8 @@ function ChatNewWorkspace() {
     switch (result.connector_error_code) {
       case 'connector_requires_manual_verification':
         return `平台要求安全验证，请先完成账号验证${retryHint}`
+      case 'connector_session_expired':
+        return '账号登录状态已过期，请在账号管理中重新登录后再连接'
       case 'connector_token_rejected':
         return '账号登录状态已失效，请更新账号凭证后再连接'
       case 'connector_cookie_missing':

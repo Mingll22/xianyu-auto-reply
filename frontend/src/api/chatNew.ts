@@ -95,6 +95,7 @@ export const connectAccount = (accountId: string) => {
     message: string
     connector_error_code?:
       | 'connector_requires_manual_verification'
+      | 'connector_session_expired'
       | 'connector_token_rejected'
       | 'connector_cookie_missing'
       | 'connector_configuration_invalid'

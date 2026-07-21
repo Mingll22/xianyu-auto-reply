@@ -156,7 +156,7 @@ async def get_qr_status(
                             cookies=cookies_str,
                             unb=unb,
                         )
-                    except AccountLimitExceededError as exc:
+                    except (AccountLimitExceededError, ValueError) as exc:
                         message = str(exc)
                         PROCESSED_SESSIONS[session_id] = {
                             "status": "failed",

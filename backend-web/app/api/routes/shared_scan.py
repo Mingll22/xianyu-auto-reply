@@ -562,7 +562,7 @@ async def _handle_scan_success(
                 unb=unb,
                 login_method="shared_qr_scan",
             )
-        except AccountLimitExceededError as exc:
+        except (AccountLimitExceededError, ValueError) as exc:
             worker.status = "failed"
             await db.commit()
             processed_info = {

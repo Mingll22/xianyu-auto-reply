@@ -61,6 +61,30 @@ def test_connect_route_exposes_manual_verification_context(monkeypatch):
     }
 
 
+def test_connect_route_exposes_session_expired_without_retry_hint(monkeypatch):
+    manager = SimpleNamespace(
+        get_or_connect=AsyncMock(side_effect=RuntimeError("session expired")),
+        get_connect_failure_context=lambda _account_id: {
+            "connector_error_code": "connector_session_expired",
+        },
+    )
+    monkeypatch.setattr(chat_new_routes, "get_im_session_manager", lambda: manager)
+    db = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult(SimpleNamespace()))
+    )
+    user = SimpleNamespace(id=7, role=UserRole.MEMBER)
+
+    response = asyncio.run(
+        chat_new_routes.connect_account("account-1", current_user=user, db=db)
+    )
+
+    assert response == {
+        "success": False,
+        "message": "账号登录状态已过期，请在账号管理中重新登录后再连接",
+        "connector_error_code": "connector_session_expired",
+    }
+
+
 def test_register_fails_closed_when_server_rejects_token():
     client = GoofishImClient("account-1", "unb=1")
     client.token = "redacted-token"
@@ -84,7 +108,9 @@ def test_register_fails_closed_when_server_rejects_token():
 def test_session_manager_cools_down_repeated_failed_connects(monkeypatch):
     manager = ImSessionManager()
     monkeypatch.setattr(
-        manager, "_get_account_cookie", AsyncMock(return_value="unb=1")
+        manager,
+        "_get_account_auth_context",
+        AsyncMock(return_value=("unb=1", "generation-1")),
     )
     connect = AsyncMock(return_value=False)
     monkeypatch.setattr(GoofishImClient, "connect", connect)
@@ -183,7 +209,9 @@ def test_session_manager_stops_auto_retry_when_platform_requires_verification(
 def test_session_manager_reports_manual_verification_and_cools_down(monkeypatch):
     manager = ImSessionManager()
     monkeypatch.setattr(
-        manager, "_get_account_cookie", AsyncMock(return_value="unb=1")
+        manager,
+        "_get_account_auth_context",
+        AsyncMock(return_value=("unb=1", "generation-1")),
     )
 
     connect = AsyncMock(return_value=False)
@@ -212,7 +240,9 @@ def test_session_manager_reports_manual_verification_and_cools_down(monkeypatch)
 def test_background_connect_stays_paused_after_manual_verification_cooldown(monkeypatch):
     manager = ImSessionManager()
     monkeypatch.setattr(
-        manager, "_get_account_cookie", AsyncMock(return_value="unb=1")
+        manager,
+        "_get_account_auth_context",
+        AsyncMock(return_value=("unb=1", "generation-1")),
     )
     connect = AsyncMock(return_value=False)
     monkeypatch.setattr(GoofishImClient, "connect", connect)
@@ -242,6 +272,80 @@ def test_background_connect_stays_paused_after_manual_verification_cooldown(monk
     asyncio.run(exercise())
 
     assert connect.await_count == 2
+
+
+def test_session_manager_reopens_after_trusted_credential_rotation(monkeypatch):
+    manager = ImSessionManager()
+    auth_context = AsyncMock(
+        side_effect=[
+            ("unb=1; old=1", "generation-1"),
+            ("unb=1; new=1", "generation-2"),
+        ]
+    )
+    monkeypatch.setattr(manager, "_get_account_auth_context", auth_context)
+    connect = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(GoofishImClient, "connect", connect)
+    monkeypatch.setattr(
+        GoofishImClient,
+        "last_connect_error_code",
+        property(lambda _client: "connector_session_expired"),
+    )
+
+    async def exercise():
+        with pytest.raises(Exception, match="IM连接失败"):
+            await manager.get_or_connect("account-1")
+        assert manager.get_connect_failure_context("account-1") == {
+            "connector_error_code": "connector_session_expired",
+        }
+
+        client = await manager.get_or_connect("account-1")
+        return client
+
+    client = asyncio.run(exercise())
+
+    assert connect.await_count == 2
+    assert client.cookies_str == "unb=1; new=1"
+    assert manager.get_connect_failure_context("account-1") is None
+
+
+def test_token_api_session_expired_is_not_generic_or_captcha(monkeypatch):
+    client = GoofishImClient("account-1", "unb=1; _m_h5_tk=token_suffix")
+    client._solve_captcha_via_websocket = AsyncMock(return_value=True)
+
+    class FakeResponse:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self, content_type=None):
+            return {
+                "ret": ["FAIL_SYS_SESSION_EXPIRED::Session过期"],
+                "data": {},
+            }
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(im_client_module.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(
+        im_client_module, "extract_cookies_from_response", lambda _response: {}
+    )
+
+    token = asyncio.run(client._fetch_im_token_from_api())
+
+    assert token == ""
+    assert client.last_connect_error_code == "connector_session_expired"
+    assert client.requires_manual_verification is False
+    client._solve_captcha_via_websocket.assert_not_awaited()
 
 
 def test_background_token_refresh_does_not_launch_captcha_browser(monkeypatch):
@@ -296,4 +400,4 @@ def test_goofish_request_identity_has_one_chrome_major(monkeypatch):
 def test_goofish_request_identity_rejects_invalid_major(monkeypatch):
     monkeypatch.setenv("GOOFISH_CHROME_MAJOR", "not-a-version")
 
-    assert "Chrome/149.0.0.0" in browser_user_agent()
+    assert "Chrome/150.0.0.0" in browser_user_agent()

@@ -25,6 +25,8 @@ class XYAccount(TimestampMixin, Base):
     __table_args__ = (
         # account_id 全局唯一：闲鱼账号ID不允许重复（业务大量代码仅按 account_id 查询）
         Index("uk_account_id", "account_id", unique=True),
+        # unb 是闲鱼平台稳定账号身份；account_id 允许保留用户可读的业务别名。
+        Index("uk_account_owner_unb", "owner_id", "unb", unique=True),
         Index("idx_account_created", "created_at"),
     )
 

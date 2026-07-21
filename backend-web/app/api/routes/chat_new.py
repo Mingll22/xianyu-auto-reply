@@ -215,6 +215,9 @@ async def connect_account(
             "connector_error_code": "connector_unavailable",
         }
         messages = {
+            "connector_session_expired": (
+                "账号登录状态已过期，请在账号管理中重新登录后再连接"
+            ),
             "connector_token_rejected": "账号登录状态已失效，请更新账号凭证后再连接",
             "connector_unavailable": "即时消息连接暂时不可用，请稍后重试",
         }

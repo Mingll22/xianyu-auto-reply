@@ -394,6 +394,7 @@ class DatabaseInitializer:
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
                 INDEX idx_owner_id (owner_id),
                 UNIQUE KEY uk_account_id (account_id),
+                UNIQUE KEY uk_account_owner_unb (owner_id, unb),
                 INDEX idx_unb (unb),
                 INDEX idx_account_created (created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='闲鱼账号表';
@@ -3769,6 +3770,43 @@ class DatabaseInitializer:
                         logger.info("✓ xy_accounts: 创建 uk_account_id 全局唯一约束")
             except Exception as e:
                 logger.warning(f"✗ xy_accounts uk_account_id 创建失败: {e}")
+
+            # 平台身份以 owner_id + unb 唯一定位；account_id 是稳定业务别名，
+            # 扫码重登只更新原账号凭据，不得以数字 unb 新建第二条账号记录。
+            try:
+                check = text("""
+                    SELECT COUNT(*) FROM information_schema.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = 'xy_accounts'
+                    AND INDEX_NAME = 'uk_account_owner_unb'
+                """)
+                result = await conn.execute(check)
+                if result.scalar() == 0:
+                    dup_check = text("""
+                        SELECT COUNT(*) FROM (
+                            SELECT owner_id, unb
+                            FROM xy_accounts
+                            WHERE unb IS NOT NULL AND unb <> ''
+                            GROUP BY owner_id, unb
+                            HAVING COUNT(*) > 1
+                        ) AS dup
+                    """)
+                    dup_result = await conn.execute(dup_check)
+                    dup_groups = dup_result.scalar() or 0
+                    if dup_groups > 0:
+                        logger.warning(
+                            f"✗ xy_accounts 存在 {dup_groups} 组 (owner_id, unb) 重复数据，"
+                            "未自动删除历史数据，跳过 uk_account_owner_unb；"
+                            "请人工合并后重启服务自动补建"
+                        )
+                    else:
+                        await conn.execute(text(
+                            "ALTER TABLE xy_accounts ADD UNIQUE KEY "
+                            "uk_account_owner_unb (owner_id, unb)"
+                        ))
+                        logger.info("✓ xy_accounts: 创建 owner_id + unb 唯一身份约束")
+            except Exception as e:
+                logger.warning(f"✗ xy_accounts uk_account_owner_unb 创建失败: {e}")
 
 
     async def create_default_admin(self):

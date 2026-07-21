@@ -16,6 +16,8 @@ from typing import Dict, List, Optional, Set
 from loguru import logger
 from starlette.websockets import WebSocket
 
+from common.utils.cookie_refresh import get_account_credential_generation
+
 from .im_client import GoofishImClient, ImManualVerificationRequiredError
 
 
@@ -31,6 +33,7 @@ class ImSessionManager:
 
     _RETRYABLE_REASON = {
         "connector_requires_manual_verification",
+        "connector_session_expired",
         "connector_token_rejected",
         "connector_unavailable",
         "connector_error",
@@ -45,6 +48,9 @@ class ImSessionManager:
         # expensive verification again after the first attempt fails.
         self._connect_failures: Dict[str, float] = {}
         self._connect_failure_reasons: Dict[str, str] = {}
+        # 失败断路器绑定到可信认证版本。扫码、人工 Cookie 或密码登录成功会
+        # 轮换 credential_generation；普通 MTOP Set-Cookie 不会绕过冷却。
+        self._connect_failure_generations: Dict[str, str | None] = {}
         # 仅记录本进程内由用户明确连接成功的账号。异常断线后自动恢复，
         # 显式断开或进程退出会清除，绝不把所有 active 账号擅自连上。
         self._desired_accounts: Set[str] = set()
@@ -86,7 +92,24 @@ class ImSessionManager:
                 await client.disconnect()
                 del self.clients[account_id]
 
+            cookies_str, credential_generation = await self._get_account_auth_context(
+                account_id
+            )
+            if not cookies_str:
+                raise ValueError(f"账号Cookie为空: {account_id}")
+
             failed_at = self._connect_failures.get(account_id)
+            if failed_at is not None:
+                failure_generation = self._connect_failure_generations.get(account_id)
+                if credential_generation and credential_generation != failure_generation:
+                    logger.info(
+                        f"【{account_id}】检测到可信登录凭据已更新，清除旧连接失败状态"
+                    )
+                    self._connect_failures.pop(account_id, None)
+                    self._connect_failure_reasons.pop(account_id, None)
+                    self._connect_failure_generations.pop(account_id, None)
+                    failed_at = None
+
             if failed_at is not None:
                 failure_reason = self._connect_failure_reasons.get(account_id)
                 remaining = CONNECT_FAILURE_COOLDOWN_SECONDS - (
@@ -111,11 +134,7 @@ class ImSessionManager:
                     )
                 self._connect_failures.pop(account_id, None)
                 self._connect_failure_reasons.pop(account_id, None)
-
-            # 从数据库获取Cookie
-            cookies_str = await self._get_account_cookie(account_id)
-            if not cookies_str:
-                raise ValueError(f"账号Cookie为空: {account_id}")
+                self._connect_failure_generations.pop(account_id, None)
 
             # 创建并连接
             client = GoofishImClient(account_id, cookies_str)
@@ -130,6 +149,7 @@ class ImSessionManager:
                 if failure_reason not in self._RETRYABLE_REASON:
                     failure_reason = "connector_unavailable"
                 self._connect_failure_reasons[account_id] = failure_reason
+                self._connect_failure_generations[account_id] = credential_generation
                 if failure_reason == "connector_requires_manual_verification":
                     raise ImManualVerificationRequiredError(
                         "平台要求交互式安全验证，自动重试已暂停；"
@@ -139,6 +159,7 @@ class ImSessionManager:
 
             self._connect_failures.pop(account_id, None)
             self._connect_failure_reasons.pop(account_id, None)
+            self._connect_failure_generations.pop(account_id, None)
             self._desired_accounts.add(account_id)
             self.clients[account_id] = client
             self._ensure_connection_lost_callback(account_id, client)
@@ -161,7 +182,7 @@ class ImSessionManager:
         payload: dict[str, object] = {
             "connector_error_code": failure_reason,
         }
-        if remaining is not None:
+        if remaining is not None and failure_reason != "connector_session_expired":
             payload["retry_after_seconds"] = remaining
         return payload
 
@@ -178,6 +199,7 @@ class ImSessionManager:
             client = self.clients.pop(account_id, None)
             self._connect_failures.pop(account_id, None)
             self._connect_failure_reasons.pop(account_id, None)
+            self._connect_failure_generations.pop(account_id, None)
             if client:
                 await client.disconnect()
                 logger.info(f"【{account_id}】IM会话已断开并移除")
@@ -200,6 +222,7 @@ class ImSessionManager:
             self.clients.clear()
             self._connect_failures.clear()
             self._connect_failure_reasons.clear()
+            self._connect_failure_generations.clear()
             logger.info("所有IM会话已断开")
 
     def _ensure_connection_lost_callback(
@@ -349,15 +372,17 @@ class ImSessionManager:
         if account_id in self._ws_clients and self._ws_clients[account_id]:
             self._ensure_push_callback(account_id, client)
 
-    async def _get_account_cookie(self, account_id: str) -> str:
-        """
-        从数据库获取账号Cookie
+    async def _get_account_auth_context(
+        self, account_id: str
+    ) -> tuple[str, str | None]:
+        """从数据库获取账号 Cookie 与可信认证版本。
 
         Args:
             account_id: 账号ID
 
         Returns:
-            Cookie字符串，不存在则返回空字符串
+            ``(cookie, credential_generation)``；账号不存在或读取失败时
+            cookie 为空字符串。
         """
         try:
             from sqlalchemy import select
@@ -376,19 +401,24 @@ class ImSessionManager:
                     logger.error(
                         f"【{account_id}】数据库中未找到账号"
                     )
-                    return ""
+                    return "", None
 
                 if not account.cookie:
                     logger.error(
                         f"【{account_id}】账号Cookie为空"
                     )
-                    return ""
+                    return "", None
 
-                return account.cookie
+                credential_generation = get_account_credential_generation(
+                    account.metadata_json
+                )
+                if not credential_generation and account.last_login_at:
+                    credential_generation = account.last_login_at.isoformat()
+                return account.cookie, credential_generation
 
         except Exception as e:
-            logger.error(f"【{account_id}】获取账号Cookie失败: {e}")
-            return ""
+            logger.error(f"【{account_id}】获取账号认证上下文失败: {e}")
+            return "", None
 
 
 def get_im_session_manager() -> ImSessionManager:

@@ -28,6 +28,7 @@ from common.services.captcha.verification_checker import VerificationChecker
 from common.services.captcha.history_manager import HistoryManager
 from common.utils.browser_utils import ensure_playwright_browser_path, get_chromium_executable_path, is_frozen
 from common.utils.goofish_browser_identity import chrome_major
+from common.utils.xianyu_utils import trans_cookies
 
 try:
     from playwright.sync_api import sync_playwright, Page, Browser, BrowserContext, ElementHandle
@@ -648,6 +649,39 @@ class PlaywrightSliderService:
             logger.error(f"【{self.pure_user_id}】滑块验证异常: {type(e).__name__}")
             return False
 
+    def _validate_external_browser_identity(self, existing_cookies_str: str) -> None:
+        """Require the shared WSL browser to represent the requested account."""
+        expected_unb = trans_cookies(existing_cookies_str or "").get("unb")
+        browser_cookies = self.context.cookies(
+            ["https://www.goofish.com", "https://h5api.m.goofish.com"]
+        )
+        browser_unb = next(
+            (
+                cookie.get("value")
+                for cookie in browser_cookies
+                if cookie.get("name") == "unb"
+            ),
+            None,
+        )
+        if not expected_unb:
+            logger.error(
+                f"【{self.pure_user_id}】目标账号缺少 unb，"
+                "拒绝使用外部 WSL Chrome 验证"
+            )
+            raise RuntimeError("目标账号缺少平台身份")
+        if not browser_unb:
+            logger.error(
+                f"【{self.pure_user_id}】WSL Chrome 未登录目标闲鱼账号，"
+                "请先在该浏览器完成登录"
+            )
+            raise RuntimeError("WSL Chrome 未登录目标闲鱼账号")
+        if browser_unb != expected_unb:
+            logger.error(
+                f"【{self.pure_user_id}】WSL Chrome 当前登录账号与目标账号不一致，"
+                "拒绝跨账号执行验证"
+            )
+            raise RuntimeError("WSL Chrome 登录账号不匹配")
+
     def run(
         self,
         url: str,
@@ -679,9 +713,10 @@ class PlaywrightSliderService:
             # 初始化浏览器
             self.init_browser()
             if self.use_external_wsl_chrome:
+                self._validate_external_browser_identity(existing_cookies_str)
                 logger.info(
-                    f"【{self.pure_user_id}】复用 WSL Chrome 自身登录态，"
-                    "不向该浏览器注入项目 Cookie"
+                    f"【{self.pure_user_id}】WSL Chrome 平台身份与目标账号一致；"
+                    "复用其登录态且不注入项目 Cookie"
                 )
             else:
                 self._inject_cookies_from_string(existing_cookies_str)
