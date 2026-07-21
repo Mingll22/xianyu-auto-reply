@@ -102,7 +102,7 @@ class RealXianyuSendAdapter:
     async def send(self, command: SendCommand) -> SendResult:
         if command.fixture_namespace or command.account_id.startswith("fixture:") or command.buyer_id_ref and command.buyer_id_ref.startswith("fixture:"):
             raise DraftSendError("AGENT_FIXTURE_REAL_SEND_FORBIDDEN")
-        segments = [part.strip() for part in command.final_text.split("；") if part.strip()][:3] or [command.final_text]
+        segments = [part.strip() for part in command.final_text.split("；") if part.strip()][:5] or [command.final_text]
         message_ids: list[str] = []
         sent_count = 0
         for segment in segments:

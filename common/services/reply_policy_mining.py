@@ -188,7 +188,7 @@ def _bounded_string_tuple(value: Any, *, limit: int, item_limit: int) -> tuple[s
 
 
 class LLMPolicyCandidateExtractor:
-    model_version = "reply-policy-extractor-v1"
+    model_version = "reply-policy-extractor-v2"
 
     def __init__(self, config: ResolvedAgentConfig, model_name: str | None = None):
         if config.credential is None:
@@ -217,7 +217,10 @@ class LLMPolicyCandidateExtractor:
                         "从高可信人工客服证据中提炼可复用规则。只输出 JSON 数组。"
                         "每项字段必须为 candidate_type,intent,trigger_conditions,scope,proposed_rule,"
                         "response_guideline,prohibited_behavior,required_tools,manual_review_conditions,source_message_ids。"
-                        "不得复制联系方式、一次性价格/库存/补偿或凭据；价格、库存、优惠必须标为人工复核。"
+                        "不得复制联系方式、一次性价格/库存/补偿或凭据。"
+                        "价格只能沉淀销售策略和 pricing.propose_quote 的调用条件，库存只能沉淀何时查询以及有货/无货的表达方式；"
+                        "不能把历史金额、库存数量或机械的‘人工确认’话术写进 response_guideline。"
+                        "response_guideline 必须是日常卖家口语，短句直说，不使用 AI 客服腔。"
                     ),
                 },
                 {"role": "user", "content": json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))},

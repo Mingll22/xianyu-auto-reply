@@ -37,7 +37,7 @@ class AgentSettingsUpdate(BaseModel):
     product_intelligence_base_url: str | None = Field(default=None, max_length=512)
     product_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
     product_retry_policy: str | None = Field(default=None, max_length=32)
-    max_grounded_products: int | None = Field(default=None, ge=1, le=5)
+    max_grounded_products: int | None = Field(default=None, ge=1, le=8)
 
     @field_validator("base_url")
     @classmethod

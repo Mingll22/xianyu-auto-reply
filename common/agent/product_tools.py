@@ -441,7 +441,7 @@ class SearchProductsInput(_ToolModel):
     updated_after: str | None = Field(default=None, max_length=64, description="只返回此业务时间之后更新的商品")
     sort: str | None = Field(default=None, max_length=64, description="服务端批准的稳定排序名称")
     cursor: str | None = Field(default=None, max_length=128, description="上一页返回的安全分页游标")
-    limit: int = Field(default=3, ge=1, le=10, description="返回候选数；Runtime 通常限制为 3")
+    limit: int = Field(default=8, ge=1, le=8, description="最多返回 8 个安全商品候选供本轮判断；最终回复最多展示 4 个")
 
 
 class ProductDetailInput(_ToolModel):
@@ -638,7 +638,7 @@ async def _search_products(context: ProductToolContext, data: BaseModel) -> dict
     values = SearchProductsInput.model_validate(data)
     if not context.product_configured or context.product_service is None: raise ProductIntelligenceError("product_not_configured")
     offset = _cursor_offset(values.cursor)
-    safe_limit = min(values.limit, 3)
+    safe_limit = min(values.limit, 8)
     search_input = ProductSearchInput(
         query=values.query,
         brand=values.brand,
@@ -700,9 +700,9 @@ class ProductToolRegistry:
         product_fields = ("product_id", "title", "display_name", "brand", "model", "sku", "model_or_sku", "category_id", "category_name", "category_path", "primary_category", "secondary_category", "availability_state", "image_available", "updated_at")
         return cls((
             ProductToolDefinition("product.list_categories", "v1", "安全列出商品分类，用于澄清检索范围。", ListCategoriesInput, ModelSafeCategoryPage, 8, 50, _ERROR_CODES, "current_user.product_intelligence_enabled", _list_categories, ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated"), ("category_id", "category_name", "path", "parent_id", "level", "child_count", "next_cursor", "truncated")),
-            ProductToolDefinition("product.search_products", "v1", "搜索当前用户已配置商品库；关键词用 query，类别文本用 category_re；最多返回 3 条，不返回库存数量、批发成本或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 3, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
+            ProductToolDefinition("product.search_products", "v2", "按买家原话搜索当前用户商品库；一次最多返回 8 个安全候选供模型定位。无法精确定位时，从候选中最多展示 4 个，每个商品独占一个全角分号片段；不返回库存数量、批发成本或来源 URL。", SearchProductsInput, ModelSafeProductSearchPage, 8, 8, _ERROR_CODES, "current_user.product_intelligence_enabled", _search_products, (*product_fields, "next_cursor", "total_relation"), (*product_fields, "next_cursor", "total_relation")),
             ProductToolDefinition("product.get_product_detail", "v1", "仅查询当前会话已搜索到且未过期的商品 ID。", ProductDetailInput, ModelSafeProductDetailResponse, 8, 1, _ERROR_CODES, "current_user.product_intelligence_enabled", _get_product_detail, (*product_fields, "specification", "description"), (*product_fields, "specification", "description")),
-            ProductToolDefinition("pricing.propose_quote", "v1", "根据当前用户策略为已验证商品生成公开报价；不得自行计算或改写价格。", ProposeQuoteInput, PublicQuoteDTO, 8, 1, PRICING_ERROR_CODES, "current_user.product_intelligence_enabled_and_pricing_enabled", _propose_quote, ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"), ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")),
+            ProductToolDefinition("pricing.propose_quote", "v2", "按照当前用户已发布的销售策略为已验证商品生成唯一公开报价；模型不得自行计算、猜测或改写金额。库存不属于报价工具能力，只能由商品工具回答有货或无货。", ProposeQuoteInput, PublicQuoteDTO, 8, 1, PRICING_ERROR_CODES, "current_user.product_intelligence_enabled_and_pricing_enabled", _propose_quote, ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code"), ("quote_id", "approved_price_fen", "currency", "decision", "expires_at", "public_reason_code")),
         ))
 
     def definitions(self) -> tuple[ProductToolDefinition, ...]: return tuple(self._definitions.values())

@@ -297,7 +297,7 @@ export function AgentReplyPolicyPage() {
   const [composition, setComposition] = useState<PromptComposition | null>(null);
   const [prompt, setPrompt] = useState("");
   const [maxRounds, setMaxRounds] = useState(3);
-  const [maxProducts, setMaxProducts] = useState(3);
+  const [maxProducts, setMaxProducts] = useState(8);
   const [groups, setGroups] = useState<AgentToolGroup[]>([]);
   const [saving, setSaving] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState<number | null>(null);
@@ -328,7 +328,7 @@ export function AgentReplyPolicyPage() {
     if (!state.settings) return;
     setPrompt(state.settings.system_prompt);
     setMaxRounds(state.settings.max_tool_rounds || 3);
-    setMaxProducts(state.settings.max_grounded_products || 3);
+    setMaxProducts(state.settings.max_grounded_products || 8);
   }, [state.settings]);
   const save = async () => {
     try {
@@ -473,16 +473,16 @@ export function AgentReplyPolicyPage() {
                   onChange={(event) => setMaxRounds(Number(event.target.value))}
                 />
               </dd>
-              <dt className="self-center text-slate-500">商品展示上限</dt>
+              <dt className="self-center text-slate-500">商品上下文上限</dt>
               <dd>
                 <input
                   id="agent-max-grounded-products"
                   name="max_grounded_products"
-                  aria-label="商品展示上限"
+                  aria-label="商品上下文上限"
                   className={`${agentFieldClass} mt-0 py-1.5`}
                   type="number"
                   min="1"
-                  max="5"
+                  max="8"
                   value={maxProducts}
                   onChange={(event) =>
                     setMaxProducts(Number(event.target.value))
@@ -777,25 +777,25 @@ export function AgentPricingPage() {
         </div>
       </AgentSectionCard>
       <AgentSectionCard className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
-        <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><h2 className="font-bold">砍价策略</h2><SectionHelp label="砍价安全边界">模型不能绕过硬底价；价格缺失、过期或异常一律进入人工确认。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置报价阶段和自动协商次数，触及硬底价时立即执行保守动作。</p></div>
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5"><PricingMetricField name="initial_target" label="首次报价" suffix="%" value={text("initial_target")} onChange={(value)=>set("initial_target",value)}/><PricingMetricField name="counter_target" label="正常还价" suffix="%" value={text("counter_target")} onChange={(value)=>set("counter_target",value)}/><PricingMetricField name="final_target" label="最终底线" suffix="%" value={text("final_target")} onChange={(value)=>set("final_target",value)}/><PricingMetricField name="max_rounds" label="最多自动议价" suffix="轮" value={text("max_rounds")} onChange={(value)=>set("max_rounds",value)}/><PolicySelect name="below_floor_action" label="低于硬底价" value={text("below_floor_action")} onChange={(value)=>set("below_floor_action",value)}><option value="manual_review">人工确认</option><option value="reject">拒绝</option></PolicySelect></div>
+        <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><h2 className="font-bold">砍价策略</h2><SectionHelp label="砍价安全边界">所有价格都按这里发布的销售策略计算，模型不能绕过硬底价自行报数。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置报价阶段和自动协商次数，触及硬底价时执行既定动作。</p></div>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5"><PricingMetricField name="initial_target" label="首次报价" suffix="%" value={text("initial_target")} onChange={(value)=>set("initial_target",value)}/><PricingMetricField name="counter_target" label="正常还价" suffix="%" value={text("counter_target")} onChange={(value)=>set("counter_target",value)}/><PricingMetricField name="final_target" label="最终底线" suffix="%" value={text("final_target")} onChange={(value)=>set("final_target",value)}/><PricingMetricField name="max_rounds" label="最多自动议价" suffix="轮" value={text("max_rounds")} onChange={(value)=>set("max_rounds",value)}/><PolicySelect name="below_floor_action" label="低于硬底价" value={text("below_floor_action")} onChange={(value)=>set("below_floor_action",value)}><option value="manual_review">留给卖家处理</option><option value="reject">直接拒绝</option></PolicySelect></div>
       </AgentSectionCard>
       <div className="grid gap-4">
         <AgentSectionCard className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
           <div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-50 text-sky-700"><Truck size={17}/></span><h2 className="font-bold">运费与包邮</h2><SectionHelp label="运费与包邮说明">卖家承担的履约成本只参与服务端硬底价；公开运费政策会进入本用户的 Runtime 策略快照。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">公开政策与必要成本联动展示；选择包邮时不再要求无关字段。</p></div>
           <div className="grid min-w-0 gap-3 md:grid-cols-2">
-            <PolicySelect name="shipping_policy" label="公开运费政策" value={shippingPolicy} onChange={(value)=>set("shipping_policy",value)}><option value="unconfirmed">待人工确认</option><option value="free_shipping">包邮</option><option value="buyer_paid">买家承担运费</option><option value="seller_paid">卖家承担运费</option></PolicySelect>
+            <PolicySelect name="shipping_policy" label="公开运费政策" value={shippingPolicy} onChange={(value)=>set("shipping_policy",value)}><option value="unconfirmed">暂未设定</option><option value="free_shipping">包邮</option><option value="buyer_paid">买家承担运费</option><option value="seller_paid">卖家承担运费</option></PolicySelect>
             {shippingPolicy==="buyer_paid"&&<PricingMetricField name="fixed_shipping" label="对外固定运费（可留空）" suffix="元" value={text("fixed_shipping")} onChange={(value)=>set("fixed_shipping",value)}/>}
             {shippingPolicy==="seller_paid"&&<PricingMetricField name="shipping_cost" label="卖家承担成本" suffix="元" value={text("shipping_cost")} onChange={(value)=>set("shipping_cost",value)}/>}
             {shippingPolicy==="free_shipping"&&<div className="min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">策略说明</span><div className="flex h-11 items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 text-xs text-emerald-900 shadow-sm"><BadgeCheck className="shrink-0" size={17}/><span><strong>已选择包邮</strong>，无需配置承担方或运费金额。</span></div></div>}
-            {shippingPolicy==="unconfirmed"&&<div className="min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">策略说明</span><div className="flex h-11 items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 text-xs text-amber-900 shadow-sm"><CircleDollarSign className="shrink-0" size={17}/><span>运行时将保守回复“运费需要进一步确认”。</span></div></div>}
+            {shippingPolicy==="unconfirmed"&&<div className="min-w-0"><span className="mb-1.5 block text-xs font-semibold text-slate-600">策略说明</span><div className="flex h-11 items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 text-xs text-amber-900 shadow-sm"><CircleDollarSign className="shrink-0" size={17}/><span>还未发布运费规则，Runtime 只会自然地说“运费这边还没定”。</span></div></div>}
           </div>
         </AgentSectionCard>
-        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-50 text-violet-700"><Truck size={17}/></span><h2 className="font-bold">发货政策</h2><SectionHelp label="发货政策说明">只有明确保存的发货时效才允许 Runtime 作为业务依据使用。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">向买家公开的承诺时效。</p></div><PolicySelect name="dispatch_policy" label="承诺时效" value={text("dispatch_policy")} onChange={(value)=>set("dispatch_policy",value)}><option value="unconfirmed">待人工确认</option><option value="same_day">当日发货</option><option value="within_24h">24 小时内发货</option><option value="within_48h">48 小时内发货</option><option value="within_72h">72 小时内发货</option></PolicySelect>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-50 text-violet-700"><Truck size={17}/></span><h2 className="font-bold">发货政策</h2><SectionHelp label="发货政策说明">只有明确保存的发货时效才允许 Runtime 作为业务依据使用。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">向买家公开的承诺时效。</p></div><PolicySelect name="dispatch_policy" label="承诺时效" value={text("dispatch_policy")} onChange={(value)=>set("dispatch_policy",value)}><option value="unconfirmed">暂未设定</option><option value="same_day">当日发货</option><option value="within_24h">24 小时内发货</option><option value="within_48h">48 小时内发货</option><option value="within_72h">72 小时内发货</option></PolicySelect>
         </AgentSectionCard>
-        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700"><BadgeCheck size={17}/></span><h2 className="font-bold">售后政策</h2><SectionHelp label="售后政策说明">保存后的公开售后规则会进入 Agent Runtime；未确认时继续保守回复。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">定义 Agent 可以公开承诺的售后范围。</p></div><PolicySelect name="after_sales_policy" label="售后范围" value={text("after_sales_policy")} onChange={(value)=>set("after_sales_policy",value)}><option value="manual_confirmation">需人工确认</option><option value="standard_support">支持标准售后</option><option value="seven_day_support">支持七天售后</option><option value="warranty_support">支持质保售后</option></PolicySelect>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700"><BadgeCheck size={17}/></span><h2 className="font-bold">售后政策</h2><SectionHelp label="售后政策说明">保存后的公开售后规则会进入 Agent Runtime；未设定时不会虚构承诺。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">定义 Agent 可以公开承诺的售后范围。</p></div><PolicySelect name="after_sales_policy" label="售后范围" value={text("after_sales_policy")} onChange={(value)=>set("after_sales_policy",value)}><option value="manual_confirmation">暂未设定</option><option value="standard_support">支持标准售后</option><option value="seven_day_support">支持七天售后</option><option value="warranty_support">支持质保售后</option></PolicySelect>
         </AgentSectionCard>
-        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-700"><Undo2 size={17}/></span><h2 className="font-bold">退货政策</h2><SectionHelp label="退货政策说明">退货承诺必须以这里保存的业务规则为依据。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置公开退货承诺与人工确认边界。</p></div><PolicySelect name="return_policy" label="退货范围" value={text("return_policy")} onChange={(value)=>set("return_policy",value)}><option value="manual_confirmation">需人工确认</option><option value="seven_day_no_reason">七天无理由</option><option value="quality_issue_only">仅质量问题</option><option value="not_supported">不支持退货</option></PolicySelect>
+        <AgentSectionCard className="grid items-center gap-5 xl:grid-cols-[250px_minmax(0,1fr)]"><div className="xl:border-r xl:border-slate-100 xl:pr-5"><div className="flex items-center gap-2"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-700"><Undo2 size={17}/></span><h2 className="font-bold">退货政策</h2><SectionHelp label="退货政策说明">退货承诺必须以这里保存的业务规则为依据。</SectionHelp></div><p className="mt-3 text-xs leading-5 text-slate-500">设置公开退货承诺与留给卖家处理的边界。</p></div><PolicySelect name="return_policy" label="退货范围" value={text("return_policy")} onChange={(value)=>set("return_policy",value)}><option value="manual_confirmation">暂未设定</option><option value="seven_day_no_reason">七天无理由</option><option value="quality_issue_only">仅质量问题</option><option value="not_supported">不支持退货</option></PolicySelect>
         </AgentSectionCard>
       </div>
     </AgentPageShell>

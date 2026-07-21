@@ -1,6 +1,7 @@
 """Owner-scoped review workflow for mined human reply policies."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,12 +10,16 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from common.models import CanonicalConversationMessage, ReplyPolicyCandidate, ReviewedReplyPolicy, User
+from common.models import AgentUnansweredReview, CanonicalConversationMessage, ReplyPolicyAuditEvent, ReplyPolicyCandidate, ReviewedReplyPolicy, User
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver
 from common.services.reply_policy_mining import (
     LLMPolicyCandidateExtractor,
+    ExtractedCandidate,
     ReplyPolicyError,
     ReplyPolicyMiningService,
+    candidate_dedup_key,
+    infer_policy_intent,
+    is_safe_policy_sample,
 )
 
 
@@ -46,6 +51,18 @@ class ReviseRequest(BaseModel):
     instructions: str = Field(min_length=1, max_length=4000)
     scope: dict[str, Any] | None = None
     priority: int | None = Field(default=None, ge=0, le=1000)
+
+
+class UnansweredCandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    response_guideline: str = Field(min_length=1, max_length=2000)
+    intent: str | None = Field(default=None, min_length=1, max_length=80)
+    required_tools: list[str] = Field(default_factory=list, max_length=4)
+
+
+class DismissUnansweredRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str = Field(min_length=1, max_length=500)
 
 
 def _candidate_view(row: ReplyPolicyCandidate, *, include_rule: bool = True) -> dict:
@@ -99,9 +116,198 @@ def _policy_view(row: ReviewedReplyPolicy) -> dict:
     }
 
 
+def _unanswered_view(row: AgentUnansweredReview, *, include_context: bool = False) -> dict:
+    output = {
+        "id": row.id,
+        "agent_run_id": row.agent_run_id,
+        "agent_conversation_id": row.agent_conversation_id,
+        "canonical_conversation_id": row.canonical_conversation_id,
+        "run_source": row.run_source,
+        "buyer_message": row.buyer_message,
+        "failure_code": row.failure_code,
+        "failure_stage": row.failure_stage,
+        "status": row.status,
+        "linked_candidate_id": row.linked_candidate_id,
+        "resolution_note": row.resolution_note,
+        "created_at": row.created_at,
+        "resolved_at": row.resolved_at,
+    }
+    if include_context:
+        output.update(
+            context_messages=row.context_messages_json,
+            product_evidence=row.product_evidence_json,
+            context_snapshot=row.context_snapshot_json,
+        )
+    return output
+
+
 def _policy_http_error(exc: ReplyPolicyError) -> HTTPException:
     status = 404 if exc.code.endswith("NOT_FOUND") else 409
     return HTTPException(status_code=status, detail={"code": exc.code})
+
+
+@router.get("/unanswered")
+async def unanswered_reviews(
+    status: str | None = Query(default="open", max_length=24),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    conditions = [AgentUnansweredReview.platform_user_id == current.id]
+    if status:
+        conditions.append(AgentUnansweredReview.status == status)
+    rows = (
+        await session.execute(
+            select(AgentUnansweredReview)
+            .where(*conditions)
+            .order_by(desc(AgentUnansweredReview.created_at))
+            .offset(offset)
+            .limit(limit)
+        )
+    ).scalars().all()
+    total = (
+        await session.execute(select(func.count()).select_from(AgentUnansweredReview).where(*conditions))
+    ).scalar_one()
+    return {"total": total, "items": [_unanswered_view(row) for row in rows]}
+
+
+@router.get("/unanswered/{review_id}")
+async def unanswered_review_detail(
+    review_id: int,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    row = (
+        await session.execute(
+            select(AgentUnansweredReview).where(
+                AgentUnansweredReview.id == review_id,
+                AgentUnansweredReview.platform_user_id == current.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail={"code": "UNANSWERED_REVIEW_NOT_FOUND"})
+    return _unanswered_view(row, include_context=True)
+
+
+@router.post("/unanswered/{review_id}/candidate")
+async def create_candidate_from_unanswered(
+    review_id: int,
+    payload: UnansweredCandidateRequest,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    review = (
+        await session.execute(
+            select(AgentUnansweredReview).where(
+                AgentUnansweredReview.id == review_id,
+                AgentUnansweredReview.platform_user_id == current.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if review is None:
+        raise HTTPException(status_code=404, detail={"code": "UNANSWERED_REVIEW_NOT_FOUND"})
+    if review.status != "open":
+        raise HTTPException(status_code=409, detail={"code": "UNANSWERED_REVIEW_NOT_OPEN"})
+    guideline = payload.response_guideline.strip()
+    if not is_safe_policy_sample(guideline):
+        raise HTTPException(status_code=422, detail={"code": "UNANSWERED_POLICY_UNSAFE"})
+    intent = (payload.intent or infer_policy_intent(review.buyer_message)).strip()[:80] or "general"
+    allowed_tools = {
+        "product.list_categories",
+        "product.search_products",
+        "product.get_product_detail",
+        "pricing.propose_quote",
+    }
+    required_tools = tuple(dict.fromkeys(tool for tool in payload.required_tools if tool in allowed_tools))
+    extracted = ExtractedCandidate(
+        candidate_type="unanswered_resolution",
+        intent=intent,
+        trigger_conditions={"intent": intent, "source": "unanswered_review"},
+        scope={"intent": intent, "source_unanswered_review_id": review.id},
+        proposed_rule=f"遇到 {intent} 类咨询时，按已审核的自然卖家口吻回答。",
+        response_guideline=guideline,
+        prohibited_behavior=("不得复述机械拒答", "不得绕过现有安全规则"),
+        required_tools=required_tools,
+        manual_review_conditions=("实时商品、价格或销售策略与该经验冲突时不使用",),
+        source_message_ids=(),
+    )
+    dedup_key = candidate_dedup_key(extracted)
+    candidate = (
+        await session.execute(
+            select(ReplyPolicyCandidate).where(
+                ReplyPolicyCandidate.platform_user_id == current.id,
+                ReplyPolicyCandidate.dedup_key == dedup_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if candidate is None:
+        candidate = ReplyPolicyCandidate(
+            platform_user_id=current.id,
+            candidate_type=extracted.candidate_type,
+            intent=extracted.intent,
+            trigger_conditions_json=extracted.trigger_conditions,
+            scope_json=extracted.scope,
+            proposed_rule=extracted.proposed_rule,
+            response_guideline=extracted.response_guideline,
+            prohibited_behavior_json=list(extracted.prohibited_behavior),
+            required_tools_json=list(extracted.required_tools),
+            manual_review_conditions_json=list(extracted.manual_review_conditions),
+            source_message_ids_json=[],
+            support_count=1,
+            conflict_count=0,
+            confidence=0.7,
+            risk_level="high" if intent in {"price", "inventory", "shipping", "after_sales"} else "normal",
+            status="pending",
+            dedup_key=dedup_key,
+            extraction_model="manual_unanswered_review",
+            extraction_model_version="v1",
+        )
+        session.add(candidate)
+        await session.flush()
+    review.status = "candidate_created"
+    review.linked_candidate_id = candidate.id
+    review.resolution_note = guideline[:500]
+    review.resolved_by = current.id
+    review.resolved_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    session.add(ReplyPolicyAuditEvent(
+        event_id=__import__("uuid").uuid4().hex,
+        platform_user_id=current.id,
+        event_type="unanswered_candidate_created",
+        candidate_id=candidate.id,
+        actor_user_id=current.id,
+        safe_details_json={"review_id": review.id, "intent": intent},
+    ))
+    await session.commit()
+    return {"review": _unanswered_view(review), "candidate": _candidate_view(candidate)}
+
+
+@router.post("/unanswered/{review_id}/dismiss")
+async def dismiss_unanswered_review(
+    review_id: int,
+    payload: DismissUnansweredRequest,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    row = (
+        await session.execute(
+            select(AgentUnansweredReview).where(
+                AgentUnansweredReview.id == review_id,
+                AgentUnansweredReview.platform_user_id == current.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail={"code": "UNANSWERED_REVIEW_NOT_FOUND"})
+    if row.status != "open":
+        raise HTTPException(status_code=409, detail={"code": "UNANSWERED_REVIEW_NOT_OPEN"})
+    row.status = "dismissed"
+    row.resolution_note = payload.note
+    row.resolved_by = current.id
+    row.resolved_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.commit()
+    return _unanswered_view(row)
 
 
 @router.post("/candidates/generate")
@@ -206,7 +412,19 @@ async def candidate_detail(
                     "remote_created_at": message.remote_created_at,
                 }
             )
-    return {**_candidate_view(row), "evidence": evidence}
+    unanswered = (
+        await session.execute(
+            select(AgentUnansweredReview).where(
+                AgentUnansweredReview.platform_user_id == current.id,
+                AgentUnansweredReview.linked_candidate_id == row.id,
+            )
+        )
+    ).scalar_one_or_none()
+    return {
+        **_candidate_view(row),
+        "evidence": evidence,
+        "unanswered_review": _unanswered_view(unanswered, include_context=True) if unanswered else None,
+    }
 
 
 @router.post("/candidates/{candidate_id}/approve")

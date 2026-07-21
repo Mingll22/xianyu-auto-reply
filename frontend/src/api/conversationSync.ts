@@ -88,6 +88,32 @@ export interface PolicyCandidate {
     content_origin: string
     origin_confidence: string
   }>
+  unanswered_review?: UnansweredReview | null
+}
+
+export interface UnansweredReview {
+  id: number
+  agent_run_id: number
+  agent_conversation_id: number
+  canonical_conversation_id?: number | null
+  run_source: string
+  buyer_message: string
+  failure_code: string
+  failure_stage: string
+  status: 'open' | 'candidate_created' | 'dismissed'
+  linked_candidate_id?: number | null
+  resolution_note?: string | null
+  created_at: string
+  resolved_at?: string | null
+  context_messages?: Array<{
+    role: string
+    content: string
+    sent_at?: string | null
+    origin?: string | null
+    external_message_id?: string | null
+  }>
+  product_evidence?: Array<Record<string, unknown>>
+  context_snapshot?: Record<string, unknown>
 }
 
 export interface ReviewedPolicy {
@@ -145,3 +171,13 @@ export const listReviewedPolicies = (status?: string) =>
 export const disableReviewedPolicy = (policyId: number) => post<ReviewedPolicy>(`${POLICY}/policies/${policyId}/disable`, {})
 export const reviseReviewedPolicy = (policyId: number, instructions: string) =>
   post<ReviewedPolicy>(`${POLICY}/policies/${policyId}/revise`, { instructions })
+export const listUnansweredReviews = (status = 'open', limit = 50, offset = 0) =>
+  get<{ total: number; items: UnansweredReview[] }>(`${POLICY}/unanswered?${query({ status, limit, offset })}`)
+export const getUnansweredReview = (reviewId: number) =>
+  get<UnansweredReview>(`${POLICY}/unanswered/${reviewId}`)
+export const createCandidateFromUnanswered = (
+  reviewId: number,
+  data: { response_guideline: string; intent?: string; required_tools?: string[] },
+) => post<{ review: UnansweredReview; candidate: PolicyCandidate }>(`${POLICY}/unanswered/${reviewId}/candidate`, data)
+export const dismissUnansweredReview = (reviewId: number, note: string) =>
+  post<UnansweredReview>(`${POLICY}/unanswered/${reviewId}/dismiss`, { note })

@@ -211,7 +211,7 @@ export function AgentDraftPanel({ accountId, chatId, buyerId, recentBuyerMessage
 }
 
 function DraftText({ content }:{content:string}) {
-  const segments = content.split('；').map((item)=>item.trim()).filter(Boolean).slice(0,3)
+  const segments = content.split('；').map((item)=>item.trim()).filter(Boolean).slice(0,5)
   return <div className="max-h-64 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/70"><p className="mb-2 text-[11px] font-semibold text-slate-500">确认后将按顺序发送 {segments.length || 1} 条消息</p><div className="space-y-2">{(segments.length?segments:[content]).map((segment,index)=><div key={`${index}:${segment}`} className="ml-auto w-fit max-w-[92%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-emerald-600 px-3 py-2 text-sm leading-6 text-white"><span className="sr-only">第 {index+1} 条：</span>{segment}</div>)}</div></div>
 }
 function Editor({ value, onChange, disabled }:{value:string; onChange:(value:string)=>void; disabled:boolean}) { return <div><textarea aria-label="编辑草稿内容" value={value} onChange={(event) => onChange(event.target.value)} maxLength={MAX_DRAFT_LENGTH} disabled={disabled} className="min-h-36 w-full resize-y rounded-lg border border-emerald-300 bg-white p-3 text-sm leading-6 text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-60 dark:border-emerald-800 dark:bg-slate-950 dark:text-slate-100"/><p className="mt-1 text-right text-xs text-slate-500">{value.length}/{MAX_DRAFT_LENGTH}</p></div> }

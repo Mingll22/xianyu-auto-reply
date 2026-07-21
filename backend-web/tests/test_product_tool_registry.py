@@ -49,10 +49,15 @@ def test_registry_exposes_product_contracts_and_explicit_pricing_contract():
     registry = ProductToolRegistry.default()
     definitions = {definition.name: definition for definition in registry.definitions()}
     assert set(definitions) == {"product.list_categories", "product.search_products", "product.get_product_detail", "pricing.propose_quote"}
+    assert {name: definition.contract_version for name, definition in definitions.items()} == {
+        "product.list_categories": "v1",
+        "product.search_products": "v2",
+        "product.get_product_detail": "v1",
+        "pricing.propose_quote": "v2",
+    }
     for definition in definitions.values():
-        assert definition.contract_version == "v1"
         assert definition.timeout_seconds == 8
-        assert definition.max_results in {1, 3, 50}
+        assert definition.max_results in {1, 8, 50}
         assert definition.error_codes
         assert definition.model_visible_fields == definition.debug_visible_fields
         schema = definition.output_schema()
@@ -267,7 +272,7 @@ async def test_search_uses_contract_limit_and_never_emits_forbidden_fields():
     service = _Service()
     result = await ProductToolRegistry.default().dispatch(
         "product.search_products",
-        {"query": "测试", "category_id": "type-1", "only_in_stock": True, "sort": "-updated_at", "limit": 10},
+        {"query": "测试", "category_id": "type-1", "only_in_stock": True, "sort": "-updated_at", "limit": 8},
         allowed_tools={"product.search_products"},
         context=ProductToolContext(product_service=service, product_configured=True, known_product_ids=set()),
     )
@@ -276,7 +281,7 @@ async def test_search_uses_contract_limit_and_never_emits_forbidden_fields():
     assert service.seen["category_id"] == "type-1"
     assert service.seen["only_in_stock"] is True
     assert service.seen["sort"] == "-updated_at"
-    assert service.seen["limit"] == 3
+    assert service.seen["limit"] == 8
     assert result.payload["items"][0]["model_or_sku"] == "SKU-1"
     assert not _contains_forbidden(result.payload)
     assert_safe_product_payload(result.payload)

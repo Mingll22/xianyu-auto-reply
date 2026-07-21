@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.redis_client import get_redis_client
-from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall, AgentUserSettings, CanonicalConversation, PricingQuoteDecision, AgentToolDefinition, AgentToolGroup, AgentProductSource
+from common.models import AgentConversation, AgentConversationMessage, AgentReplyDraft, AgentRun, AgentToolCall, AgentUnansweredReview, AgentUserSettings, CanonicalConversation, PricingQuoteDecision, AgentToolDefinition, AgentToolGroup, AgentProductSource
 from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
@@ -113,6 +113,36 @@ def linked_item_search_grounding(message: str, linked_item: dict[str, Any] | Non
         str(linked_item.get("title") or "").strip(),
         str(linked_item.get("item_id") or "").strip(),
     )))
+
+
+def answer_needs_human_review(status: str, final_reply: str | None) -> bool:
+    """Deterministically route failures and honest deferrals to human learning."""
+    if status not in {"generated", "draft_pending"}:
+        return True
+    text = str(final_reply or "")
+    return any(
+        phrase in text
+        for phrase in (
+            "还拿不准",
+            "还看不到",
+            "还没定",
+            "这里还没有",
+            "没找到",
+            "没找到对应",
+            "没找到能直接对上",
+        )
+    )
+
+
+def unanswered_failure_stage(status: str, error_code: str | None) -> str:
+    code = str(error_code or "")
+    if status == "validation_failed" or "validation" in code:
+        return "reply_validation"
+    if status == "tool_failed" or code.startswith(("product_", "tool_", "source_")):
+        return "tool_grounding"
+    if status == "provider_failed" or code.startswith("provider_"):
+        return "provider"
+    return "answer_deferred"
 
 class AgentConversationLock:
     def __init__(self, cookie_id:str, chat_id:str, item_id:str|None): self.key=f"agent:conversation-lock:{cookie_id}:{chat_id}:{item_id or ''}"; self.token=str(uuid.uuid4()); self.locked=False
@@ -237,7 +267,7 @@ class AgentRuntime:
     def _safe_product_matches(rows: list[Any]) -> list[dict[str, Any]]:
         """Runtime/Debug 共享 Registry 的安全商品 DTO 投影。"""
         safe = []
-        for row in rows[:10]:
+        for row in rows[:8]:
             item = {
                 "product_id": row.product_id, "title": row.title, "brand": row.brand,
                 "model_or_sku": row.model_or_sku, "category_path": row.category_path,
@@ -265,7 +295,7 @@ class AgentRuntime:
         if isinstance(matches, list):
             safe["products"] = [
                 safe_historical_product_projection(row, include_specification=True, include_description=True)
-                for row in matches[:5] if isinstance(row, dict)
+                for row in matches[:8] if isinstance(row, dict)
             ]
         categories = summary.get("categories")
         if isinstance(categories, list):
@@ -801,7 +831,7 @@ class AgentRuntime:
                         + "。其中 item_id 是闲鱼商品标识，不是库存数据源的 Product ID，"
                         "绝不能直接传给 product.get_product_detail。需要库存商品事实时，"
                         "先用安全标题调用 product.search_products，只能使用搜索结果返回的 product_id 查询详情；"
-                        "搜索无结果时直接说明信息需要确认。"
+                        "搜索无结果时用卖家口吻直接说这次没找到能对上的，并请买家补充完整型号。"
                     ),
                 })
             if canonical_history.summary_text:
@@ -826,7 +856,7 @@ class AgentRuntime:
                     "role": "system",
                     "content": (
                         "历史中存在高可信人工承诺。最新明确人工承诺优先于旧自动回复；"
-                        "如当前商品工具事实与该承诺冲突，必须停止自动定论并要求人工复核。"
+                        "如当前商品工具事实与该承诺冲突，不得复述冲突承诺；只用自然口语说明当前能确认的事实。"
                     ),
                 })
             messages.append({"role": "user", "content": content[:2000]})
@@ -841,7 +871,7 @@ class AgentRuntime:
             # The current buyer turn is appended to the Provider message list
             # after history merging, but it is still first-party grounding for
             # names/models the buyer explicitly supplied.  Excluding it made a
-            # conservative reply such as “V98 Pro 暂未查到” fail closed on
+            # conservative reply such as “V98 Pro 这次没找到” fail closed on
             # the buyer's own model text.
             confirmed_user_messages = [
                 x.content for x in merged_history.messages if x.role == "user"
@@ -878,7 +908,7 @@ class AgentRuntime:
                         ],
                         ensure_ascii=False,
                         separators=(",", ":"),
-                    ) + "。实时商品工具事实与硬安全规则优先；冲突时进入人工复核。",
+                    ) + "。实时商品工具事实与硬安全规则优先；冲突时不得照搬旧策略，回复仍必须保持自然卖家口吻。",
                 })
                 await persist_policy_selections(
                     self.session,
@@ -1154,7 +1184,7 @@ class AgentRuntime:
                         "content": (
                             "详情查询参数不是当前会话中商品搜索返回的 Product ID。"
                             "闲鱼 item_id 不能作为库存 Product ID；先按关联商品标题搜索，"
-                            "只可查询搜索结果中的 product_id。若搜索无结果，请直接用自然客服语言说明需要确认。"
+                            "只可查询搜索结果中的 product_id。若搜索无结果，请用卖家口吻说明这次没找到，并只追问一个关键信息。"
                         ),
                     })
                     continue
@@ -1174,7 +1204,7 @@ class AgentRuntime:
                             "role": "system",
                             "content": (
                                 "当前价格问题还没有本轮商品证据。"
-                                "请先调用 product.search_products，query 使用买家提供的完整商品名，limit=3；不要直接报价。"
+                                "请先调用 product.search_products，query 使用买家提供的完整商品名，limit=8；不要直接报价。"
                             ),
                         })
                         continue
@@ -1289,7 +1319,7 @@ class AgentRuntime:
                             products = summary.get("products") if isinstance(summary, dict) else None
                             if not isinstance(products, list):
                                 continue
-                            for product in products[:3]:
+                            for product in products[:8]:
                                 if not isinstance(product, dict):
                                     continue
                                 correction_products.append({
@@ -1300,7 +1330,7 @@ class AgentRuntime:
                         correction_fact_scope = (
                             "本轮允许逐字复述的公开商品事实仅限："
                             + json.dumps(correction_products, ensure_ascii=False, separators=(",", ":"))
-                            + "。列表中没有 specification 就只能说详细规格需要确认；"
+                            + "。列表中没有 specification 就只能说具体规格现在还看不到；"
                             "不得解释 100L、型号或商品名称的含义。"
                             if correction_products
                             else ""
@@ -1655,6 +1685,54 @@ class AgentRuntime:
                     forced_tool_decision = False
             else: run.status="tool_failed";run.error_code="tool_loop_limit_reached"
             if run.status=="running":run.status="tool_failed";run.error_code="tool_loop_limit_reached"
+            if isinstance(self.session, AsyncSession) and answer_needs_human_review(run.status, run.final_reply):
+                review_context = [
+                    {
+                        "role": row.role,
+                        "content": row.content[:1000],
+                        "sent_at": row.sent_at.isoformat(),
+                        "origin": row.origin or row.source,
+                        "external_message_id": row.external_message_id,
+                    }
+                    for row in merged_history.messages[-19:]
+                ]
+                review_context.append({
+                    "role": "user",
+                    "content": content[:4000],
+                    "sent_at": server_received_at.isoformat(),
+                    "origin": "current_buyer_turn",
+                    "external_message_id": source_message_id,
+                })
+                product_evidence = [
+                    self._safe_grounding_summary(item)
+                    for item in grounded_tool_summaries[-8:]
+                    if isinstance(item, dict)
+                ]
+                product_evidence = [item for item in product_evidence if item]
+                run_snapshot = run.context_snapshot_json or {}
+                self.session.add(AgentUnansweredReview(
+                    platform_user_id=config.platform_user_id,
+                    agent_run_id=run.id,
+                    agent_conversation_id=conv.id,
+                    canonical_conversation_id=getattr(conv, "source_canonical_conversation_id", None),
+                    run_source=run.run_source,
+                    source_message_id=source_message_id,
+                    buyer_message=content[:4000],
+                    context_messages_json=review_context,
+                    product_evidence_json=product_evidence,
+                    context_snapshot_json={
+                        "context_hash": run.context_hash,
+                        "history_message_count": history_message_count,
+                        "selected_policy_ids": run_snapshot.get("selected_policy_ids", []),
+                        "selected_policy_versions": run_snapshot.get("selected_policy_versions", []),
+                        "linked_item": run_snapshot.get("linked_item"),
+                        "sales_strategy_version": run.sales_strategy_version,
+                        "safety_policy_version": run.safety_policy_version,
+                    },
+                    failure_code=run.error_code or "answer_deferred",
+                    failure_stage=unanswered_failure_stage(run.status, run.error_code),
+                    status="open",
+                ))
             if run.status not in {"generated", "draft_pending"}:
                 await self._event_writer.emit("run_failed", status="failed", summary={"error": run.error_code or "run_failed"}, error_code=run.error_code)
             completed_at=utc_now(); run.finished_at=completed_at; run.completed_at=completed_at; run.processing_duration_ms=max(0,round((completed_at-processing_started_at).total_seconds()*1000)); run.total_duration_ms=max(0,round((completed_at-server_received_at).total_seconds()*1000)); await self.session.flush()

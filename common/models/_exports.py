@@ -74,6 +74,7 @@ from common.models.agent_runtime import AgentConversation, AgentConversationMess
 from common.models.pricing import PricingPolicySettings, PricingProductOverride, PricingQuoteDecision
 from common.models.agent_debug_fixture import AgentDebugFixture
 from common.models.conversation_sync import (
+    AgentUnansweredReview,
     AgentRunPolicySelection,
     CanonicalConversation,
     CanonicalConversationMessage,
@@ -164,5 +165,5 @@ __all__ = [
     "PricingPolicySettings", "PricingProductOverride", "PricingQuoteDecision", "AgentDebugFixture",
     "CanonicalConversation", "CanonicalConversationMessage", "ConversationSyncCursor",
     "ConversationSyncRun", "ConversationMessageProvenance", "ConversationSummary",
-    "ReplyPolicyCandidate", "ReviewedReplyPolicy", "AgentRunPolicySelection", "ReplyPolicyAuditEvent",
+    "ReplyPolicyCandidate", "ReviewedReplyPolicy", "AgentRunPolicySelection", "ReplyPolicyAuditEvent", "AgentUnansweredReview",
 ]

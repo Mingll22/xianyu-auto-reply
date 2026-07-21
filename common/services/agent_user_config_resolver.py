@@ -229,7 +229,7 @@ class AgentUserConfigResolver:
             "product_url": settings.product_intelligence_base_url,
             "product_timeout": int(settings.product_timeout_seconds),
             "retry": settings.product_retry_policy,
-            "max_grounded_products": min(max(int(settings.max_grounded_products), 1), 5),
+            "max_grounded_products": min(max(int(settings.max_grounded_products), 1), 8),
             "allowed_tools": list(settings.allowed_tools_json or []),
             "max_tool_rounds": min(max(int(settings.max_tool_rounds), 0), 3),
             "request_timeout_seconds": min(max(int(settings.request_timeout_seconds), 5), 120),

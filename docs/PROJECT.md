@@ -14,7 +14,8 @@
 - 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
 - `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
-- `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，并将本次卖家回复前、上一条卖家消息后的最多 5 条连续买家咨询合并为同一学习上下文；没有买家上下文的卖家消息不进入样本。Extractor 返回的证据 ID 必须属于本次 owner-scoped 样本，候选以忽略标点、空白、大小写和 scope 展示差异的稳定键去重，并兼容迁移旧键；重复候选合并真实证据 ID、支持数和置信度。候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。
+- `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，并将本次卖家回复前、上一条卖家消息后的最多 5 条连续买家咨询合并为同一学习上下文；没有买家上下文的卖家消息不进入样本。Extractor 返回的证据 ID 必须属于本次 owner-scoped 样本，候选以忽略标点、空白、大小写和 scope 展示差异的稳定键去重；重复候选合并真实证据 ID、支持数和置信度。候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。v6 不兼容旧回复策略内容，迁移直接清空旧候选与正式策略并保留 canonical 人工会话重新提炼。
+- `xy_agent_unanswered_reviews` 是回答盲区事实表：保存买家原始消息、有限历史上下文、最多 8 条安全商品证据、Run/会话关联和失败阶段；不保存完整 Prompt、reasoning、raw response、凭据、成本或库存数量。人工填写答案必须进入候选审核流程，不能直接注入 Runtime。
 - IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照，但视觉动作完成仍不代表上游风控解除。
 - Agent 管理前端使用统一的全宽 `AgentPageShell`，专项验收亮色主题；页面标题下不放默认说明小字，长期说明使用可聚焦 Help Tooltip。操作成功、失败和暂态刷新提示统一进入页面顶部的悬浮横幅并自动关闭，不占用内容布局；需要持续阅读的业务状态和审计证据仍显式展示。Debug 工作台为 Session、Chat Workspace、Execution Trace 三栏桌面布局，状态与轨迹恢复以服务端数据库为事实来源。Run 绑定到中间对话轮次，左栏不再承载独立 Run 列表。
 - Debug 三栏支持独立滚动、栏位折叠、受限拖动和键盘调整；localStorage 只保存栏宽/折叠等 UI 偏好，不保存 Session、Run 或运行事实。Timeline 不再提供搜索或分类筛选。
@@ -32,7 +33,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 4. 已实现能力
 
-- Product Tool Registry `v1` 为三个稳定工具提供输入/输出 Schema、用户配置要求、超时/上限、错误码和安全字段分类。
+- Product Tool Registry 的 `product.search_products v2` 默认且最多返回 8 个安全候选进入模型上下文；无法精确定位时买家可见列表最多 4 个商品，每个商品独占一个全角分号片段，其他说明另起片段。`pricing.propose_quote v2` 是唯一公开报价入口，只按当前销售策略产生价格；库存只输出有货/无货状态。
 - Product Source Manager 允许当前用户创建、测试、启动和停用 HTTP 商品源；全部已启用源均可被 Agent 访问，不再要求“设为当前”。输入/输出映射按导入接口的原始 Schema 路径、类型和核心能力最低要求由服务端复验，不再依赖消费者侧固定字段表，认证只使用部署拥有的 opaque credential reference。
 - 工具定义详情将原始请求和响应 Schema、字段说明与受限映射合并为可折叠树；非叶子结构使用淡绿色，叶子行保持白色。字段树左列统一为“接口原始字段”，右列统一为“平台工具字段”，输入数据流使用向左箭头、输出数据流使用向右箭头。必填标记和类型收入字段名一列，映射开关与目标名合并为一列，不再维护独立的默认值、示例或“安全格式化”配置。owner-scoped 工具调试使用服务端下发的 `debug_input_schema_json` 按字段生成表单，执行前校验必填并完成类型转换；稳定 `product.*` 使用 `ProductToolRegistry` 对当前数据源已映射输入的投影 Schema，额外 `openapi.*` 使用与 Runtime 相同的受限映射 Schema，不再手填 JSON。“取消 / 保存工具定义”与四个详情标签保持同一行右对齐；保存成功后用服务端返回定义原位刷新，抽屉、当前标签和内容滚动位置均保持不变。
 - Product Source Manager 支持受控 `openapi.json` 导入：仅解析 GET 元数据，管理员可为每个数据源选择不同数量的只读工具，并必须从已选工具中分别映射获取类别、搜索商品、商品详情三个互不重复的核心能力。三个核心能力保持稳定 `product.*` ID，其余已选接口保存为受管理的 `openapi.*` 工具；服务端不保存原始文档、凭据或任意代码。
@@ -54,7 +55,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - `common/services/product_source_router.py` 的受保护价格映射只允许 `recprice`、`costprice`、`dprecprice`、`preprice`；`preprice` 可经格式化后进入当前 owner 的管理员商品目录，其余实际值只进入 `PricingPolicyEngine` 的短生命周期私有计算路径。Provider context、Tool Call、Execution Event、Prompt 和 Debug 投影均不含内部价格。
 - `common/agent/pricing.py` 是 `cost_markup_v1`、硬底价、阶段报价、Quote 状态与 `QuoteBoundOutputValidator` 的唯一服务端决策入口；公开 Quote DTO 仅包含 opaque `quote_id`、公开金额、decision、过期时间和公开 reason code。批发单价先按本次购买数量汇总成本，再计算阶段利润与单次运费；多个有效正成本候选使用 `max_positive`，旧 gross-margin 配置必须显式升级且默认不启用。
 - 价格型 Draft 保存 Quote/policy/source snapshot，生成、编辑和确认发送前复用同一确定性 Quote Guard；编辑不一致时允许保存但标记 `invalid`，确认被拒绝。
-- Draft 确认发送与显式启用的自动发送使用同一持久化尝试记录、版本化 idempotency family 和三态结果（已确认成功、已确认失败、未知）；全角分号回复按顺序拆为最多三条发送，发生部分成功时进入未知状态。未知发送禁止普通重试，只能由管理员完成审计式确认。development/test 的在线聊天 fixture 按 platform user 隔离并走本地 mock adapter，production 硬拒绝该 fixture 路径。
+- Draft 确认发送与显式启用的自动发送使用同一持久化尝试记录、版本化 idempotency family 和三态结果（已确认成功、已确认失败、未知）；全角分号回复按顺序拆为最多五条发送，发生部分成功时进入未知状态。未知发送禁止普通重试，只能由管理员完成审计式确认。development/test 的在线聊天 fixture 按 platform user 隔离并走本地 mock adapter，production 硬拒绝该 fixture 路径。
 - Runtime、Debug 投影共享安全摘要契约；历史持久化记录按白名单降级。
 - `AgentExecutionTraceProjector` 先按稳定 `span_id` 合并一次操作的 started/completed/failed，再按确定性 legacy fallback 投影历史 Event；若终态失败 Run 只有未闭合的 started Event，读取投影必须保留原始序列并明确标记为由 Run 失败事实补全的失败终态，禁止继续显示为“运行中”。`operation_index` 区分同类多次操作，原始 `sequence` 只表示审计顺序，`attempt` 只表示重试，连续 Step 才是用户流程。稳定主阶段为收到咨询请求、运行环境加载、上下文封装、模型调用、工具调用、回复安全校验、最终回答就绪，业务含义只作副标题；失败只附着实际失败 Step，不单列失败根因组。步骤详情优先展示安全输出与失败证据，再展示完整输入装配链；可恢复候选必须置顶，不可恢复正文必须明确说明未持久化，禁止用 Prompt、日志或推测内容替代。运行环境和模型输入额外保存 `BASE / CUSTOM / POLICY / SALES` 四层安全编排投影：`BASE` 只保存版本/hash，其他层仅保存管理员本就可见的安全内容；完整系统 Prompt、reasoning 和原始响应仍禁止持久化。上下文步骤可回看本 Run 实际封装的安全消息窗口及来源；新 Event 直接使用消息安全白名单正文，旧 Event 仅可在读取时通过同 owner/session 的 `role + content_hash` 精确匹配历史消息恢复正文，不改写不可变 Event，无法匹配时必须显式显示正文不可恢复。工具步骤分开呈现服务端批准的输入与可 grounding 的安全输出。
 - 同一 Provider Response 中并行执行的工具调用保存一个 parent operation 与多个 child calls，Timeline 合并为一个工具调用 Step，并保留每个子调用的 stable tool name、tool call ID、安全输入/输出、状态和耗时；顺序调用保持独立 Step。
@@ -65,9 +66,9 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；主搜索只在提交或回车后请求，输入过程不逐字调用商品源。分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
 - 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
-- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v5` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或需要确认，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。完整契约见 `docs/agent-safety-policy-v5.md`。
-- 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～3 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
-- 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多三条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
+- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v6` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或口语化说明拿不准，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。完整契约见 `docs/agent-safety-policy-v6.md`。
+- 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～5 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
+- 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多五条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
 - Canonical Conversation Store 使用 `(platform_user_id, account_id, platform_conversation_id, remote_identity_key)` 幂等保存远端消息；有平台消息 ID 时直接作为身份，没有稳定 ID 时使用发送方、类型、毫秒时间和规范化内容 hash 的低置信 fallback。卖家远端历史没有本地证据时保持 `imported_unknown/external_unknown/probable_human`，不会进入人工策略样本。
 - ContextBuilder 只从 Canonical Message 加载摘要边界后的最近消息和至多三条相关历史，受消息数与 Token 预算双重限制；撤回消息和未发送 Draft 不进入上下文，已实际发送的 AI 消息保留来源进入上下文。ContextEnvelope 记录摘要边界、消息 ID、来源计数和所选策略版本，不保存完整 Prompt。
@@ -83,9 +84,9 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 6. 关键工程约束
 
-### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v4 取代）
+### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v6 取代）
 
-以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v5.md`。
+以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v6.md`。
 
 本节是对当前代码和开发数据库审计事件的只读快照。注册表定义位于 `common/agent/policies.py`，最终候选回复由 `common/agent/output_policy.py::validate_final_chat_reply()` 校验，Runtime 将稳定校验码映射回规则 code 并写入不可变的 `xy_agent_execution_events`。注册表共有 15 条规则，其中前 6 条为系统硬规则：不可关闭；其余规则可按 owner 配置启用、严重度和允许的阈值。`severity` 只影响规则投影/展示，当前 fail-closed 判定不按严重度放宽。
 

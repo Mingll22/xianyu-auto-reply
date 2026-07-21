@@ -24,6 +24,8 @@ from common.services.reply_policy_mining import (
     substantial_human_edit,
 )
 from common.services.reply_policy_mining import ReplyPolicyError
+from common.agent.runtime import answer_needs_human_review, unanswered_failure_stage
+from common.models import AgentUnansweredReview
 
 
 def message(**overrides) -> RemoteMessage:
@@ -146,5 +148,24 @@ def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     assert "/api/v1/admin/agent/conversation-sync/messages/sync" in paths
     assert "/api/v1/admin/agent/reply-policies/candidates/{candidate_id}/approve" in paths
     assert "/api/v1/admin/agent/reply-policies/policies/{policy_id}/revise" in paths
+    assert "/api/v1/admin/agent/reply-policies/unanswered" in paths
+    assert "/api/v1/admin/agent/reply-policies/unanswered/{review_id}" in paths
+    assert "/api/v1/admin/agent/reply-policies/unanswered/{review_id}/candidate" in paths
+    assert "/api/v1/admin/agent/reply-policies/unanswered/{review_id}/dismiss" in paths
     relevant = "\n".join(path for path in paths if "conversation-sync" in path or "reply-policies" in path)
     assert "/send" not in relevant
+
+
+def test_unanswered_queue_routes_failures_and_natural_deferrals_without_sensitive_columns():
+    assert answer_needs_human_review("provider_failed", None)
+    assert answer_needs_human_review("generated", "这次没找到能对上的，你把完整型号发我看看")
+    assert answer_needs_human_review("generated", "详细规格这里还没有，你把想看的型号发我")
+    assert not answer_needs_human_review("generated", "这款现在有货，你要哪个颜色？")
+    assert unanswered_failure_stage("validation_failed", "output_validation_failed") == "reply_validation"
+    assert unanswered_failure_stage("tool_failed", "product_source_timeout") == "tool_grounding"
+    assert unanswered_failure_stage("provider_failed", "provider_timeout") == "provider"
+    assert unanswered_failure_stage("generated", None) == "answer_deferred"
+
+    columns = set(AgentUnansweredReview.__table__.columns.keys())
+    assert {"buyer_message", "context_messages_json", "product_evidence_json", "context_snapshot_json"} <= columns
+    assert not columns.intersection({"system_prompt", "reasoning_content", "raw_response", "credentials", "cost_price"})

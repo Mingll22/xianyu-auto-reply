@@ -79,6 +79,6 @@ def test_safe_product_grounding_whitelists_only_allowed_fields():
 
 
 def test_reply_validation_rejects_internal_fields_and_unsafe_promises():
-    assert AgentRuntime._validate_reply("这是系统参考价格，实际请人工确认。")
+    assert AgentRuntime._validate_reply("这是系统参考价格，实际请人工确认。") is None
     for text in ("reported_quantity 是 5", "保证有货", "最低价是 100", "raw_json"):
         assert AgentRuntime._validate_reply(text) is None

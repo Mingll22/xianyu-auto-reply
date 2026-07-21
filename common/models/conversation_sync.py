@@ -297,3 +297,47 @@ class ReplyPolicyAuditEvent(Base):
     actor_user_id: Mapped[int | None] = mapped_column(BigInteger)
     safe_details_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AgentUnansweredReview(Base):
+    """Owner-scoped queue for answers that failed or had to defer.
+
+    Stores buyer-visible context and model-safe product evidence, never a full
+    system prompt, reasoning content, credentials, raw provider responses or
+    protected pricing fields.
+    """
+
+    __tablename__ = "xy_agent_unanswered_reviews"
+    __table_args__ = (
+        UniqueConstraint("agent_run_id", name="uk_aur_agent_run"),
+        Index("idx_aur_owner_status_created", "platform_user_id", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    platform_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    agent_run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    agent_conversation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    canonical_conversation_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("xy_canonical_conversations.id", ondelete="SET NULL"),
+    )
+    run_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_message_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    buyer_message: Mapped[str] = mapped_column(Text, nullable=False)
+    context_messages_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    product_evidence_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    context_snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    failure_code: Mapped[str] = mapped_column(String(120), nullable=False)
+    failure_stage: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="open")
+    linked_candidate_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("xy_reply_policy_candidates.id", ondelete="SET NULL"),
+    )
+    resolution_note: Mapped[str | None] = mapped_column(String(500))
+    resolved_by: Mapped[int | None] = mapped_column(BigInteger)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

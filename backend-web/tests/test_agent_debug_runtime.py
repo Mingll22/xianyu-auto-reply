@@ -258,8 +258,8 @@ async def test_transient_provider_failure_records_retry_phase(monkeypatch):
     runtime = AgentRuntime(session)
     calls = [
         ({}, {}, None, "PROVIDER_REQUEST_FAILED", utc_now(), 1),
-        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
-        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def conversation(*_args):
@@ -288,7 +288,7 @@ async def test_output_correction_phase_is_persisted(monkeypatch):
     runtime = AgentRuntime(session)
     calls = [
         ({"content": "保证有货，最低价给你。"}, {}, 200, None, utc_now(), 1),
-        ({"content": "目前暂未查到对应记录，方便补充商品型号或图片吗？"}, {}, 200, None, utc_now(), 1),
+        ({"content": "这次没找到对应的，你把完整型号或图片发我看看？"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def conversation(*_args):
@@ -383,7 +383,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     runtime = AgentRuntime(session)
     provider_responses = [
         ({"tool_calls": [{"id": "a", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1),
-        ({"content": "系统参考价请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
+        ({"content": "Wilson 这款我现在只查到商品名。"}, {}, 200, None, utc_now(), 1),
     ]
     tool_calls = 0
 
@@ -432,7 +432,7 @@ async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(m
     async def grounding(_conversation_id): return [prior_summary], {"verified-clash-v3"}
     async def provider(_settings, _credential, messages, **_kwargs):
         provider_messages.extend(messages)
-        return {"content": "Wilson Clash V3 的具体情况请以人工确认为准。"}, {}, 200, None, utc_now(), 1
+        return {"content": "Wilson Clash V3 这款我现在只查到商品名。"}, {}, 200, None, utc_now(), 1
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
     monkeypatch.setattr(runtime_module, "resolve_active_agent_credential", resolve)
@@ -458,7 +458,7 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_tools_enabled = []
-    replies = ["我保证有货。", "系统记录数量请以人工确认为准。"]
+    replies = ["我保证有货。", "这款现在有没有货我还拿不准。"]
 
     async def get_settings(_self): return settings
     async def resolve(_session, _settings): return credential, None
@@ -476,7 +476,7 @@ async def test_unsafe_final_candidate_gets_one_tool_free_correction_attempt(monk
     result = await runtime.generate(cookie_id="debug:1", chat_id="123e4567-e89b-12d3-a456-426614174000", buyer_id=None, item_id="", source_message_id="debug:unsafe", content="有货吗", force=True, debug=True)
 
     assert result.status == "generated"
-    assert result.reply_text == "系统记录数量请以人工确认为准。"
+    assert result.reply_text == "这款现在有没有货我还拿不准。"
     assert result.provider_call_count == 2
     assert provider_tools_enabled == [False, False]
 
@@ -567,7 +567,7 @@ async def test_failed_fallback_validation_persists_a_terminal_event(monkeypatch)
         "output_validation_failed",
     ]
     assert fallback_events[-1].safe_summary_json["validation_code"] == "CHAT_REPLY_TOO_LONG"
-    assert fallback_events[-1].safe_summary_json["candidate_answer"] == "价格需要进一步确认；库存情况也需要人工确认；请告诉我具体想看的款式。"
+    assert fallback_events[-1].safe_summary_json["candidate_answer"] == "这个价格我现在还拿不准；这款现在有没有货我还拿不准；你把具体款式发我看看"
     assert fallback_events[-1].safe_summary_json["failure_evidence"] == "候选回复总长度"
 
 
@@ -664,7 +664,7 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
     runtime = AgentRuntime(session)
     provider_responses = [
         ({"tool_calls": [{"id": "detail-1", "function": {"name": "product.get_product_detail", "arguments": '{"product_id":"clash-v3"}'}}]}, {}, 200, None, utc_now(), 1),
-        ({"content": "Wilson Clash V3 的具体情况请以人工确认为准。"}, {}, 200, None, utc_now(), 1),
+        ({"content": "Wilson Clash V3 这款我现在只查到商品名。"}, {}, 200, None, utc_now(), 1),
     ]
 
     async def get_settings(_self): return settings
@@ -686,5 +686,5 @@ async def test_historical_grounded_product_id_can_be_reused_in_follow_up_run(mon
     result = await runtime.generate(cookie_id="debug:1", chat_id="chat", buyer_id=None, item_id="item-1", source_message_id="debug:follow-up", content="V3 呢", force=True, debug=True)
 
     assert result.status == "generated"
-    assert result.reply_text == "Wilson Clash V3 的具体情况请以人工确认为准。"
+    assert result.reply_text == "Wilson Clash V3 这款我现在只查到商品名。"
     assert result.tool_call_count == 1

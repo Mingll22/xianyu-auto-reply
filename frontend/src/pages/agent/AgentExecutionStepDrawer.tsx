@@ -248,7 +248,7 @@ function toolMessageSummary(value: Record<string, unknown>) {
   const items = Array.isArray(value.items) ? value.items.filter((item) => item && typeof item === "object") as Array<Record<string, unknown>> : [];
   const item = value.item && typeof value.item === "object" && !Array.isArray(value.item) ? value.item as Record<string, unknown> : null;
   const products = item ? [item] : items;
-  const titles = products.map((product) => String(product.title || product.display_name || product.product_id || "商品")).slice(0, 3);
+  const titles = products.map((product) => String(product.title || product.display_name || product.product_id || "商品")).slice(0, 4);
   return {
     title: products.length ? `工具返回 ${products.length} 条商品事实` : "工具未返回匹配商品",
     titles,

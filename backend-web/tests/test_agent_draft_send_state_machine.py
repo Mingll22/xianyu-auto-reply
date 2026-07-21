@@ -85,13 +85,13 @@ async def test_real_adapter_sends_fullwidth_semicolon_segments_in_order(monkeypa
         fixture_namespace=None,
         account_id="real-account",
         buyer_id_ref="real-buyer",
-        final_text="第一句；第二句；第三句；第四句不会发送",
+        final_text="第一句；第二句；第三句；第四句；第五句；第六句不会发送",
     ))
 
-    assert [row[2] for row in sent] == ["第一句", "第二句", "第三句"]
+    assert [row[2] for row in sent] == ["第一句", "第二句", "第三句", "第四句", "第五句"]
     assert all(row[3] == {"wait_result": True} for row in sent)
     assert result.certainty is SendCertainty.CONFIRMED_SUCCESS
-    assert result.external_message_id == "m-1,m-2,m-3"
+    assert result.external_message_id == "m-1,m-2,m-3,m-4,m-5"
 
 
 @pytest.mark.asyncio

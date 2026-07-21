@@ -1358,7 +1358,7 @@ class DatabaseInitializer:
                 model VARCHAR(120) NOT NULL DEFAULT 'deepseek-v4-flash', temperature DOUBLE NOT NULL DEFAULT 0.7, max_tokens INT NOT NULL DEFAULT 1024, business_prompt TEXT NOT NULL,
                 prompt_version INT NOT NULL DEFAULT 1, product_intelligence_enabled TINYINT(1) NOT NULL DEFAULT 0,
                 product_intelligence_base_url VARCHAR(512) NOT NULL DEFAULT '', product_timeout_seconds INT NOT NULL DEFAULT 8,
-                product_retry_policy VARCHAR(32) NOT NULL DEFAULT 'transient_once', max_grounded_products INT NOT NULL DEFAULT 3,
+                product_retry_policy VARCHAR(32) NOT NULL DEFAULT 'transient_once', max_grounded_products INT NOT NULL DEFAULT 8,
                 product_last_test_status VARCHAR(32) DEFAULT NULL, product_last_test_at DATETIME DEFAULT NULL,
                 product_last_test_latency_ms INT DEFAULT NULL, product_last_test_error_code VARCHAR(120) DEFAULT NULL,
                 allowed_tools_json JSON NOT NULL, max_tool_rounds INT NOT NULL DEFAULT 3, request_timeout_seconds INT NOT NULL DEFAULT 30, active_credential_id BIGINT NULL, settings_version INT NOT NULL DEFAULT 1,

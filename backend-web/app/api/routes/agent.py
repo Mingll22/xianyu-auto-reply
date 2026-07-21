@@ -942,7 +942,7 @@ async def test_product_source(source_id: int, payload: ProductSourceTestRequest,
             rows = await router.category_tree(); result_count = len(rows); sample = [{"category_id": row.type_id or row.id, "name": row.name, "path": row.path, "parent_id": row.parent_id, "level": row.level} for row in rows[:3]]
         elif payload.capability == "search":
             from common.schemas.product_intelligence import ProductSearchInput
-            rows, _ = await router.search_page(ProductSearchInput(query=payload.query, limit=3)); result_count = len(rows); sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at} for row in rows]
+            rows, _ = await router.search_page(ProductSearchInput(query=payload.query, limit=8)); result_count = len(rows); sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at} for row in rows]
         elif payload.capability == "detail":
             row = await router.product(payload.product_id); result_count = 1; sample = [{"product_id": row.product_id, "title": row.title, "brand": row.brand, "model_or_sku": row.model_or_sku, "category_path": row.category_path, "specification": row.specification, "image_available": row.image_available, "availability_state": row.availability_state, "updated_at": row.updated_at}]
         else:

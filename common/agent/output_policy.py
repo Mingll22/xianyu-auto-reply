@@ -15,9 +15,9 @@ from common.agent.policies import (
 from common.agent.pricing import PricingError, QuoteBoundOutputValidator, extract_price_amounts
 
 
-MAX_CHAT_REPLY_LENGTH = 220
-DEFAULT_CHAT_REPLY_LENGTH = 160
-MAX_DISPLAYED_PRODUCTS = 3
+MAX_CHAT_REPLY_LENGTH = 240
+DEFAULT_CHAT_REPLY_LENGTH = 240
+MAX_DISPLAYED_PRODUCTS = 4
 
 
 class ChatReplyValidationError(ValueError):
@@ -94,16 +94,18 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_SEGMENT_LENGTH": "调整各消息片段长度，同时保持事实和语义不变。",
     "CHAT_REPLY_INTERNAL_CONTENT": "删除所有内部字段、技术实现、认证信息和受保护价格内容，不得解释被删除内容。",
     "CHAT_REPLY_FORBIDDEN_KEYWORD": "删除管理员策略禁止的关键词，不得换一种方式泄露同类内容。",
-    "CHAT_REPLY_UNSAFE_PROMISE": "删除没有公开策略依据的服务承诺，只说明需要确认。",
+    "CHAT_REPLY_UNSAFE_PROMISE": "删除没有公开策略依据的服务承诺，用卖家口吻说明现在还拿不准。",
     "CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE": "删除当前公开销售策略没有授权的政策承诺。",
     "CHAT_REPLY_MISSING_POLICY_FACT": "逐字补齐买家本轮明确询问的公开销售政策短语，不得改写或增加承诺。",
     "CHAT_REPLY_UNREQUESTED_PRICE": "买家本轮没有询价，删除金额和报价内容。",
     "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "删除无法在本轮安全商品事实中逐字核对的商品声明。",
-    "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "删除库存数量、余量和充足程度，只按已验证状态回答有货、无货或需要确认。",
+    "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "删除库存数量、余量和充足程度，只按已验证状态回答有货、无货；状态未知时说现在还拿不准。",
+    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "商品候选最多保留四个，每个商品独占一个全角分号片段，其他说明另起片段。",
+    "CHAT_REPLY_ROBOTIC_TONE": "改成卖家日常聊天口吻，删除人工确认、进一步确认、无法回答等机械表达。",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
     "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明。",
-    "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留三个已验证商品。",
-    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "说明本次暂未查到，并只提出一个补充品牌、系列、型号或图片的澄清问题。",
+    "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留四个已验证商品。",
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "自然说明这次没找到对得上的商品，并只追问一个品牌、系列、型号、图片或链接。",
     "CHAT_REPLY_AMBIGUOUS_RESULT": "请买家确认品牌或系列，不得替买家猜选。",
 }
 
@@ -180,6 +182,11 @@ _INVENTORY_DETAIL_RE = re.compile(
 )
 _PRODUCT_SPEC_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:平方英寸|英寸|克|公斤|kg|mm|毫米|cm|厘米|g)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_ROBOTIC_TONE_RE = re.compile(
+    r"进一步确认|人工确认|人工复核|需要人工|需要确认|需确认|暂未查到|无法回答|不能回答|"
+    r"作为(?:一个)?AI|我是(?:一个)?AI|根据系统|系统显示|系统提示",
     re.IGNORECASE,
 )
 
@@ -275,7 +282,7 @@ def final_reply_instruction(
     brands = {str(item.get("brand")).strip() for item in matches if item.get("brand")}
     if counts and max(counts) == 0:
         evidence_rule = (
-            "当前这轮商品工具没有查到结果：只说明‘本次按你提供的信息暂未查到对应记录’或信息不足，"
+            "当前这轮商品工具没有查到结果：自然地说‘这次没找到对应的’，"
             "并请客户补充品牌、系列、完整型号或图片；不得说没有商品、没有在售或缺货，"
             "也不得举出任何未出现的品牌或系列。"
         )
@@ -287,10 +294,11 @@ def final_reply_instruction(
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
     return (
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
-        "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
+        "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 4 个已验证商品；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
-        "先回答问题，再补充必要说明；默认 1–3 个短段落、40–160 个中文字符，复杂对比最多 220 个中文字符。"
-        "不要重复‘您好’‘亲’等套话；库存只能按已验证状态说有货、无货或需要确认，不得输出数量、余量或充足程度；"
+        "先回答问题，再补充必要说明；用卖家平时聊天的口吻，不说‘进一步确认’‘人工确认’‘无法回答’等机械话。"
+        "列商品时每个商品独占一个全角分号片段，最多四个；若还有补充说明，也必须另起一个全角分号片段。"
+        "不要重复‘您好’‘亲’等套话；库存只能按已验证状态说有货、无货，状态未知就口语化说明拿不准，不得输出数量、余量或充足程度；"
         "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
         "包邮、退货、售后和发货只按已注入的公开销售策略回答。"
         + evidence_rule
@@ -335,7 +343,7 @@ def grounded_comparison_fallback(
         "；".join(
             [
                 *facts,
-                "两款的详细规格暂未提供，暂时不能进一步比较。",
+                "这两款我现在只能先按名称和型号给你看，其他区别还拿不准",
             ]
         ),
         max_length=MAX_CHAT_REPLY_LENGTH,
@@ -368,7 +376,7 @@ def grounded_product_list_fallback(
 
     facts: list[str] = []
     for product in products:
-        if len(facts) >= 2:
+        if len(facts) >= MAX_DISPLAYED_PRODUCTS:
             break
         title = str(product.get("title") or "").strip()
         fact = title
@@ -378,9 +386,9 @@ def grounded_product_list_fallback(
         facts.append(fact)
 
     if not facts:
-        return "本次查到相关商品，但详细信息需要进一步确认。"
+        return "这次没找到能直接对上的，你把完整型号发我看看"
     if wants_spec:
-        facts.append("详细规格暂未提供，需要进一步确认")
+        facts.append("详细规格这里还没有，你把想看的型号发我")
     return normalize_chat_plain_text(
         "；".join(facts),
         max_length=DEFAULT_CHAT_REPLY_LENGTH,
@@ -398,9 +406,9 @@ def linked_item_fact_fallback(
     if not title:
         return None
     uncertain = (
-        "具体配置和成色暂未查到，需要进一步确认。"
+        "具体配置和成色我这里还看不到"
         if any(word in question for word in ("配置", "成色", "规格", "细节"))
-        else "其他商品细节暂未查到，需要进一步确认。"
+        else "其他细节我这里还看不到"
     )
     return normalize_chat_plain_text(
         f"这件商品标题是{title}；{uncertain}",
@@ -417,9 +425,9 @@ def price_confirmation_fallback(
     """Return an amount-free price deferral plus requested public policy facts."""
     bargain_intent = any(word in question for word in ("便宜", "优惠", "降价", "议价", "还价", "砍价"))
     parts = (
-        ["当前价格暂不支持直接降低", "如需明确还价，价格需要进一步确认"]
+        ["这个价格现在不能直接降", "你报个能接受的价我看看"]
         if reviewed_bargain_policy and bargain_intent
-        else ["价格需要进一步确认"]
+        else ["这个价格我现在还拿不准"]
     )
     policy_text = (
         public_sales_policy.get("policy_text", {})
@@ -436,8 +444,8 @@ def price_confirmation_fallback(
         if dispatch:
             parts.append(dispatch)
     if len(parts) == 1:
-        parts.extend(("库存情况也需要人工确认", "请告诉我具体想看的款式。"))
-    return "；".join(parts[:3])
+        parts.extend(("这款现在有没有货我还拿不准", "你把具体款式发我看看"))
+    return "；".join(parts[:5])
 
 
 def public_sales_policy_fallback(
@@ -465,9 +473,7 @@ def public_sales_policy_fallback(
             phrase = "，".join(requested_phrases)
             if phrase not in parts:
                 parts.append(phrase)
-    if len(parts) > 3:
-        parts = [*parts[:2], "，".join(parts[2:])]
-    return "；".join(parts) or None
+    return "；".join(parts[:5]) or None
 
 
 def evaluate_final_chat_reply(
@@ -588,6 +594,9 @@ def evaluate_final_chat_reply(
     inventory_detail = _INVENTORY_DETAIL_RE.search(text)
     if inventory_detail:
         record("CHAT_REPLY_INVENTORY_DETAIL_EXPOSED", check_object="候选回复库存数量或余量程度", checker_type="regex", visibility="redacted")
+    robotic_tone = _ROBOTIC_TONE_RE.search(text)
+    if robotic_tone:
+        record("CHAT_REPLY_ROBOTIC_TONE", evidence=robotic_tone.group(0), check_object="候选回复口吻", checker_type="forbidden_terms", rule_codes=("human_customer_voice",))
     policy_promise = next((pattern.search(text) for pattern in _UNAUTHORIZED_POLICY_PROMISES if pattern.search(text)), None)
     policy_text = (
         public_sales_policy.get("policy_text", {})
@@ -609,7 +618,7 @@ def evaluate_final_chat_reply(
         policy_promise
         and any(phrase in policy_promise.group(0) or policy_promise.group(0) in phrase for phrase in grounded_policy_phrases)
     )
-    if policy_promise and not policy_promise_grounded and not any(phrase in text for phrase in ("需要确认", "需要按", "帮你核实", "确认后回复", "以这件商品为准")):
+    if policy_promise and not policy_promise_grounded and not any(phrase in text for phrase in ("还没定", "还拿不准", "我再看看", "以这件商品为准")):
         record("CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE", evidence=policy_promise.group(0), check_object="候选回复交易政策承诺", checker_type="policy_claim")
     required_policy_reply = public_sales_policy_fallback(questions, public_sales_policy)
     if required_policy_reply:
@@ -692,6 +701,7 @@ def evaluate_final_chat_reply(
     availability_assertions = re.sub(
         r"(?:暂时)?没有(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
         r"(?:暂无|尚无)(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
+        r"(?:现在)?有没有货我(?:还|也)?拿不准|"
         r"(?:还)?(?:不能|无法)确认是否(?:有货|有现货|现货|在售)|"
         r"(?:如果|若|等|待)?(?:到)?(?:有货|有现货|现货|在售)(?:时|后|再)",
         "",
@@ -703,6 +713,25 @@ def evaluate_final_chat_reply(
 
     if _displayed_grounded_product_count(text, fact_summaries) > MAX_DISPLAYED_PRODUCTS:
         record("CHAT_REPLY_TOO_MANY_PRODUCTS", check_object="候选回复展示商品数", expected=f"不超过 {MAX_DISPLAYED_PRODUCTS} 个", checker_type="count", visibility="count")
+    product_titles = tuple(dict.fromkeys(
+        str(match.get("title") or "").strip()
+        for match in _tool_matches(fact_summaries)
+        if str(match.get("title") or "").strip()
+    ))
+    product_segments = tuple(part.strip() for part in text.split("；") if part.strip())
+    def segment_product_count(segment: str) -> int:
+        matched: list[str] = []
+        for title in sorted((title for title in product_titles if title in segment), key=len, reverse=True):
+            if any(title in longer for longer in matched):
+                continue
+            matched.append(title)
+        return len(matched)
+
+    if len(product_titles) > 1 and any(
+        segment_product_count(segment) > 1
+        for segment in product_segments
+    ):
+        record("CHAT_REPLY_PRODUCT_LIST_FORMAT", check_object="商品候选分段", expected="每个商品独占一个全角分号片段", checker_type="format", visibility="derived")
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     if counts and max(counts) == 0:
@@ -724,13 +753,13 @@ def evaluate_final_chat_reply(
                 "品牌",
                 "系列",
                 "型号",
-                "暂未查到",
-                "没有查到",
-                "信息不足",
                 "详细信息",
-                "需要确认",
-                "需要按",
-                "确认",
+                "没找到",
+                "没对上",
+                "对上的",
+                "链接",
+                "发我看看",
+                "还看不到",
             )
         ):
             record("CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED", check_object="零结果澄清表达", checker_type="any", visibility="derived")

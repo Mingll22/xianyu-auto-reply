@@ -161,14 +161,15 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert SAFETY_REGISTRY_VERSION == "agent-safety-v5"
-    assert len([rule for rule in rules if rule["hard_rule"]]) == 7
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v6"
+    assert len([rule for rule in rules if rule["hard_rule"]]) == 8
     assert {rule["code"] for rule in rules} >= {
         "grounded_product_claims",
         "quote_bound_prices",
         "plain_text_reply",
         "single_clarifying_question",
         "technical_identity_forbidden",
+        "human_customer_voice",
     }
     assert next(rule for rule in rules if rule["code"] == "technical_identity_forbidden")["hard_rule"] is True
     tampered = [dict(rule) for rule in rules]
@@ -263,9 +264,9 @@ def test_owner_keywords_reject_system_or_case_insensitive_duplicates(
     ("code", "field", "value"),
     [
         ("reply_segment_count", "value", 0),
-        ("reply_segment_count", "value", 4),
+        ("reply_segment_count", "value", 6),
         ("reply_total_length", "value", 39),
-        ("reply_total_length", "value", 181),
+        ("reply_total_length", "value", 241),
         ("single_clarifying_question", "value", 2),
         ("bounded_auto_correction", "value", 2),
     ],
@@ -581,9 +582,9 @@ def test_sales_policy_rejects_inconsistent_shipping_configuration(updates: dict)
 
 
 def test_reply_group_is_one_canonical_turn_with_bounded_segments() -> None:
-    group = normalize_reply_group(" 这款有现货；；价格需要进一步确认；请问你需要几支？ ", source_run_id=9)
-    assert group.canonical_text == "这款有现货；价格需要进一步确认；请问你需要几支？"
-    assert group.segments == ("这款有现货", "价格需要进一步确认", "请问你需要几支？")
+    group = normalize_reply_group(" 这款有现货；；这个价格我现在还拿不准；你要几支？ ", source_run_id=9)
+    assert group.canonical_text == "这款有现货；这个价格我现在还拿不准；你要几支？"
+    assert group.segments == ("这款有现货", "这个价格我现在还拿不准", "你要几支？")
     assert group.segment_count == 3
     assert group.source_run_id == 9
 
@@ -596,7 +597,7 @@ def test_reply_group_is_one_canonical_turn_with_bounded_segments() -> None:
     assert "；" in sentence_split.canonical_text
 
 
-@pytest.mark.parametrize("text", ["！！！", "a；b；c；d"])
+@pytest.mark.parametrize("text", ["！！！", "a；b；c；d；e；f"])
 def test_reply_group_rejects_unsafe_segment_shapes(text: str) -> None:
     with pytest.raises(ReplyGroupError):
         normalize_reply_group(text, source_run_id=1)

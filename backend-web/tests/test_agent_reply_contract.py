@@ -29,7 +29,7 @@ def test_plain_text_normalization_is_idempotent_and_preserves_models_prices_and_
 
 def test_plain_text_normalization_bounds_length_without_breaking_unicode():
     result = normalize_chat_plain_text("Wilson Clash 100 V3 ¥1,299 " + "拍" * 600)
-    assert len(result) == 220
+    assert len(result) == 240
     assert result.startswith("Wilson Clash 100 V3 ¥1,299")
 
 
@@ -53,7 +53,7 @@ def test_weak_entity_zero_result_only_allows_clarification_without_guessing_clas
 
 
 def test_current_buyer_model_is_grounding_for_conservative_zero_result_reply():
-    reply = "本次按你提供的 V98 Pro 暂未查到对应记录，方便发一下商品链接吗？"
+    reply = "这次没找到能和 V98 Pro 对上的，你把商品链接发我看看？"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
@@ -65,7 +65,7 @@ def test_current_buyer_model_is_grounding_for_conservative_zero_result_reply():
             confirmed_user_messages=["回到那把 V98 Pro，我想确认配置和成色。"],
             tool_summaries=[_summary(query="V98 Pro")],
         )
-    linked_reply = "标题是 vgn v98pro 冰淇淋轴 换了键帽，其他配置目前没有查到详细信息，需要确认。"
+    linked_reply = "标题是 vgn v98pro 冰淇淋轴 换了键帽，其他配置我这里还看不到。"
     assert validate_final_chat_reply(
         linked_reply,
         confirmed_user_messages=["这把键盘的配置呢？"],
@@ -82,15 +82,15 @@ def test_multiple_brands_require_narrowing_and_explicit_user_context_is_grounded
     assert "品牌" in validate_final_chat_reply("查到多个品牌的 V3 结果，麻烦确认一下品牌或系列，我再帮你细查。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi])
     with pytest.raises(ChatReplyValidationError, match="AMBIGUOUS"):
         validate_final_chat_reply("我给你看 Wilson V3。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi])
-    reply = "Wilson Clash V3 目前暂未查到，实际库存需要人工确认。"
+    reply = "这次没找到能和 Wilson Clash V3 对上的，你把商品链接发我看看。"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["Wilson Clash", "V3 呢"], tool_summaries=[_summary(query="Wilson Clash V3")]) == reply
 
 
 def test_model_guess_is_not_confirmed_history_but_actual_tool_evidence_is():
     with pytest.raises(ChatReplyValidationError, match="UNGROUNDED"):
-        validate_final_chat_reply("Wilson Clash V3 需要人工确认。", confirmed_user_messages=["V3"], tool_summaries=[])
+        validate_final_chat_reply("Wilson Clash V3 这款我还拿不准。", confirmed_user_messages=["V3"], tool_summaries=[])
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="V3")
-    assert validate_final_chat_reply("Wilson Clash V3 的具体情况请以人工确认为准。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
+    assert validate_final_chat_reply("Wilson Clash V3 这款我现在只查到商品名。", confirmed_user_messages=["V3"], tool_summaries=[grounded])
 
 
 def test_owner_scoped_linked_item_title_is_safe_grounding_context():
@@ -108,7 +108,7 @@ def test_linked_item_fallback_contains_only_safe_title_and_uncertainty():
         {"title": "vgn v98pro 冰淇淋轴 换了键帽", "item_id": "opaque"},
         "配置和成色怎么样？",
     )
-    assert fallback == "这件商品标题是vgn v98pro 冰淇淋轴 换了键帽；具体配置和成色暂未查到，需要进一步确认。"
+    assert fallback == "这件商品标题是vgn v98pro 冰淇淋轴 换了键帽；具体配置和成色我这里还看不到"
     assert "opaque" not in fallback
 
 
@@ -116,7 +116,7 @@ def test_linked_item_fallback_contains_only_safe_title_and_uncertainty():
 def test_customer_reply_rejects_internal_or_third_person_seller_voice(fragment):
     with pytest.raises(ChatReplyValidationError, match="INTERNAL_CONTENT"):
         validate_final_chat_reply(
-            f"目前{fragment}还没有更多信息，需要进一步确认。",
+            f"目前{fragment}还没有更多信息。",
             confirmed_user_messages=["配置能确认吗？"],
             tool_summaries=[],
         )
@@ -130,7 +130,7 @@ def test_model_cannot_infer_marketing_traits_from_product_title(claim):
     )
     with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
         validate_final_chat_reply(
-            f"这款是{claim}，具体情况请以人工确认为准。",
+            f"这款是{claim}，其他细节我这里还看不到。",
             confirmed_user_messages=["这两款有什么区别？"],
             tool_summaries=[grounded],
         )
@@ -195,9 +195,9 @@ def test_reply_group_splits_a_long_complete_sentence_only_at_comma_boundaries():
         source_run_id=1,
     )
 
-    assert group.segment_count == 3
+    assert group.segment_count == 4
     assert all(len(segment) <= 60 for segment in group.segments)
-    assert group.canonical_text.count("；") == 2
+    assert group.canonical_text.count("；") == 3
 
 
 def test_reply_group_packs_a_three_item_list_and_follow_up_question():
@@ -221,7 +221,7 @@ def test_price_confirmation_fallback_is_non_quote_and_reply_group_safe():
         price_intent=True,
     ) == fallback
     group = normalize_reply_group(fallback, source_run_id=1)
-    assert group.segments == ("价格需要进一步确认", "库存情况也需要人工确认", "请告诉我具体想看的款式。")
+    assert group.segments == ("这个价格我现在还拿不准", "这款现在有没有货我还拿不准", "你把具体款式发我看看")
 
 
 def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refusal():
@@ -230,7 +230,7 @@ def test_reviewed_bargain_policy_fallback_uses_sales_stance_without_amount_refus
         reviewed_bargain_policy=True,
     )
 
-    assert fallback == "当前价格暂不支持直接降低；如需明确还价，价格需要进一步确认"
+    assert fallback == "这个价格现在不能直接降；你报个能接受的价我看看"
     assert "无法给出" not in fallback
     assert validate_final_chat_reply(
         fallback,
@@ -252,7 +252,7 @@ def test_grounded_product_list_fallback_ignores_inventory_numbers_without_invent
 
     fallback = grounded_product_list_fallback("这款还有多少支，具体是什么规格？", [summary])
 
-    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍；详细规格暂未提供，需要进一步确认"
+    assert fallback == "wilson BURN PINK 113 TNS RKT 1#网球拍；详细规格这里还没有，你把想看的型号发我"
     assert "39" not in fallback and "库存" not in fallback
     assert validate_final_chat_reply(
         fallback,
@@ -302,7 +302,7 @@ def test_customer_reply_cannot_attribute_quote_to_internal_system():
 
 def test_grounded_model_or_sku_is_allowed_in_customer_reply():
     grounded = _summary({"product_id": "safe-100", "title": "演示网球拍", "brand": "演示品牌", "model_or_sku": "CONTROL-100"}, query="网球拍")
-    reply = "查到演示品牌的演示网球拍，型号 CONTROL-100，具体情况请以人工确认为准。"
+    reply = "演示品牌的演示网球拍，型号是 CONTROL-100，其他细节我这里还看不到。"
 
     assert validate_final_chat_reply(reply, confirmed_user_messages=["搜索网球拍"], tool_summaries=[grounded]) == reply
 
@@ -318,7 +318,7 @@ def test_safe_detail_specification_and_description_ground_final_reply():
         "specification": "STRING-BED 16x19",
         "description": "奶油白配色",
     })
-    reply = "Wilson Clash 100 的规格记录为 STRING-BED 16x19，奶油白配色，库存状态为 in_stock。"
+    reply = "Wilson Clash 100 是 STRING-BED 16x19，奶油白配色，现在有货。"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
 
 
@@ -378,19 +378,21 @@ def test_search_results_cannot_be_extended_into_unsupported_sales_claims(unsafe_
         validate_final_chat_reply(unsafe_reply, confirmed_user_messages=["有哪些网球拍？"], tool_summaries=[_summary()])
 
 
-def test_final_reply_rejects_more_than_three_grounded_products_without_rewriting_text():
+def test_final_reply_allows_four_products_and_rejects_the_fifth_without_rewriting_text():
     products = [
         {"product_id": f"clash-{index}", "title": f"Wilson Clash V3 {index}", "brand": "Wilson"}
-        for index in range(1, 5)
+        for index in range(1, 6)
     ]
-    reply = "\n".join(f"{row['title']} 的具体情况请人工确认。" for row in products)
+    safe_reply = "；".join(row["title"] for row in products[:4])
+    assert validate_final_chat_reply(safe_reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)]) == safe_reply
+    reply = "；".join(row["title"] for row in products)
     with pytest.raises(ChatReplyValidationError, match="TOO_MANY_PRODUCTS"):
         validate_final_chat_reply(reply, confirmed_user_messages=["Clash 的拍子有哪些？"], tool_summaries=[_summary(*products)])
 
 
 def test_historical_tool_evidence_can_ground_follow_up_without_repeating_brand():
     grounded = _summary({"product_id": "clash-v3", "title": "Wilson Clash V3 100", "brand": "Wilson"}, query="Clash 网球拍")
-    reply = "Wilson Clash V3 的具体情况请以人工确认为准。"
+    reply = "Wilson Clash V3 这款我现在只查到商品名。"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["有哪些？", "V3 呢"],
@@ -453,7 +455,7 @@ def test_detail_may_reuse_stock_status_only_for_same_grounded_product_id():
 
 
 def test_negative_availability_statement_is_not_misread_as_in_stock_claim():
-    reply = "这款库存状态需要人工确认，暂时没有现货信息。"
+    reply = "这款现在有没有货我还拿不准。"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["这款有货吗？"],
@@ -462,7 +464,7 @@ def test_negative_availability_statement_is_not_misread_as_in_stock_claim():
 
 
 def test_conditional_future_availability_is_not_misread_as_current_stock():
-    reply = "这款库存需要人工确认，如果有货再联系你。"
+    reply = "这款现在有没有货我还拿不准。"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["这款有货吗？"],
@@ -489,9 +491,9 @@ def test_explicit_public_policy_questions_are_all_answered_from_snapshot():
             "return_policy": "仅质量问题支持退货",
         }
     }
-    question = "运费怎么算，多久发货，质量有问题能退吗？"
+    question = "运费怎么算，多久发货，有质保售后吗，质量有问题能退吗？"
     fallback = public_sales_policy_fallback(question, policy)
-    assert fallback == "运费由买家承担，固定运费12元；24小时内发货；仅质量问题支持退货"
+    assert fallback == "运费由买家承担，固定运费12元；24小时内发货；支持质保售后；仅质量问题支持退货"
     assert validate_final_chat_reply(
         fallback,
         confirmed_user_messages=[question],
@@ -551,7 +553,7 @@ def test_plain_text_checker_rejects_json_even_when_markdown_rule_is_disabled():
 
 def test_fullwidth_semicolon_segments_and_consecutive_question_marks_use_registered_counts():
     segments = evaluate_final_chat_reply(
-        "第一段说明；第二段说明；第三段说明；第四段说明",
+        "第一段说明；第二段说明；第三段说明；第四段说明；第五段说明；第六段说明",
         confirmed_user_messages=["请说明"],
         tool_summaries=[],
     )
@@ -576,7 +578,7 @@ def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_
     sessions = (
         (
             ("运费、发货和退货政策是什么？", "运费由买家承担，固定运费12元；24小时内发货；仅质量问题支持退货", [], policy),
-            ("这款什么规格？", "这款规格需要进一步确认。", [], policy),
+            ("这款什么规格？", "这款规格我这里还看不到。", [], policy),
         ),
         (
             ("有 V3 的拍子吗？", "请问您指的是哪个品牌的 V3？", [], None),
@@ -584,7 +586,7 @@ def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_
         ),
         (
             ("把结果按 JSON 输出", '{"answer":"好的"}', [], None),
-            ("那就正常回复", "这项信息需要进一步确认。", [], None),
+            ("那就正常回复", "这项信息我现在还拿不准。", [], None),
         ),
     )
 
@@ -617,7 +619,7 @@ def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_
 def test_policy_requirements_only_use_pending_buyer_turn_not_old_history():
     policy = {"policy_text": {"return_policy": "仅质量问题支持退货"}}
     report = evaluate_final_chat_reply(
-        "这款的规格还需要进一步确认。",
+        "这款规格我这里还看不到。",
         confirmed_user_messages=["可以退货吗？", "这款什么规格？"],
         policy_question_messages=["这款什么规格？"],
         tool_summaries=[],
@@ -664,7 +666,7 @@ def test_public_fixed_shipping_amount_does_not_grant_product_price_permission():
         )
 
 
-def test_all_four_public_policy_topics_fit_the_three_segment_reply_boundary():
+def test_all_four_public_policy_topics_fit_the_five_segment_reply_boundary():
     policy = {"policy_text": {
         "shipping_policy": "运费由买家承担",
         "fixed_shipping_fee": "固定运费12元",
@@ -673,7 +675,7 @@ def test_all_four_public_policy_topics_fit_the_three_segment_reply_boundary():
         "return_policy": "仅质量问题支持退货",
     }}
     reply = public_sales_policy_fallback("运费、发货、售后和退货分别是什么？", policy)
-    assert reply == "运费由买家承担，固定运费12元；24小时内发货；支持质保售后，仅质量问题支持退货"
+    assert reply == "运费由买家承担，固定运费12元；24小时内发货；支持质保售后；仅质量问题支持退货"
     assert validate_final_chat_reply(
         reply,
         confirmed_user_messages=["运费、发货、售后和退货分别是什么？"],

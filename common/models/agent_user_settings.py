@@ -24,7 +24,7 @@ class AgentUserSettings(Base):
     product_intelligence_base_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     product_timeout_seconds: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     product_retry_policy: Mapped[str] = mapped_column(String(32), default="transient_once", nullable=False)
-    max_grounded_products: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    max_grounded_products: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     product_last_test_status: Mapped[str | None] = mapped_column(String(32))
     product_last_test_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     product_last_test_latency_ms: Mapped[int | None] = mapped_column(Integer)

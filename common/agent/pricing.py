@@ -343,18 +343,16 @@ class QuoteBoundOutputValidator:
                 raise PricingError("quote_amount_missing")
             if price_intent and not quote_has_public_amount:
                 safe_deferral = any(phrase in text for phrase in (
-                    "价格需要进一步确认",
-                    "价格需要确认",
-                    "价格需进一步确认",
-                    "价格需人工确认",
-                    "价格需要人工确认",
-                    "价格这边需要再确认一下",
+                    "这个价格我现在还拿不准",
+                    "这个价格我还拿不准",
+                    "这个价格现在不能直接报",
+                    "这款价格我这里还没定下来",
                 ))
                 reviewed_policy_reply = bool(
                     allow_reviewed_price_policy
                     and re.search(
-                        r"(?:当前|目前|这款|该商品)?(?:标价|价格)?(?:暂不|暂时不|目前不)"
-                        r"(?:支持)?(?:直接)?(?:降价|优惠|议价|还价|改价|降低)",
+                        r"(?:当前|目前|这个|这款|该商品)?(?:标价|价格)?(?:暂不|暂时不|目前不|现在不(?:能)?|不能)"
+                        r"(?:支持)?(?:直接)?(?:降(?:价)?|优惠|议价|还价|改价|降低)",
                         text,
                     )
                 )

@@ -81,8 +81,8 @@ def test_public_quote_reply_uses_exact_total_and_requested_quantity():
 
 
 @pytest.mark.parametrize("text", [
-    "价格需要进一步确认。",
-    "这款价格需要人工确认，我确认后再回复您。",
+    "这个价格我现在还拿不准。",
+    "这款价格我这里还没定下来。",
 ])
 def test_unconfigured_pricing_allows_only_amount_free_manual_deferral(text):
     assert QuoteBoundOutputValidator.validate(text, price_intent=True, quote=None) == text
@@ -124,7 +124,7 @@ def test_price_confirmation_fallback_keeps_requested_public_sales_facts():
             }
         },
     )
-    assert text == "价格需要进一步确认；包邮；24小时内发货"
+    assert text == "这个价格我现在还拿不准；包邮；24小时内发货"
 
 
 @pytest.mark.parametrize("text", ["20元到30元", "约20元，也可以21元", "2 0元", "￥20和20元"])

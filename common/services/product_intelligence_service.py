@@ -126,7 +126,7 @@ class ProductIntelligenceService:
         self.base_url = (base_url if base_url is not None else settings.product_intelligence_base_url).strip().rstrip("/")
         self.api_key, self.trust_env = api_key if api_key is not None else settings.product_intelligence_api_key, settings.product_intelligence_trust_env if trust_env is None else trust_env
         self.timeout_seconds = min(max(int(timeout_seconds or 8), 1), 120)
-        self.retry_policy, self.max_grounded_products = retry_policy or "transient_once", min(max(int(max_grounded_products or 5), 1), 10)
+        self.retry_policy, self.max_grounded_products = retry_policy or "transient_once", min(max(int(max_grounded_products or 8), 1), 8)
 
     def _require_url(self) -> None:
         try:
