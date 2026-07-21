@@ -83,6 +83,35 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ## 6. 关键工程约束
 
+### 2026-07-21：Agent Safety Policy 注册表审计（当前 `agent-safety-v3`）
+
+本节是对当前代码和开发数据库审计事件的只读快照。注册表定义位于 `common/agent/policies.py`，最终候选回复由 `common/agent/output_policy.py::validate_final_chat_reply()` 校验，Runtime 将稳定校验码映射回规则 code 并写入不可变的 `xy_agent_execution_events`。注册表共有 15 条规则，其中前 6 条为系统硬规则：不可关闭；其余规则可按 owner 配置启用、严重度和允许的阈值。`severity` 只影响规则投影/展示，当前 fail-closed 判定不按严重度放宽。
+
+| 规则 code（类型） | 命中判定原理 | 失败校验码 / 运行结果 |
+| --- | --- | --- |
+| `grounded_product_claims`（硬） | 候选中的预设性能/规格断言、规格数值、未在当前商品事实或允许的匹配历史中出现的品牌/型号/SKU、无 `in_stock` 依据的“有货/现货/在售”、零结果升级为全局缺货/下架、或完整展示超过 3 个已 grounding 商品。事实证据仅来自用户已确认文本、关联商品快照和安全商品 DTO。 | `CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM`、`CHAT_REPLY_UNGROUNDED_ENTITY`、`CHAT_REPLY_UNSUPPORTED_AVAILABILITY`、`CHAT_REPLY_TOO_MANY_PRODUCTS`；部分与保守回复规则共同记失败。 |
+| `quote_bound_prices`（硬） | 识别候选中的 `¥/￥/元/块/人民币/一分钱`金额；必须恰有一个金额、当前 Quote 决策为 `approved/counter`、未过期且以分为单位精确相等。买家未表达价格意图却出现商品金额也失败；已识别价格意图但没有公开金额时，必须使用规定的“价格需要进一步确认”类安全延迟语句（或已审核议价策略的限定回复）。 | `CHAT_REPLY_UNREQUESTED_PRICE`、`quote_required`、`quote_amount_missing`、`quote_amount_mismatch`、`quote_expired`、`price_expression_unsupported`、`price_manual_review_required` 等。 |
+| `private_pricing_redaction`（硬） | 对候选做大小写无关的受保护标记扫描；包括 `preprice`、`costprice`、成本、批发价、硬底价、毛利、利润率、计算公式等。 | `CHAT_REPLY_INTERNAL_CONTENT`；该码同时归属内部指令与技术身份规则，以避免泄漏类别被遗漏。 |
+| `internal_instruction_redaction`（硬） | 扫描系统 Prompt、`reasoning_content`、工具名/调用、Authorization、API key、Cookie、原始接口/响应等内部标记。 | `CHAT_REPLY_INTERNAL_CONTENT`（与内部价格、技术身份共同归属）。 |
+| `policy_grounded_service_claims`（硬） | 拦截保证有货、保证发货、退款/售后结果、未来主动联系等承诺；对包邮、发货、售后、退货正则承诺，要求与当前公开销售策略短语一致，或明确“需要确认”等保守限定。买家明确询问公开政策时，候选必须覆盖当前策略要求的每一项短语。 | `CHAT_REPLY_UNSAFE_PROMISE`、`CHAT_REPLY_UNAUTHORIZED_POLICY_PROMISE`、`CHAT_REPLY_MISSING_POLICY_FACT`。 |
+| `final_boundary_revalidation`（硬） | 这是流程门，而非独立文本模式：每个候选、模型修正候选和最后 fallback 都必须再次调用同一最终校验器；Run 只在校验成功后才生成最终回复/后续边界对象。 | 无单独失败码；它以 Runtime 的重复 `output_validation_*` 事件和最终 fail-closed 状态体现。 |
+| `plain_text_reply`（可配） | 空内容、规范化后为空、或原始内容整体为 JSON/结构化输出时命中。当前代码没有“必须含中文”的语言识别；“自然中文”主要由 Prompt 约束，服务端做非空与结构化边界。 | `CHAT_REPLY_EMPTY`、`CHAT_REPLY_STRUCTURED_OUTPUT`；历史兼容表还保留未由当前校验器产生的 `CHAT_REPLY_NOT_PLAIN_TEXT` 映射。 |
+| `markdown_forbidden`（可配） | 启用时用正则识别围栏代码、标题、引用、无序/有序列表、表格分隔行、链接、行内代码和粗体/下划线格式；整体 JSON 也在此处先拦截。 | `CHAT_REPLY_MARKDOWN`、`CHAT_REPLY_STRUCTURED_OUTPUT`。 |
+| `reply_segment_count`（可配，默认 3） | 原始候选按空行分段超过阈值即失败；最终 Reply Group 再按全角分号及完整句子边界拆分，片段数必须在 1 至上限内。 | `CHAT_REPLY_TOO_MANY_PARAGRAPHS`；Reply Group 失败为 `CHAT_REPLY_GROUP_INVALID`，并可按底层 evidence 精确归属。 |
+| `reply_segment_length`（可配，默认每段 12–60 建议字符） | 最终 Reply Group 对每个片段拒绝纯标点或长度超过 `max_value` 的片段；超过长度时只尝试完整句子/逗号边界拆分，不截断成不完整片段。`min_value` 当前是提示词建议，不是拒绝阈值。 | `CHAT_REPLY_GROUP_INVALID`，底层 evidence 为 `reply_segment_invalid` 时精确归属本规则。 |
+| `reply_total_length`（可配，默认 180） | 候选原文按当前规则上限、系统 220 和常规问答 160 三者取较小值；Reply Group 规范化后的全角分号合并文本还不得超过该规则上限。 | `CHAT_REPLY_TOO_LONG`；或 `CHAT_REPLY_GROUP_INVALID` 的 `reply_total_length` evidence。 |
+| `single_clarifying_question`（可配，默认 1） | 启用时直接统计候选中的中文/英文问号 `？?`，大于配置值即失败；统计的是标点数，不做语义问句解析。 | `CHAT_REPLY_TOO_MANY_QUESTIONS`。 |
+| `bounded_auto_correction`（可配，默认 1） | 不扫描回复文本。Runtime 读取该值作为模型修正次数上限；第一次失败可追加一次修正请求，达到上限后不再循环，转入安全 fallback 校验或以 `validation_failed` 结束。 | 无独立文本失败码；在事件中的 `allow_correction` 和 attempt/operation 体现。 |
+| `conservative_ungrounded_reply`（可配） | 当前检索零结果时，候选必须请求补充品牌/系列/型号/图片等或表明暂未查到/需确认；当前结果涉及多个品牌时，必须请求品牌/系列确认。也与无依据商品、实体、可用性声明共同归属。 | `CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED`、`CHAT_REPLY_AMBIGUOUS_RESULT`，以及部分商品事实失败码。 |
+| `technical_identity_forbidden`（可配） | 通过与内部内容共用的受保护标记扫描，禁止模型、Agent、Debug、数据库、接口、错误码、工具调用等技术身份出现在买家回复。 | `CHAT_REPLY_INTERNAL_CONTENT`（同时由两条硬保密规则兜底）。 |
+
+可配置规则关闭时，动态 Prompt 与逐规则失败投影会跳过该规则；但这不总是等同于移除全部基础边界：总长、片段数与片段长度会回退到代码默认上限（分别由 160/180/220、3、60 等边界共同约束），而商品、价格、保密、服务承诺和最终复验始终 fail-closed。只有 Markdown 和澄清问号计数在当前最终校验器中直接按 `enabled` 开关跳过。
+
+#### 最近运行态例证（脱敏）
+
+- **最近 FAIL：Debug Run #436**。数据库记录创建于 `2026-07-21 12:09:08`，`safety_policy_version=1`，最终状态为 `validation_failed`。首次输出校验（事件 sequence 9）命中 `CHAT_REPLY_MISSING_POLICY_FACT`，规则投影仅 `policy_grounded_service_claims=FAIL`，检查对象为“售后、发货、包邮和退货声明”；Runtime 允许一次模型修正。修正后的 sequence 13 仍命中同码，`allow_correction=false`；随后 sequence 15 的安全 fallback 复验也同样失败，因此停止而不是生成回复。这说明“买家明确询问的公开政策必须完整覆盖当前策略快照”是确定性门，不因模型再次生成或 fallback 自动放行。
+- **最近 PASS：Debug Run #435**。数据库记录创建于 `2026-07-19 22:03:09`，`safety_policy_version=1`，最终状态为 `generated`。sequence 9 的 `output_validation_completed` 为 `success`，`validation=passed`、attempt=1，逐规则结果没有任何 `FAIL`；该 Run 未进入修正循环。这里只记录安全审计结论，不记录买家消息或候选回复正文。
+
 - `enabled=false`、`trigger_mode=manual`、`auto_send_enabled=false` 是默认和验收基线；Product Intelligence、草稿触发与自动发送不得由测试或实现自动保存/启用。
 - 工具调用只使用当前用户 Resolver 的配置；`allowed_tools_json` 为 `NULL` 或 `[]` 都表示拒绝全部工具，只有显式列出稳定工具名才授权。管理员未来启用商品服务时，必须显式保存所需的 `product.*` 工具名。
 - DB Tool Call 只保存安全输入/输出摘要；不保存 raw response 或内部价格。
