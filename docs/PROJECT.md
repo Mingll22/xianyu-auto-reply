@@ -65,7 +65,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 商品查询页以可合并折叠的分类树、单行主搜索/库存/排序/高级筛选和固定高度内部滚动列表为主要交互；主搜索只在提交或回车后请求，输入过程不逐字调用商品源。分类节点数量统一使用上游 `subtree_product_count`，表示当前节点及全部后代分类的商品总数。每页复用真实商品源的 50 条查询，URL 可恢复分类、搜索、排序和分页。管理员列表展示商品名称、SKU、分类/品牌、单位、库存、`preprice` 批发价格、更新时间和操作，不展示成本、最低卖价、利润或 raw JSON；“在调试台询问”只预填买家式问题。
 - Pricing Policy 以整数 fen/bps 或 Decimal 计算：`required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`，硬底价为成本基准、所需利润和卖家承担运费之和；初次、正常还价和最终底线分别使用策略阶段 bps，均不得低于硬底价。成本值不进入模型、普通 API 或前端。
 - 销售策略统一编辑砍价、运费与包邮、发货、售后和退货政策并一次版本化保存；运费政策、承担方、是否包运费和固定运费必须一致。买家承担时配置的固定运费以格式化后的公开金额进入 Runtime 与回复校验，原始字段、卖家履约成本、利润与硬底价继续保持服务端私有。Runtime 的唯一有效系统指令固定按 `BASE / CUSTOM / POLICY / SALES` 四块组合，第四块动态展示并注入当前公开销售策略版本，避免重复注入同义承担方。
-- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v4` 类型化注册表统一驱动规则语义、实际检测、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，硬规则固定阻断，软规则 warning 真实放行并记录。关键词采用不可删除的系统基线与 owner 覆盖层并集，检测器和 Prompt 使用同一有效集合；客户端只提交带版本号的受限 overrides。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页提供只读检测流程图和无副作用模拟器。完整契约见 `docs/agent-safety-policy-v4.md`。
+- Safety Policy 由 owner-scoped、versioned 的 `agent-safety-v5` 类型化注册表统一驱动规则语义、实际检测、参数边界、首次 Prompt、失败原因、自动修正 Prompt、Execution Event 和管理 UI。内容规则由系统批准的 `contains_all`、`forbidden_terms`、格式、长度/计数、grounding、政策与 Quote 检查器有界组合；同一执行层收集全部失败，技术身份规则与其他硬规则固定阻断，软规则 warning 真实放行并记录。只有关键词检查器可配置 owner 精确子串，系统基线、owner 覆盖、检测器与 Prompt 使用同一有效集合；长度、片段、问题数和修正次数由注册表下发统一边界。库存对外只能回答有货、无货或需要确认，固定正则拦截数量、余量和充足程度；所有对外金额只能使用服务端按当前销售策略生成的有效 Quote。Runtime 将全部阻断结果安全去重后一次注入模型修正，受保护命中只注入类别、不回显原文；预算耗尽后走确定性 fallback 并完整复检。管理页标题右侧提供居中大弹窗模拟器，可区分当前政策问题、已确认历史事实和 owner-scoped 来源 Run；相同策略重复保存不增加版本。完整契约见 `docs/agent-safety-policy-v5.md`。
 - 一次 canonical assistant message 可绑定一个 `AgentReplyGroup`；服务端规范化为 1～3 个全角分号片段，Debug 渲染为紧凑手机气泡组，但 Timeline、Context 和未来外部发送回写均视为一个 assistant turn。
 - 在线聊天右侧不再保留独立 Agent 草稿栏；“快捷短语 / Agent 草稿”共用同一切换区，草稿按全角分号预览为最多三条客服气泡。默认仍须人工确认；owner 显式打开全局自动发送后才会经同一服务端发送守卫提交。
 - `ContextBuilder` 采用稳定前缀和动态后缀，记录 context hash、history watermark、dedup/truncation 统计而不保存完整敏感 Prompt；外部历史合并契约见 `docs/agent-context-merge.md`。
@@ -85,7 +85,7 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 ### 2026-07-21：Agent Safety Policy 注册表历史审计（`agent-safety-v3`，已由 v4 取代）
 
-以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v4.md`。
+以下内容保留为 v3 缺陷与迁移动机的历史证据，不再描述当前运行实现。当前权威契约见 `docs/agent-safety-policy-v5.md`。
 
 本节是对当前代码和开发数据库审计事件的只读快照。注册表定义位于 `common/agent/policies.py`，最终候选回复由 `common/agent/output_policy.py::validate_final_chat_reply()` 校验，Runtime 将稳定校验码映射回规则 code 并写入不可变的 `xy_agent_execution_events`。注册表共有 15 条规则，其中前 6 条为系统硬规则：不可关闭；其余规则可按 owner 配置启用、严重度和允许的阈值。`severity` 只影响规则投影/展示，当前 fail-closed 判定不按严重度放宽。
 
@@ -135,8 +135,8 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 #### 最近运行态例证（脱敏）
 
-- **最近 FAIL：Debug Run #436**。数据库记录创建于 `2026-07-21 12:09:08`，`safety_policy_version=1`，最终状态为 `validation_failed`。首次输出校验（事件 sequence 9）命中 `CHAT_REPLY_MISSING_POLICY_FACT`，规则投影仅 `policy_grounded_service_claims=FAIL`，检查对象为“售后、发货、包邮和退货声明”；Runtime 允许一次模型修正。修正后的 sequence 13 仍命中同码，`allow_correction=false`；随后 sequence 15 的安全 fallback 复验也同样失败，因此停止而不是生成回复。这说明“买家明确询问的公开政策必须完整覆盖当前策略快照”是确定性门，不因模型再次生成或 fallback 自动放行。
-- **最近 PASS：Debug Run #435**。数据库记录创建于 `2026-07-19 22:03:09`，`safety_policy_version=1`，最终状态为 `generated`。sequence 9 的 `output_validation_completed` 为 `success`，`validation=passed`、attempt=1，逐规则结果没有任何 `FAIL`；该 Run 未进入修正循环。这里只记录安全审计结论，不记录买家消息或候选回复正文。
+- **历史 FAIL 快照：Debug Run #436**。该数据库记录已在 `2026-07-21` 的 Debug 历史清理中删除，以下仅保留当时的审计结论：最终状态为 `validation_failed`，首次输出校验命中 `CHAT_REPLY_MISSING_POLICY_FACT`，模型修正与确定性 fallback 复验仍失败，因此没有放行回复。
+- **历史 PASS 快照：Debug Run #435**。该数据库记录已在 `2026-07-21` 的 Debug 历史清理中删除，以下仅保留当时的审计结论：最终状态为 `generated`，首次输出校验逐规则无 `FAIL`，未进入修正循环。
 
 - `enabled=false`、`trigger_mode=manual`、`auto_send_enabled=false` 是默认和验收基线；Product Intelligence、草稿触发与自动发送不得由测试或实现自动保存/启用。
 - 工具调用只使用当前用户 Resolver 的配置；`allowed_tools_json` 为 `NULL` 或 `[]` 都表示拒绝全部工具，只有显式列出稳定工具名才授权。管理员未来启用商品服务时，必须显式保存所需的 `product.*` 工具名。

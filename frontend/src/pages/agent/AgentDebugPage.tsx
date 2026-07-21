@@ -650,10 +650,14 @@ export function AgentDebugPage() {
         preserve && current === "ready" ? "refreshing" : "loading",
       );
       try {
-        const [nextHistory, nextRuns] = await Promise.all([
-          getAgentDebugSession(sessionId),
-          getAgentDebugRuns(sessionId, { page: 1, page_size: 50 }),
-        ]);
+        // Resolve the session before loading dependent Runs. A locally saved
+        // Session may have been removed by an administrator history cleanup;
+        // do not issue a dependent Runs request before authoritative detail exists.
+        const nextHistory = await getAgentDebugSession(sessionId);
+        const nextRuns = await getAgentDebugRuns(sessionId, {
+          page: 1,
+          page_size: 50,
+        });
         if (
           identity !== sessionRequest.current ||
           selectedSessionRef.current !== sessionId

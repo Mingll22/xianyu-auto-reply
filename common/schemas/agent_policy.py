@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,6 +40,7 @@ class SafetyPolicySimulationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     buyer_message: str = Field(min_length=1, max_length=2000)
     candidate_answer: str = Field(min_length=1, max_length=4000)
+    confirmed_user_messages: list[Annotated[str, Field(min_length=1, max_length=2000)]] = Field(default_factory=list, max_length=20)
     source_run_id: int | None = Field(default=None, ge=1)
 
 

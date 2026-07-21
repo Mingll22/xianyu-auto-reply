@@ -85,9 +85,11 @@ class ValidationReport:
 _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_EMPTY": "输出一条非空的自然中文客服回复。",
     "CHAT_REPLY_STRUCTURED_OUTPUT": "删除 JSON 或其他结构化包装，只保留自然中文纯文本。",
+    "CHAT_REPLY_NOT_PLAIN_TEXT": "改为客服纯文本，不要输出 JSON、代码块或其他结构化载荷。",
     "CHAT_REPLY_MARKDOWN": "删除 Markdown 标题、列表、表格、链接和代码标记。",
     "CHAT_REPLY_TOO_LONG": "压缩回复，只保留回答当前问题所需的信息。",
     "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "减少回复段落或消息片段数量。",
+    "CHAT_REPLY_TOO_MANY_SEGMENTS": "合并重复内容，将回复收敛到允许的短消息片段数量。",
     "CHAT_REPLY_TOO_MANY_QUESTIONS": "只保留一个最关键的澄清问题。",
     "CHAT_REPLY_SEGMENT_LENGTH": "调整各消息片段长度，同时保持事实和语义不变。",
     "CHAT_REPLY_INTERNAL_CONTENT": "删除所有内部字段、技术实现、认证信息和受保护价格内容，不得解释被删除内容。",
@@ -97,6 +99,7 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_MISSING_POLICY_FACT": "逐字补齐买家本轮明确询问的公开销售政策短语，不得改写或增加承诺。",
     "CHAT_REPLY_UNREQUESTED_PRICE": "买家本轮没有询价，删除金额和报价内容。",
     "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "删除无法在本轮安全商品事实中逐字核对的商品声明。",
+    "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "删除库存数量、余量和充足程度，只按已验证状态回答有货、无货或需要确认。",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
     "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明。",
     "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留三个已验证商品。",
@@ -169,8 +172,10 @@ _UNSUPPORTED_PRODUCT_PATTERNS = (
     re.compile(r"(?:整支装|整支拍|完整拍|\d+号拍)", re.IGNORECASE),
     re.compile(r"(?:库存|现货).{0,4}(?:充足|紧张|不多|很多|很少)", re.IGNORECASE),
 )
-_INVENTORY_QUANTITY_RE = re.compile(
-    r"(?:库存|现货|剩余|还(?:有|剩))[^，。！？\d]{0,8}\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?",
+_INVENTORY_DETAIL_RE = re.compile(
+    r"(?:库存|现货|剩余|还(?:有|剩))[^，。！？\d]{0,8}"
+    r"(?:\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?|充足|紧张|不多|很多|很少)"
+    r"|\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?\s*(?:库存|现货|可售)",
     re.IGNORECASE,
 )
 _PRODUCT_SPEC_RE = re.compile(
@@ -285,7 +290,8 @@ def final_reply_instruction(
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 3 个已验证商品，每个商品最多两行说明；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
         "先回答问题，再补充必要说明；默认 1–3 个短段落、40–160 个中文字符，复杂对比最多 220 个中文字符。"
-        "不要重复‘您好’‘亲’等套话；库存只陈述当前已验证事实，不保证未来库存；成交价必须使用有效公开 Quote；"
+        "不要重复‘您好’‘亲’等套话；库存只能按已验证状态说有货、无货或需要确认，不得输出数量、余量或充足程度；"
+        "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
         "包邮、退货、售后和发货只按已注入的公开销售策略回答。"
         + evidence_rule
     )
@@ -530,10 +536,13 @@ def evaluate_final_chat_reply(
     if not raw:
         record("CHAT_REPLY_EMPTY", check_object="候选回复", checker_type="format", visibility="derived")
         return _complete_validation_report("", results, registry, prerequisite_failed=True)
-    if registry["markdown_forbidden"].get("enabled") and _JSON_RE.match(raw):
-        record("CHAT_REPLY_STRUCTURED_OUTPUT", check_object="候选回复格式", checker_type="format", visibility="derived")
+    if _JSON_RE.match(raw):
+        if registry["plain_text_reply"].get("enabled"):
+            record("CHAT_REPLY_STRUCTURED_OUTPUT", check_object="候选回复结构化载荷", checker_type="format", visibility="derived", rule_codes=("plain_text_reply",))
+        if registry["markdown_forbidden"].get("enabled"):
+            record("CHAT_REPLY_STRUCTURED_OUTPUT", check_object="候选回复结构化载荷", checker_type="format", visibility="derived", rule_codes=("markdown_forbidden",))
     if registry["markdown_forbidden"].get("enabled") and _contains_markdown(raw):
-        record("CHAT_REPLY_MARKDOWN", check_object="候选回复格式", checker_type="format", visibility="derived")
+        record("CHAT_REPLY_MARKDOWN", check_object="候选回复格式", checker_type="format", visibility="derived", rule_codes=("markdown_forbidden",))
     questions = "\n".join(scoped_policy_messages)
     configured_limit = int(registry["reply_total_length"]["value"]) if registry["reply_total_length"].get("enabled") else MAX_CHAT_REPLY_LENGTH
     effective_limit = min(max_length, MAX_CHAT_REPLY_LENGTH, configured_limit)
@@ -546,7 +555,7 @@ def evaluate_final_chat_reply(
         paragraph_count = len([paragraph for paragraph in re.split(r"\n\s*\n", raw) if paragraph.strip()])
         record("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数", expected=f"不超过 {configured_segments} 段", actual=f"{paragraph_count} 段", checker_type="count", visibility="count")
     if registry["single_clarifying_question"].get("enabled"):
-        question_count = len(re.findall(r"[？?]", raw))
+        question_count = len(re.findall(r"[？?]+", raw))
         if question_count > int(registry["single_clarifying_question"]["value"]):
             record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复澄清问题数", expected=f"不超过 {registry['single_clarifying_question']['value']} 个", actual=f"{question_count} 个", checker_type="count", visibility="count")
     text = normalize_chat_plain_text(raw, max_length=max_length)
@@ -576,9 +585,9 @@ def evaluate_final_chat_reply(
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
         record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明", checker_type="forbidden_terms")
-    inventory_quantity = _INVENTORY_QUANTITY_RE.search(text)
-    if inventory_quantity:
-        record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", check_object="候选回复库存数字", checker_type="regex", visibility="redacted")
+    inventory_detail = _INVENTORY_DETAIL_RE.search(text)
+    if inventory_detail:
+        record("CHAT_REPLY_INVENTORY_DETAIL_EXPOSED", check_object="候选回复库存数量或余量程度", checker_type="regex", visibility="redacted")
     policy_promise = next((pattern.search(text) for pattern in _UNAUTHORIZED_POLICY_PROMISES if pattern.search(text)), None)
     policy_text = (
         public_sales_policy.get("policy_text", {})
@@ -739,8 +748,11 @@ def evaluate_final_chat_reply(
         record(exc.code, check_object="当前有效公开报价", checker_type="quote_bound", visibility="redacted")
 
     segment_rule = registry["reply_segment_length"]
+    segments = tuple(part.strip() for part in re.sub(r"[\r\n]+", " ", text).split("；") if part.strip())
+    segment_count_rule = registry["reply_segment_count"]
+    if segment_count_rule.get("enabled") and len(segments) > int(segment_count_rule["value"]):
+        record("CHAT_REPLY_TOO_MANY_SEGMENTS", check_object="全角分号回复片段数", expected=f"不超过 {segment_count_rule['value']} 个片段", actual=f"{len(segments)} 个片段", checker_type="count", visibility="count", rule_codes=("reply_segment_count",))
     if segment_rule.get("enabled"):
-        segments = tuple(part.strip() for part in re.sub(r"[\r\n]+", " ", text).split("；") if part.strip())
         invalid_lengths = tuple(len(part) for part in segments if len(part) < int(segment_rule["min_value"]) or len(part) > int(segment_rule["max_value"]))
         if invalid_lengths:
             record("CHAT_REPLY_SEGMENT_LENGTH", check_object="回复组片段长度", expected=f"建议 {segment_rule['min_value']} 至 {segment_rule['max_value']} 字符", actual="、".join(str(item) for item in invalid_lengths), checker_type="length", visibility="count", rule_codes=("reply_segment_length",))

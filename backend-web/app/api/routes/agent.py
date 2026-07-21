@@ -367,6 +367,8 @@ async def update_safety_policy(payload: SafetyPolicyInput, current: User = Depen
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     digest = safety_policy_hash(rules)
+    if row is not None and digest == row.policy_hash and row.registry_version == SAFETY_REGISTRY_VERSION:
+        return _safety_policy_response(current.id, row)
     if row is None:
         row = AgentSafetyPolicy(platform_user_id=current.id, version=1, registry_version=SAFETY_REGISTRY_VERSION, policy_hash=digest, rules_json=rules)
         session.add(row)
@@ -414,7 +416,8 @@ async def simulate_safety_policy(
     quote = next((item for item in reversed(tool_summaries) if item.get("quote_id")), None)
     report = evaluate_final_chat_reply(
         payload.candidate_answer,
-        confirmed_user_messages=[payload.buyer_message],
+        confirmed_user_messages=[*payload.confirmed_user_messages, payload.buyer_message],
+        policy_question_messages=[payload.buyer_message],
         tool_summaries=tool_summaries,
         grounded_tool_summaries=tool_summaries,
         price_intent=PriceIntentDetector.detect(payload.buyer_message),

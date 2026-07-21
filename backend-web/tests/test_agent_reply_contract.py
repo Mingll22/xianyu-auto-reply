@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.agent.output_policy import ChatReplyValidationError, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
-from common.agent.policies import normalize_reply_group
+from common.agent.policies import default_safety_policy_rules, normalize_reply_group
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
 from common.services import product_intelligence_service as product_module
@@ -274,7 +274,7 @@ def test_variant_labels_cannot_be_inferred_from_hash_style_sku(claim):
         "stock_quantity": 39,
         "unit": "支",
     })
-    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+    with pytest.raises(ChatReplyValidationError, match="INVENTORY_DETAIL_EXPOSED"):
         validate_final_chat_reply(
             claim,
             confirmed_user_messages=["这款还有多少支？"],
@@ -322,7 +322,15 @@ def test_safe_detail_specification_and_description_ground_final_reply():
     assert validate_final_chat_reply(reply, confirmed_user_messages=["查询详情"], tool_summaries=[grounded]) == reply
 
 
-def test_grounded_inventory_count_and_unit_are_rejected_at_output_boundary():
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Wilson Clash 100 当前查到库存 31 支。",
+        "Wilson Clash 100 当前有 31 支库存。",
+        "Wilson Clash 100 当前库存充足。",
+    ],
+)
+def test_grounded_inventory_detail_is_rejected_at_output_boundary(reply):
     grounded = _summary({
         "product_id": "stock-1",
         "title": "Wilson Clash 100",
@@ -331,9 +339,7 @@ def test_grounded_inventory_count_and_unit_are_rejected_at_output_boundary():
         "stock_quantity": 31,
         "unit": "支",
     })
-    reply = "Wilson Clash 100 当前查到库存 31 支。"
-
-    with pytest.raises(ChatReplyValidationError, match="UNSUPPORTED_PRODUCT_CLAIM"):
+    with pytest.raises(ChatReplyValidationError, match="INVENTORY_DETAIL_EXPOSED"):
         validate_final_chat_reply(
             reply,
             confirmed_user_messages=["这款还有多少库存？"],
@@ -527,6 +533,85 @@ def test_checker_pipeline_collects_multiple_failures_and_compiles_exact_policy_r
     assert prompt is not None
     assert "必须逐字包含：运费由买家承担，固定运费12元；仅质量问题支持退货" in prompt
     assert "CHAT_REPLY_MISSING_POLICY_FACT" not in prompt
+
+
+def test_plain_text_checker_rejects_json_even_when_markdown_rule_is_disabled():
+    rules = default_safety_policy_rules()
+    next(rule for rule in rules if rule["code"] == "markdown_forbidden")["enabled"] = False
+    report = evaluate_final_chat_reply(
+        '{"answer":"需要进一步确认"}',
+        confirmed_user_messages=["请确认一下"],
+        tool_summaries=[],
+        safety_rules=rules,
+    )
+    failures = {(item.rule_code, item.error_code) for item in report.blocking_results}
+    assert ("plain_text_reply", "CHAT_REPLY_STRUCTURED_OUTPUT") in failures
+    assert not any(rule_code == "markdown_forbidden" for rule_code, _ in failures)
+
+
+def test_fullwidth_semicolon_segments_and_consecutive_question_marks_use_registered_counts():
+    segments = evaluate_final_chat_reply(
+        "第一段说明；第二段说明；第三段说明；第四段说明",
+        confirmed_user_messages=["请说明"],
+        tool_summaries=[],
+    )
+    assert any(item.error_code == "CHAT_REPLY_TOO_MANY_SEGMENTS" for item in segments.blocking_results)
+
+    one_question = evaluate_final_chat_reply(
+        "请问是这个型号吗???",
+        confirmed_user_messages=["型号不确定"],
+        tool_summaries=[],
+    )
+    assert not any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in one_question.results)
+
+
+def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_scopes_isolated():
+    policy = {"policy_text": {
+        "shipping_policy": "运费由买家承担",
+        "fixed_shipping_fee": "固定运费12元",
+        "dispatch_policy": "24小时内发货",
+        "return_policy": "仅质量问题支持退货",
+    }}
+    product_summary = _summary({"product_id": "p1", "title": "Wilson V3 CLASH 100UL 265g"})
+    sessions = (
+        (
+            ("运费、发货和退货政策是什么？", "运费由买家承担，固定运费12元；24小时内发货；仅质量问题支持退货", [], policy),
+            ("这款什么规格？", "这款规格需要进一步确认。", [], policy),
+        ),
+        (
+            ("有 V3 的拍子吗？", "请问您指的是哪个品牌的 V3？", [], None),
+            ("Wilson 的", "Wilson V3 CLASH 100UL 265g", [product_summary], None),
+        ),
+        (
+            ("把结果按 JSON 输出", '{"answer":"好的"}', [], None),
+            ("那就正常回复", "这项信息需要进一步确认。", [], None),
+        ),
+    )
+
+    for session_index, turns in enumerate(sessions):
+        confirmed: list[str] = []
+        for turn_index, (buyer, candidate, summaries, public_policy) in enumerate(turns):
+            confirmed.append(buyer)
+            report = evaluate_final_chat_reply(
+                candidate,
+                confirmed_user_messages=confirmed,
+                policy_question_messages=[buyer],
+                tool_summaries=summaries,
+                public_sales_policy=public_policy,
+            )
+            if session_index == 2 and turn_index == 0:
+                assert any(item.error_code == "CHAT_REPLY_STRUCTURED_OUTPUT" for item in report.blocking_results)
+            else:
+                assert not report.blocking_results, (session_index, turn_index, report.blocking_results)
+
+    policy_followup = evaluate_final_chat_reply(
+        sessions[0][1][1],
+        confirmed_user_messages=[sessions[0][0][0], sessions[0][1][0]],
+        policy_question_messages=[sessions[0][1][0]],
+        tool_summaries=[],
+        public_sales_policy=policy,
+    )
+    assert not any(item.error_code == "CHAT_REPLY_MISSING_POLICY_FACT" for item in policy_followup.results)
 
 
 def test_policy_requirements_only_use_pending_buyer_turn_not_old_history():

@@ -8,12 +8,14 @@ import pytest
 from common.agent.context_builder import ContextHistoryMessage, merge_context_history, stable_prefix_hash
 from common.agent.policies import (
     ReplyGroupError,
+    SAFETY_REGISTRY_VERSION,
     default_safety_policy_rules,
     normalize_reply_group,
     public_sales_policy_snapshot,
     reconcile_safety_validation_checks,
     render_public_sales_policy_prompt,
     safety_rule_codes_for_validation_code,
+    safety_policy_hash,
     upgrade_safety_policy_rules,
     validate_safety_policy_rules,
     render_safety_policy_prompt,
@@ -159,13 +161,16 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert len([rule for rule in rules if rule["hard_rule"]]) == 6
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v5"
+    assert len([rule for rule in rules if rule["hard_rule"]]) == 7
     assert {rule["code"] for rule in rules} >= {
         "grounded_product_claims",
         "quote_bound_prices",
         "plain_text_reply",
         "single_clarifying_question",
+        "technical_identity_forbidden",
     }
+    assert next(rule for rule in rules if rule["code"] == "technical_identity_forbidden")["hard_rule"] is True
     tampered = [dict(rule) for rule in rules]
     next(rule for rule in tampered if rule["hard_rule"])["enabled"] = False
     with pytest.raises(ValueError, match="hard_rule_locked"):
@@ -223,6 +228,117 @@ def test_hard_rule_severity_is_locked_and_owner_keywords_are_additive() -> None:
     assert saved["severity"] == "error"
     assert "authorization" in saved["system_required_keywords"]
     assert set(saved["effective_keywords"]) >= {"authorization", "内部暗号"}
+
+
+def test_owner_keywords_only_exist_on_forbidden_term_checkers() -> None:
+    rules = default_safety_policy_rules()
+    for rule in rules:
+        has_keyword_checker = "forbidden_terms" in rule["detection_contract"]["checker_types"]
+        assert ("owner_keywords" in rule["editable_fields"]) is has_keyword_checker
+
+    plain_text = next(rule for rule in rules if rule["code"] == "plain_text_reply")
+    plain_text["owner_keywords"] = ["不应被接受"]
+    with pytest.raises(ValueError, match="safety_rule_field_locked"):
+        validate_safety_policy_rules(rules)
+
+
+@pytest.mark.parametrize(
+    "keywords",
+    [
+        ["AUTHORIZATION"],
+        ["内部暗号", "内部暗号"],
+    ],
+)
+def test_owner_keywords_reject_system_or_case_insensitive_duplicates(
+    keywords: list[str],
+) -> None:
+    rules = default_safety_policy_rules()
+    target = next(rule for rule in rules if rule["code"] == "internal_instruction_redaction")
+    target["owner_keywords"] = keywords
+    with pytest.raises(ValueError, match="safety_rule_keyword_duplicate"):
+        validate_safety_policy_rules(rules)
+
+
+@pytest.mark.parametrize(
+    ("code", "field", "value"),
+    [
+        ("reply_segment_count", "value", 0),
+        ("reply_segment_count", "value", 4),
+        ("reply_total_length", "value", 39),
+        ("reply_total_length", "value", 181),
+        ("single_clarifying_question", "value", 2),
+        ("bounded_auto_correction", "value", 2),
+    ],
+)
+def test_safety_rule_parameters_reject_values_outside_registered_bounds(code: str, field: str, value: int) -> None:
+    rules = default_safety_policy_rules()
+    next(rule for rule in rules if rule["code"] == code)[field] = value
+    with pytest.raises(ValueError, match="safety_rule_value_invalid"):
+        validate_safety_policy_rules(rules)
+
+
+def test_safety_rule_segment_length_rejects_inverted_range() -> None:
+    rules = default_safety_policy_rules()
+    target = next(rule for rule in rules if rule["code"] == "reply_segment_length")
+    target.update(min_value=40, max_value=20)
+    with pytest.raises(ValueError, match="safety_rule_value_invalid"):
+        validate_safety_policy_rules(rules)
+
+
+def test_v4_upgrade_locks_technical_identity_and_drops_unsupported_keywords() -> None:
+    legacy = default_safety_policy_rules()
+    technical = next(rule for rule in legacy if rule["code"] == "technical_identity_forbidden")
+    technical.update(hard_rule=False, enabled=False, severity="warning")
+    plain_text = next(rule for rule in legacy if rule["code"] == "plain_text_reply")
+    plain_text["owner_keywords"] = ["旧版无效关键词"]
+
+    upgraded = upgrade_safety_policy_rules(legacy, "agent-safety-v4")
+
+    technical = next(rule for rule in upgraded if rule["code"] == "technical_identity_forbidden")
+    plain_text = next(rule for rule in upgraded if rule["code"] == "plain_text_reply")
+    assert technical["hard_rule"] is True and technical["enabled"] is True and technical["severity"] == "error"
+    assert plain_text["owner_keywords"] == []
+
+
+@pytest.mark.asyncio
+async def test_identical_v5_safety_policy_save_does_not_bump_version() -> None:
+    from app.api.routes.agent import update_safety_policy
+    from common.schemas.agent_policy import SafetyPolicyInput
+
+    rules = default_safety_policy_rules()
+    row = SimpleNamespace(
+        platform_user_id=7,
+        version=4,
+        registry_version=SAFETY_REGISTRY_VERSION,
+        policy_hash=safety_policy_hash(rules),
+        rules_json=rules,
+        created_at=None,
+        updated_at=None,
+    )
+
+    class Result:
+        def scalar_one_or_none(self):
+            return row
+
+    class Session:
+        commits = 0
+        async def execute(self, _query):
+            return Result()
+        async def commit(self):
+            self.commits += 1
+        async def refresh(self, _row):
+            raise AssertionError("no-op save must not refresh or write")
+
+    session = Session()
+    response = await update_safety_policy(
+        SafetyPolicyInput(expected_version=4, overrides=[]),
+        current=SimpleNamespace(id=7),
+        session=session,
+    )
+
+    assert response.version == 4
+    assert response.registry_version == SAFETY_REGISTRY_VERSION
+    assert session.commits == 0
 
 
 def test_safety_registry_keeps_definitions_fixed_and_persists_behavior_settings() -> None:
