@@ -121,6 +121,14 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 
 因此，规则名是**审计归属与 Prompt/配置投影**，真正的“命中”是上述字符串包含、正则 `search/findall/fullmatch`、长度/计数比较、DTO evidence 集成员判断、Quote 字段比较和 Reply Group 结构检查。`final_boundary_revalidation` 与 `bounded_auto_correction` 是 Runtime 流程控制，不对应一个文本正则；前者保证每次都重检，后者决定最多追加几次模型修正。
 
+#### `CHAT_REPLY_MISSING_POLICY_FACT` 的精确算法
+
+唯一抛出点在 `common/agent/output_policy.py:465-469`，且只在前面的格式、保密、未授权承诺检查均未短路时执行。Runtime 传入的 `questions` 是“已合并历史中全部 user 消息 + 当前 buyer 消息”的换行拼接，不只取当前一句。`public_sales_policy_fallback(questions, public_sales_policy)` 随后按子串包含判断买家是否问过政策主题：包含任一“运费/邮费/包邮”则要求 `shipping_policy` 和（存在时）`fixed_shipping_fee`；包含“发货/多久”则要求 `dispatch_policy`；包含“售后/质保”则要求 `after_sales_policy`；包含“退货/能退/退款”则要求 `return_policy`。每个主题的非空字段以中文逗号合并，主题之间以全角分号合并；若主题数超过 3，第三段及之后再以中文逗号合并。
+
+最后执行等价于：`required = public_sales_policy_fallback(questions, policy)`；若 `required` 非空，取 `required.split("；")` 的第一段 `phrase` 使得 `phrase not in candidate_text`，立即 `raise ChatReplyValidationError("CHAT_REPLY_MISSING_POLICY_FACT")`。它是**精确子串包含**，不是语义相似度、LLM 评分或正则模糊匹配；也不把缺失短语保存到 error evidence，仅保存检查对象“买家明确询问的公开销售政策”。例如当前策略要求“运费由买家承担，固定运费12元；24小时内发货；仅质量问题支持退货”，而候选只包含前两段时，第三段不在候选中，必定命中该码。
+
+此错误码在 `common/agent/policies.py` 唯一映射到 `policy_grounded_service_claims`。Runtime 收到后给模型的修正指令是“逐项回答买家明确询问的运费、发货、售后或退货政策，且只能逐字使用当前公开销售策略”；修正耗尽后使用同一个 `public_sales_policy_fallback(content, public_sales)` 生成 fallback，并仍用同一校验器复验，所以政策快照为空、主题短语漏答或历史问过的主题未覆盖时都不会被 fallback 绕过。
+
 可配置规则关闭时，动态 Prompt 与逐规则失败投影会跳过该规则；但这不总是等同于移除全部基础边界：总长、片段数与片段长度会回退到代码默认上限（分别由 160/180/220、3、60 等边界共同约束），而商品、价格、保密、服务承诺和最终复验始终 fail-closed。只有 Markdown 和澄清问号计数在当前最终校验器中直接按 `enabled` 开关跳过。
 
 #### 最近运行态例证（脱敏）
