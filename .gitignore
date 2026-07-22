@@ -20,6 +20,9 @@
 **/env/
 **/ENV/
 
+# Backend Web 本地 uv 解析产物（该服务当前不以 lockfile 管理依赖）
+/backend-web/uv.lock
+
 # 字节码缓存
 **/__pycache__/
 *.py[cod]
