@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
+  Activity,
+  AlertTriangle,
   Archive,
   BookOpenCheck,
   Check,
+  CheckCircle2,
   ChevronRight,
+  Clock3,
+  Database,
   History,
   Loader2,
   MessageCircleQuestion,
@@ -14,7 +19,7 @@ import {
   Sparkles,
   Wand2,
 } from 'lucide-react'
-import { getChatAccounts, getConversations, type ChatAccount, type Conversation } from '@/api/chatNew'
+import { getConversations, type ChatAccount, type Conversation } from '@/api/chatNew'
 import {
   approvePolicyCandidate,
   correctMessageOrigin,
@@ -23,6 +28,7 @@ import {
   dismissUnansweredReview,
   generatePolicyCandidates,
   getPolicyCandidate,
+  getSyncOverview,
   getSyncRuns,
   getSyncStatus,
   getUnansweredReview,
@@ -34,13 +40,15 @@ import {
   listUnansweredReviews,
   rejectPolicyCandidate,
   reviseReviewedPolicy,
-  syncConversationList,
+  syncAccounts as syncAccountHistory,
   syncConversationMessages,
   type CanonicalConversation,
   type CanonicalMessage,
   type PolicyCandidate,
   type ReviewedPolicy,
   type SyncRun,
+  type SyncOverview,
+  type SyncOverviewAccount,
   type SyncStatus,
   type UnansweredReview,
 } from '@/api/conversationSync'
@@ -56,7 +64,7 @@ import {
   agentSecondaryButtonClass,
 } from './AgentPageLayout'
 
-type Workspace = 'improve' | 'history' | 'review' | 'published'
+type Workspace = 'sync' | 'improve' | 'history' | 'review' | 'published'
 
 const PAGE_SIZE = 8
 const localTime = (value?: string | null) => value ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`).toLocaleString('zh-CN', { hour12: false }) : '—'
@@ -67,6 +75,8 @@ const intentLabel: Record<string, string> = { general: '通用咨询', price: '�
 const stageLabel: Record<string, string> = { reply_validation: '回复校验', tool_grounding: '商品工具', provider: '模型调用', answer_deferred: '回答留待改进' }
 const confidenceLabel: Record<string, string> = { high: '高置信', medium: '中置信', low: '低置信' }
 const reconciliationLabel: Record<string, string> = { matched: '已匹配', ambiguous: '待核对', unmatched: '未匹配' }
+const syncStateLabel: Record<string, string> = { never: '尚未同步', queued: '排队中', running: '同步中', completed: '已完成', partial: '待续传', failed: '异常' }
+const syncModeLabel: Record<string, string> = { batch: '账号批次', initial_backfill: '首次全量', resume_backfill: '继续全量', resume_window: '继续日窗口', incremental_day: '最近 1 天' }
 
 export const policyDisplayTitle = (instructions: string) => {
   const normalized = instructions.replace(/\s+/g, ' ').trim()
@@ -118,9 +128,10 @@ function Badge({ children, tone = 'slate' }: { children: ReactNode; tone?: 'slat
 }
 
 export function ConversationPolicyPage() {
-  const [workspace, setWorkspace] = useState<Workspace>('improve')
+  const [workspace, setWorkspace] = useState<Workspace>('sync')
   const [accounts, setAccounts] = useState<ChatAccount[]>([])
   const [accountId, setAccountId] = useState('')
+  const [syncOverview, setSyncOverview] = useState<SyncOverview>({ summary: { account_total: 0, account_completed: 0, account_attention: 0, conversation_total: 0, message_total: 0 }, items: [] })
   const [syncStatus, setSyncStatus] = useState<SyncStatus[]>([])
   const [syncRuns, setSyncRuns] = useState<SyncRun[]>([])
   const [conversations, setConversations] = useState<CanonicalConversation[]>([])
@@ -146,10 +157,19 @@ export function ConversationPolicyPage() {
   const load = useCallback(async () => {
     setError(null)
     try {
-      const accountPage = await getChatAccounts(1, 100)
-      const resolved = accountId || accountPage.data[0]?.account_id || ''
-      setAccounts(accountPage.data)
-      if (!accountId && resolved) setAccountId(resolved)
+      const overviewPage = await getSyncOverview()
+      const allowedIds = new Set(overviewPage.items.map(row => row.account_id))
+      const scopedAccounts: ChatAccount[] = overviewPage.items.map(row => ({
+        account_id: row.account_id,
+        display_name: row.display_name,
+        remark: '',
+        connected: false,
+        status: row.account_status,
+      }))
+      const resolved = allowedIds.has(accountId) ? accountId : scopedAccounts[0]?.account_id || ''
+      setAccounts(scopedAccounts)
+      setSyncOverview(overviewPage)
+      if (accountId !== resolved) setAccountId(resolved)
       const [status, runs, conversationPage, ambiguousPage, unansweredPage, candidatePage, policyPage] = await Promise.all([
         getSyncStatus(resolved || undefined), getSyncRuns(resolved || undefined), listCanonicalConversations(resolved || undefined, 50, 0),
         listAmbiguousMessages(), listUnansweredReviews('open', 50, 0), listPolicyCandidates('pending', 50, 0), listReviewedPolicies(),
@@ -159,7 +179,47 @@ export function ConversationPolicyPage() {
     } catch (reason) { setError(getApiErrorMessage(reason, '工作台数据加载失败')) }
   }, [accountId])
 
+  const loadSyncProgress = useCallback(async () => {
+    try {
+      const [overviewPage, status, runs, conversationPage] = await Promise.all([
+        getSyncOverview(),
+        getSyncStatus(accountId || undefined),
+        getSyncRuns(accountId || undefined),
+        listCanonicalConversations(accountId || undefined, 50, 0),
+      ])
+      setSyncOverview(overviewPage)
+      setSyncStatus(status.items)
+      setSyncRuns(runs.items)
+      setConversations(conversationPage.items)
+    } catch (reason) {
+      setError(getApiErrorMessage(reason, '同步进度刷新失败'))
+    }
+  }, [accountId])
+
   useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (!syncOverview.items.some(row => ['queued', 'running'].includes(row.latest_run?.status || ''))) return
+    let stopped = false
+    let timer = 0
+    const schedule = () => {
+      timer = window.setTimeout(async () => {
+        await loadSyncProgress()
+        if (!stopped) schedule()
+      }, document.hidden ? 30000 : 5000)
+    }
+    const onVisibilityChange = () => {
+      window.clearTimeout(timer)
+      if (!document.hidden) void loadSyncProgress()
+      schedule()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    schedule()
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [loadSyncProgress, syncOverview.items])
   useEffect(() => {
     if (!accountId) return setLiveConversations({})
     let active = true
@@ -204,16 +264,17 @@ export function ConversationPolicyPage() {
   return <AgentPageShell workspace>
     <AgentFeedbackNotice message={feedback}/>
     {error && <SafeErrorPanel title="会话学习工作台操作失败" detail={error}/>}
-    <AgentPageHeader title="会话与策略" description="从只读历史会话学习人工回复方式，处理回答盲区，审核后才会进入 Runtime。" actions={<>
+    <AgentPageHeader title="会话与策略" actions={<>
       <select id="conversation-policy-account" name="conversation_policy_account" aria-label="同步账号" className={`${agentFieldClass} !mt-0 h-9 w-48 py-1.5`} value={accountId} onChange={event => setAccountId(event.target.value)}>{accounts.map(row => <option key={row.account_id} value={row.account_id}>{row.display_name || row.remark || row.account_id}</option>)}</select>
       <button type="button" className={agentSecondaryButtonClass} disabled={!!busy} onClick={() => void perform('refresh', async () => load(), '数据已刷新')}><RefreshCw size={15}/>刷新</button>
-      <button type="button" className={agentPrimaryButtonClass} disabled={!accountId || !!busy} onClick={() => void perform('sync', () => syncConversationList(accountId), '会话列表同步完成')}>{busy === 'sync' ? <Loader2 className="animate-spin" size={15}/> : <MessagesSquare size={15}/>}同步会话</button>
+      <button type="button" className={agentSecondaryButtonClass} disabled={!accountId || !!busy} onClick={() => void perform('sync-current', () => syncAccountHistory([accountId]), '当前账号已进入同步队列')}>{busy === 'sync-current' ? <Loader2 className="animate-spin" size={15}/> : <MessagesSquare size={15}/>}同步当前账号</button>
+      <button type="button" className={agentPrimaryButtonClass} disabled={!accounts.length || !!busy} onClick={() => void perform('sync-all', () => syncAccountHistory(), '全部账号已进入同步队列')}>{busy === 'sync-all' ? <Loader2 className="animate-spin" size={15}/> : <Database size={15}/>}同步全部账号</button>
     </>}/>
 
     <section className="flex h-12 items-center justify-between rounded-xl border border-slate-200 bg-white px-3 shadow-sm dark:border-slate-700 dark:bg-slate-800">
       <nav className="flex h-full items-center gap-1" aria-label="会话策略工作区">
         {([
-          ['improve', '回答盲区', unanswered.length, Wand2], ['history', '会话学习', ambiguous.length, History],
+          ['sync', '同步中心', syncOverview.summary.account_attention, Activity], ['improve', '回答盲区', unanswered.length, Wand2], ['history', '会话学习', ambiguous.length, History],
           ['review', '策略审核', candidates.length, ShieldCheck], ['published', '已发布策略', policies.filter(row => row.status === 'published' && !row.effective_until).length, BookOpenCheck],
         ] as const).map(([value, label, count, Icon]) => <button key={value} type="button" aria-current={workspace === value ? 'page' : undefined} className={`relative inline-flex h-full items-center gap-2 px-3 text-sm font-semibold transition ${workspace === value ? 'text-emerald-800 dark:text-emerald-200' : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'}`} onClick={() => setWorkspace(value)}><Icon size={15}/>{label}<Badge tone={count ? 'amber' : 'slate'}>{count}</Badge>{workspace === value && <span className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-emerald-600"/>}</button>)}
       </nav>
@@ -221,6 +282,7 @@ export function ConversationPolicyPage() {
     </section>
 
     <main className="min-h-0 flex-1">
+      {workspace === 'sync' && <SyncWorkspace overview={syncOverview} selectedAccountId={accountId} onSelectAccount={setAccountId} conversations={conversations} runs={syncRuns} />}
       {workspace === 'improve' && <div className="grid h-full min-h-0 grid-cols-[minmax(300px,.72fr)_minmax(430px,1.08fr)_minmax(330px,.78fr)] gap-3">
         <Pane title="待改进问题" meta={<Badge tone={unanswered.length ? 'amber' : 'emerald'}>{unanswered.length} 条</Badge>}>
           {unanswered.length === 0 ? <Empty title="当前没有回答盲区" detail="模型失败或只能保守回答时，会把原问题、上下文和安全商品证据放到这里。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{unanswered.map(row => <button key={row.id} type="button" className={`w-full px-4 py-3 text-left transition ${selectedUnanswered?.id === row.id ? 'bg-emerald-50 dark:bg-emerald-950/25' : 'hover:bg-slate-50 dark:hover:bg-slate-900/30'}`} onClick={() => void openUnanswered(row)}><div className="flex items-center justify-between gap-3"><Badge tone={row.failure_stage === 'answer_deferred' ? 'amber' : 'rose'}>{stageLabel[row.failure_stage] || row.failure_stage}</Badge><time className="text-[10px] text-slate-400">{localTime(row.created_at)}</time></div><p className="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-slate-900 dark:text-white">{row.buyer_message}</p><div className="mt-2 flex items-center justify-between text-[11px] text-slate-400"><span>Run #{row.agent_run_id}</span><ChevronRight size={14}/></div></button>)}</div>}
@@ -264,6 +326,76 @@ export function ConversationPolicyPage() {
       </div>}
     </main>
   </AgentPageShell>
+}
+
+function syncTone(state: string): 'slate' | 'amber' | 'emerald' | 'rose' | 'sky' {
+  if (state === 'completed' || state === 'success') return 'emerald'
+  if (state === 'failed') return 'rose'
+  if (state === 'running' || state === 'queued') return 'sky'
+  if (state === 'partial') return 'amber'
+  return 'slate'
+}
+
+function SyncWorkspace({
+  overview,
+  selectedAccountId,
+  onSelectAccount,
+  conversations,
+  runs,
+}: {
+  overview: SyncOverview
+  selectedAccountId: string
+  onSelectAccount: (accountId: string) => void
+  conversations: CanonicalConversation[]
+  runs: SyncRun[]
+}) {
+  const selected = overview.items.find(row => row.account_id === selectedAccountId)
+  const metrics = [
+    ['可同步账号', overview.summary.account_total, Database],
+    ['已完整账号', overview.summary.account_completed, CheckCircle2],
+    ['需要关注', overview.summary.account_attention, AlertTriangle],
+    ['本地会话', overview.summary.conversation_total, MessagesSquare],
+    ['本地消息', overview.summary.message_total, History],
+  ] as const
+  return <div className="flex h-full min-h-0 flex-col gap-3">
+    <section className="grid shrink-0 grid-cols-5 gap-3">
+      {metrics.map(([label, value, Icon]) => <div key={label} className="flex h-16 items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-sm shadow-slate-950/[0.03] dark:border-slate-700 dark:bg-slate-800"><span className="grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-200"><Icon size={16}/></span><div><p className="text-[11px] font-semibold text-slate-500">{label}</p><p className="mt-0.5 text-xl font-black tabular-nums text-slate-950 dark:text-white">{value.toLocaleString()}</p></div></div>)}
+    </section>
+    <div className="grid min-h-0 flex-1 grid-cols-[minmax(380px,.72fr)_minmax(680px,1.28fr)] gap-3">
+      <Pane title="账号同步状态" meta={<Badge tone={overview.summary.account_attention ? 'amber' : 'emerald'}>{overview.items.length} 个账号</Badge>}>
+        {overview.items.length === 0 ? <Empty title="没有可同步账号" detail="当前用户没有带有效 Cookie 的在线聊天账号。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{overview.items.map(account => <AccountSyncRow key={account.account_id} account={account} active={account.account_id === selectedAccountId} onClick={() => onSelectAccount(account.account_id)}/>)}</div>}
+      </Pane>
+      <Pane title={selected ? `${selected.display_name} · 同步明细` : '同步明细'} meta={selected && <Badge tone={syncTone(selected.sync_state)}>{syncStateLabel[selected.sync_state] || selected.sync_state}</Badge>}>
+        {!selected ? <Empty title="选择账号查看同步明细" detail="可查看每个会话的回填进度、消息数量和最近运行记录。"/> : <div className="space-y-5 p-5">
+          <section className="grid grid-cols-4 gap-3">
+            {[['会话', selected.conversation_total], ['消息', selected.message_total], ['待同步', selected.conversation_pending], ['续传范围', selected.resumable_scope_count]].map(([label, value]) => <div key={String(label)} className="rounded-xl bg-slate-50 px-3 py-3 dark:bg-slate-900/40"><p className="text-[10px] font-bold text-slate-400">{label}</p><p className="mt-1 text-lg font-black tabular-nums text-slate-900 dark:text-white">{value}</p></div>)}
+          </section>
+          <section>
+            <div className="mb-2 flex items-center justify-between"><h3 className="text-xs font-black text-slate-700 dark:text-slate-200">会话回填状态</h3><span className="text-[10px] text-slate-400">当前显示最近 {conversations.length} 个会话</span></div>
+            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
+              <div className="grid grid-cols-[minmax(200px,1fr)_90px_110px_150px] gap-3 bg-slate-50 px-3 py-2 text-[10px] font-bold text-slate-500 dark:bg-slate-900/50"><span>会话</span><span>消息</span><span>状态</span><span>最近成功</span></div>
+              {conversations.length === 0 ? <p className="px-3 py-6 text-center text-xs text-slate-400">尚未发现会话</p> : conversations.map(row => { const state = row.message_sync?.last_error_code ? 'failed' : row.message_sync?.resumable || row.needs_message_sync ? 'partial' : row.message_sync?.backfill_completed ? 'completed' : 'never'; return <div key={row.id} className="grid grid-cols-[minmax(200px,1fr)_90px_110px_150px] items-center gap-3 border-t border-slate-100 px-3 py-2.5 text-xs dark:border-slate-700"><div className="min-w-0"><p className="truncate font-bold text-slate-800 dark:text-slate-100">{row.counterparty_name || row.item_title || '未命名会话'}</p><p className="mt-0.5 truncate text-[10px] text-slate-400">{row.platform_conversation_id}</p></div><span className="font-bold tabular-nums text-slate-700 dark:text-slate-200">{row.message_count}</span><Badge tone={syncTone(state)}>{syncStateLabel[state]}</Badge><time className="text-[10px] text-slate-400">{localTime(row.message_sync?.last_success_at)}</time></div> })}
+            </div>
+          </section>
+          <section>
+            <div className="mb-2 flex items-center justify-between"><h3 className="text-xs font-black text-slate-700 dark:text-slate-200">最近运行</h3><span className="text-[10px] text-slate-400">首次全量完成后，固定回看最近 1 天</span></div>
+            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
+              <div className="grid grid-cols-[120px_110px_100px_minmax(190px,1fr)_80px_150px] gap-3 bg-slate-50 px-3 py-2 text-[10px] font-bold text-slate-500 dark:bg-slate-900/50"><span>范围</span><span>模式</span><span>结果</span><span>读入 / 新增 / 更新 / 去重</span><span>页数</span><span>开始时间</span></div>
+              {runs.length === 0 ? <p className="px-3 py-6 text-center text-xs text-slate-400">尚无同步运行记录</p> : runs.slice(0, 20).map(run => <div key={run.sync_run_id} className="grid grid-cols-[120px_110px_100px_minmax(190px,1fr)_80px_150px] items-center gap-3 border-t border-slate-100 px-3 py-2.5 text-xs dark:border-slate-700"><span className="truncate font-semibold text-slate-700 dark:text-slate-200">{run.scope === 'account_batch' ? '账号批次' : run.scope === 'conversations' ? '会话列表' : '聊天消息'}</span><span className="text-[11px] text-slate-500">{syncModeLabel[run.sync_mode] || run.sync_mode}</span><div className="min-w-0"><Badge tone={syncTone(run.status)}>{syncStateLabel[run.status] || run.status}</Badge>{run.error_code && <p className="mt-1 truncate font-mono text-[9px] text-rose-600" title={run.error_code}>{run.error_code}</p>}</div><span className="tabular-nums text-slate-600 dark:text-slate-300">{run.fetched_count} / {run.inserted_count} / {run.updated_count} / {run.deduplicated_count}</span><span className="inline-flex items-center gap-1 tabular-nums text-slate-500"><Clock3 size={12}/>{run.page_count}{run.truncated ? '+' : ''}</span><time className="text-[10px] text-slate-400">{localTime(run.started_at)}</time></div>)}
+            </div>
+          </section>
+        </div>}
+      </Pane>
+    </div>
+  </div>
+}
+
+function AccountSyncRow({ account, active, onClick }: { account: SyncOverviewAccount; active: boolean; onClick: () => void }) {
+  return <button type="button" className={`w-full px-4 py-3 text-left transition ${active ? 'bg-emerald-50 dark:bg-emerald-950/25' : 'hover:bg-slate-50 dark:hover:bg-slate-900/30'}`} onClick={onClick}>
+    <div className="flex items-center justify-between gap-3"><strong className="truncate text-sm text-slate-900 dark:text-white">{account.display_name}</strong><Badge tone={syncTone(account.sync_state)}>{syncStateLabel[account.sync_state] || account.sync_state}</Badge></div>
+    <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] text-slate-500"><span>会话 <b className="text-slate-800 dark:text-slate-100">{account.conversation_total}</b></span><span>消息 <b className="text-slate-800 dark:text-slate-100">{account.message_total}</b></span><span>待处理 <b className={account.conversation_pending ? 'text-amber-700' : 'text-slate-800 dark:text-slate-100'}>{account.conversation_pending}</b></span></div>
+    <div className="mt-2 flex items-center justify-between gap-3 text-[10px] text-slate-400"><span className="min-w-0 truncate" title={account.latest_run?.error_code || undefined}>{account.latest_run?.error_code || (account.failed_scope_count ? `${account.failed_scope_count} 个范围异常` : account.resumable_scope_count ? `${account.resumable_scope_count} 个范围可续传` : '只读同步')}</span><time className="shrink-0">{localTime(account.last_attempt_at)}</time></div>
+  </button>
 }
 
 function inferIntent(message: string) {

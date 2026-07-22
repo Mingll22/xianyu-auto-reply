@@ -7,7 +7,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -140,6 +140,7 @@ class ConversationSyncSettings:
     page_size: int = 50
     max_pages: int = 20
     overlap_seconds: int = 300
+    lookback_days: int = 1
     reconciliation_window_seconds: int = 120
     automatic_reply_match_window_seconds: int = AUTO_REPLY_MATCH_WINDOW_SECONDS
     lock_seconds: int = 180
@@ -151,6 +152,7 @@ class ConversationSyncSettings:
             page_size=settings.conversation_sync_page_size,
             max_pages=settings.conversation_sync_max_pages,
             overlap_seconds=settings.conversation_sync_overlap_seconds,
+            lookback_days=max(1, settings.conversation_sync_lookback_days),
             reconciliation_window_seconds=settings.conversation_reconciliation_window_seconds,
             lock_seconds=settings.conversation_sync_lock_seconds,
         )
@@ -163,10 +165,49 @@ class SyncCounters:
     updated: int = 0
     deduplicated: int = 0
     ambiguous: int = 0
+    page_count: int = 0
+    truncated: bool = False
     events: dict[str, int] = field(default_factory=dict)
 
     def event(self, name: str, amount: int = 1) -> None:
         self.events[name] = self.events.get(name, 0) + amount
+
+
+@dataclass(frozen=True)
+class SyncWindow:
+    mode: str
+    start_at: datetime | None
+    end_at: datetime
+    resume_cursor: str | None
+
+
+def plan_sync_window(
+    cursor: ConversationSyncCursor,
+    *,
+    started_at: datetime,
+    lookback_days: int,
+) -> SyncWindow:
+    """Choose a durable full-backfill, resume, or day-overlap window."""
+    if cursor.remote_cursor:
+        return SyncWindow(
+            mode="resume_window" if cursor.backfill_completed else "resume_backfill",
+            start_at=cursor.active_window_start_at,
+            end_at=cursor.active_window_end_at or started_at,
+            resume_cursor=cursor.remote_cursor,
+        )
+    if not cursor.backfill_completed:
+        return SyncWindow(
+            mode="initial_backfill",
+            start_at=None,
+            end_at=started_at,
+            resume_cursor=None,
+        )
+    return SyncWindow(
+        mode="incremental_day",
+        start_at=started_at - timedelta(days=lookback_days),
+        end_at=started_at,
+        resume_cursor=None,
+    )
 
 
 def default_remote_origin(message: RemoteMessage, identity_confidence: str) -> dict[str, object]:
@@ -215,16 +256,29 @@ class ConversationSyncService:
         self.provider = provider
         self.settings = settings or ConversationSyncSettings.configured()
 
-    async def sync_conversations(self, *, trigger_source: str = "manual") -> ConversationSyncRun:
+    async def sync_conversations(
+        self,
+        *,
+        trigger_source: str = "manual",
+        batch_id: str | None = None,
+        window_end_at: datetime | None = None,
+    ) -> ConversationSyncRun:
         return await self._with_run_and_lock(
             scope="conversations",
             platform_conversation_id=None,
             trigger_source=trigger_source,
+            batch_id=batch_id,
+            window_end_at=window_end_at,
             operation=self._sync_conversations_locked,
         )
 
     async def sync_messages(
-        self, *, platform_conversation_id: str, trigger_source: str = "manual"
+        self,
+        *,
+        platform_conversation_id: str,
+        trigger_source: str = "manual",
+        batch_id: str | None = None,
+        window_end_at: datetime | None = None,
     ) -> ConversationSyncRun:
         if not platform_conversation_id or len(platform_conversation_id) > 160:
             raise ConversationSyncError("CONVERSATION_SYNC_INVALID_ID", "会话 ID 无效")
@@ -236,20 +290,32 @@ class ConversationSyncService:
             scope="messages",
             platform_conversation_id=platform_conversation_id,
             trigger_source=trigger_source,
+            batch_id=batch_id,
+            window_end_at=window_end_at,
             operation=operation,
         )
 
     async def _with_run_and_lock(
-        self, *, scope: str, platform_conversation_id: str | None, trigger_source: str, operation
+        self,
+        *,
+        scope: str,
+        platform_conversation_id: str | None,
+        trigger_source: str,
+        batch_id: str | None,
+        window_end_at: datetime | None,
+        operation,
     ) -> ConversationSyncRun:
         started = utc_now()
+        effective_window_end = window_end_at or started
         run = ConversationSyncRun(
             sync_run_id=uuid.uuid4().hex,
             platform_user_id=self.platform_user_id,
             account_id=self.account_id,
             scope=scope,
             platform_conversation_id=platform_conversation_id,
+            batch_id=batch_id,
             trigger_source=trigger_source,
+            window_end_at=effective_window_end,
             started_at=started,
             status="running",
             safe_event_counts_json={"sync_started": 1},
@@ -277,12 +343,15 @@ class ConversationSyncService:
                 if not lock.is_locked:
                     raise ConversationSyncError("CONVERSATION_SYNC_LOCKED", "同一同步范围已有任务运行")
                 await operation(run, counters)
-                run.status = "success"
+                run.status = "partial" if counters.truncated else "success"
                 run.finished_at = utc_now()
                 self._apply_counters(run, counters)
                 await self.session.commit()
                 return run
         except Exception as exc:
+            failed_sync_mode = run.sync_mode
+            failed_window_start_at = run.window_start_at
+            failed_window_end_at = run.window_end_at
             await self.session.rollback()
             persisted = (
                 await self.session.execute(
@@ -290,6 +359,9 @@ class ConversationSyncService:
                 )
             ).scalar_one()
             persisted.status = "failed"
+            persisted.sync_mode = failed_sync_mode
+            persisted.window_start_at = failed_window_start_at
+            persisted.window_end_at = failed_window_end_at
             persisted.finished_at = utc_now()
             persisted.error_code = getattr(exc, "code", "CONVERSATION_SYNC_FAILED")
             counters.event("sync_failed")
@@ -307,6 +379,8 @@ class ConversationSyncService:
         run.updated_count = counters.updated
         run.deduplicated_count = counters.deduplicated
         run.ambiguous_count = counters.ambiguous
+        run.page_count = counters.page_count
+        run.truncated = counters.truncated
         run.safe_event_counts_json = dict(counters.events)
 
     async def _cursor(self, scope: str, platform_conversation_id: str | None) -> ConversationSyncCursor:
@@ -346,23 +420,30 @@ class ConversationSyncService:
         self, run: ConversationSyncRun, counters: SyncCounters
     ) -> None:
         cursor_row = await self._cursor("conversations", None)
-        cutoff = (
-            cursor_row.watermark_at - timedelta(seconds=self.settings.overlap_seconds)
-            if cursor_row.watermark_at
-            else None
+        window = plan_sync_window(
+            cursor_row,
+            started_at=run.window_end_at or run.started_at,
+            lookback_days=self.settings.lookback_days,
         )
-        remote_cursor: str | None = None
+        run.sync_mode = window.mode
+        run.window_start_at = window.start_at
+        run.window_end_at = window.end_at
+        remote_cursor = window.resume_cursor
         newest_seen = cursor_row.watermark_at
+        completed = False
         for _ in range(self.settings.max_pages):
             page = await self.provider.list_conversations(
                 cursor=remote_cursor, limit=self.settings.page_size
             )
+            counters.page_count += 1
             conversations = [row for row in page.items if isinstance(row, RemoteConversation)]
             counters.fetched += len(conversations)
             counters.event("conversations_fetched", len(conversations))
             stop = False
             for remote in conversations:
-                if cutoff and remote.remote_updated_at and remote.remote_updated_at < cutoff:
+                if remote.remote_updated_at and remote.remote_updated_at > window.end_at:
+                    continue
+                if window.start_at and remote.remote_updated_at and remote.remote_updated_at < window.start_at:
                     stop = True
                     continue
                 row = (
@@ -419,11 +500,28 @@ class ConversationSyncService:
                 ):
                     newest_seen = remote.remote_updated_at
             remote_cursor = page.next_cursor
-            if stop or not page.has_more or not remote_cursor:
+            if page.has_more and not remote_cursor:
+                raise ConversationSyncError(
+                    "CONVERSATION_SYNC_INVALID_REMOTE_CURSOR",
+                    "会话列表分页游标缺失",
+                )
+            if stop or not page.has_more:
+                completed = True
                 break
-        cursor_row.remote_cursor = remote_cursor
+        if completed:
+            cursor_row.remote_cursor = None
+            cursor_row.active_window_start_at = None
+            cursor_row.active_window_end_at = None
+            cursor_row.backfill_completed = True
+        else:
+            cursor_row.remote_cursor = remote_cursor
+            cursor_row.active_window_start_at = window.start_at
+            cursor_row.active_window_end_at = window.end_at
+            counters.truncated = True
+            counters.event("page_limit_reached")
         cursor_row.watermark_at = newest_seen or utc_now()
-        cursor_row.last_success_at = utc_now()
+        if completed:
+            cursor_row.last_success_at = utc_now()
         cursor_row.consecutive_failures = 0
         cursor_row.last_error_code = None
         cursor_row.cursor_version += 1
@@ -455,25 +553,32 @@ class ConversationSyncService:
             await self.session.flush()
 
         cursor_row = await self._cursor("messages", platform_conversation_id)
-        cutoff = (
-            cursor_row.watermark_at - timedelta(seconds=self.settings.overlap_seconds)
-            if cursor_row.watermark_at
-            else None
+        window = plan_sync_window(
+            cursor_row,
+            started_at=run.window_end_at or run.started_at,
+            lookback_days=self.settings.lookback_days,
         )
-        remote_cursor: str | None = None
+        run.sync_mode = window.mode
+        run.window_start_at = window.start_at
+        run.window_end_at = window.end_at
+        remote_cursor = window.resume_cursor
         newest_seen = cursor_row.watermark_at
+        completed = False
         for _ in range(self.settings.max_pages):
             page = await self.provider.list_messages(
                 platform_conversation_id=platform_conversation_id,
                 cursor=remote_cursor,
                 limit=self.settings.page_size,
             )
+            counters.page_count += 1
             messages = [row for row in page.items if isinstance(row, RemoteMessage)]
             counters.fetched += len(messages)
             counters.event("messages_fetched", len(messages))
             stop = False
             for remote in messages:
-                if cutoff and remote.created_at < cutoff:
+                if remote.created_at > window.end_at:
+                    continue
+                if window.start_at and remote.created_at < window.start_at:
                     stop = True
                     continue
                 if remote.sender_role == "buyer":
@@ -484,13 +589,30 @@ class ConversationSyncService:
                 if newest_seen is None or remote.created_at > newest_seen:
                     newest_seen = remote.created_at
             remote_cursor = page.next_cursor
-            if stop or not page.has_more or not remote_cursor:
+            if page.has_more and not remote_cursor:
+                raise ConversationSyncError(
+                    "CONVERSATION_SYNC_INVALID_REMOTE_CURSOR",
+                    "聊天记录分页游标缺失",
+                )
+            if stop or not page.has_more:
+                completed = True
                 break
-        conversation.needs_message_sync = False
+        conversation.needs_message_sync = not completed
         conversation.last_message_at = newest_seen or conversation.last_message_at
-        cursor_row.remote_cursor = remote_cursor
+        if completed:
+            cursor_row.remote_cursor = None
+            cursor_row.active_window_start_at = None
+            cursor_row.active_window_end_at = None
+            cursor_row.backfill_completed = True
+        else:
+            cursor_row.remote_cursor = remote_cursor
+            cursor_row.active_window_start_at = window.start_at
+            cursor_row.active_window_end_at = window.end_at
+            counters.truncated = True
+            counters.event("page_limit_reached")
         cursor_row.watermark_at = newest_seen or utc_now()
-        cursor_row.last_success_at = utc_now()
+        if completed:
+            cursor_row.last_success_at = utc_now()
         cursor_row.consecutive_failures = 0
         cursor_row.last_error_code = None
         cursor_row.cursor_version += 1

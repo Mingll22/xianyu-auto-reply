@@ -13,7 +13,7 @@
 - 用户级 `AgentProductSource` 经 `ProductSourceRouter` 聚合当前 owner 全部已启用数据源，并幂等映射为受管理的数据源工具组；跨源商品与分类使用稳定 source-scoped ID，旧 `active_product_source_id` 只作为排序提示。HTTP 适配只允许服务端批准的只读 GET 工具类型，并在每次请求及重定向后执行 SSRF 校验。
 - 商品库存采集站代码已由当前仓库的 `services/inventory-reverse/` 接管，并由开发 Compose 作为 `inventory-reverse` 服务构建；不再依赖或挂载外部 `wang_shang_guan_jia_po` 仓库。容器内和宿主机地址均为 `http://inventory-reverse:18080` / `http://127.0.0.1:18080`。真实 SQLite 商品库已一次性导入 `inventory-reverse-data` named volume，运行期数据由当前 Compose 持久化，原项目目录不再作为运行或维护来源。当前开发 owner 已启用的库存 Product Source 使用 Compose 内地址，并以真实健康探针验证。
 - `ContextBuilder` 构造可哈希的安全 ContextEnvelope 元数据，`xy_agent_execution_events` 以稳定 sequence 保存 Debug/Runtime 共用的安全执行轨迹。
-- `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、重叠窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
+- `ConversationSyncProvider` 复用既有只读 IM 会话/消息接口；`ConversationSyncService` 以账号游标、会话游标、可恢复分页窗口、Redis 锁和远端唯一身份增量写入 Canonical Conversation Store。首次同步持续回填全部可读取历史，页数受限时持久化续传游标并标记 `partial`；完成后每批以同一开始时刻为上界，固定重叠读取最近 1 天。owner-scoped 批量入口将当前用户全部可用在线聊天账号和全部已发现会话放入后台批次，账号根运行与列表/消息子运行统一保存窗口、模式、页数、计数、截断和安全错误状态。远端消息事实与本地 Agent Run、Draft、Send Attempt provenance 字段级合并：规范化文本完全相等且自动回复记录与远端时间相差不超过 10 秒时确定归因为自动回复；Context 只读取合并后的 Canonical Message。
 - `ReplyPolicyMiningService` 只选择高置信人工消息或实质性人工修改差异，并将本次卖家回复前、上一条卖家消息后的最多 5 条连续买家咨询合并为同一学习上下文；没有买家上下文的卖家消息不进入样本。Extractor 返回的证据 ID 必须属于本次 owner-scoped 样本，候选以忽略标点、空白、大小写和 scope 展示差异的稳定键去重；重复候选合并真实证据 ID、支持数和置信度。候选经 owner-scoped 审核后形成版本化正式策略；Runtime 按账号、intent、商品、分类、触发模式和有效期有限召回，并保存 policy ID/version 选择证据。v6 不兼容旧回复策略内容，迁移直接清空旧候选与正式策略并保留 canonical 人工会话重新提炼。
 - `xy_agent_unanswered_reviews` 是回答盲区事实表：保存买家原始消息、有限历史上下文、最多 8 条安全商品证据、Run/会话关联和失败阶段；不保存完整 Prompt、reasoning、raw response、凭据、成本或库存数量。人工填写答案必须进入候选审核流程，不能直接注入 Runtime。
 - 账号平台身份由 `(owner_id, unb)` 唯一定位，`account_id` 是必须跨重新扫码保持不变的业务别名；历史 `unb` 空值账号仅可通过 Cookie 中的精确 `unb` 字段兼容认领，扫码与并发扫码都必须更新同一行而不能创建数字账号副本。IM 风控恢复只在可信的扫码、人工 Cookie 或密码认证成功后轮换 `XYAccount.metadata.credential_generation` 并重新开放自动尝试；普通 MTOP `Set-Cookie` 轮换不得重置连续失败断路器。项目自建验证浏览器必须在同名 Goofish Cookie 清理后加载 Worker 当前 Cookie 快照；外部 WSL Chrome 则保持其人工登录态且禁止注入项目 Cookie，执行验证前必须确认浏览器 `unb` 与目标账号一致，不一致时 fail-closed。两种模式下视觉动作完成仍不代表上游风控解除。
@@ -144,5 +144,5 @@ Debug 的产品定位是模拟真实闲鱼买家咨询，测试用例只预填�
 - 上游异常正文、URL、堆栈和数据库细节不得进入 API/Debug。
 - 商品源私网/本地地址默认拒绝，仅 development/test 的服务端精确 host:port allowlist 可例外；不允许前端绕过。
 - Context snapshot 只保存版本、hash、数量和安全 DTO；Execution Event 仅可额外保存管理员可见的业务 Prompt、公开销售政策和已选回复策略正文，完整平台系统 Prompt 仍只保存版本/hash。两者都不得保存 reasoning_content、raw response、内部价格或凭据。
-- 会话同步调度默认停用且内部服务 Token 未配置时 fail-closed；远端同步不提供发送方法，获取只读 IM 客户端时固定 `allow_captcha=false`，不得由定时调度拉起交互式验证码浏览器。同步运行只记录计数、稳定错误码和安全事件计数，不保存完整远端响应或聊天正文。
+- 会话同步调度默认停用且内部服务 Token 未配置时 fail-closed；手工和周期批量入口只负责持久化排队状态并在后台逐账号执行，6 小时未收口的账号根运行会以稳定错误码失败收口，后续批次可安全重试。远端同步不提供发送方法，获取只读 IM 客户端时固定 `allow_captcha=false`，不得由定时调度拉起交互式验证码浏览器。同步运行只记录窗口、模式、页数、计数、截断、稳定错误码和安全事件计数，不保存完整远端响应或未脱敏上游载荷。
 - 当前 IM 历史协议能稳定读取 message ID、sender、direction、type 和毫秒时间，但未提供可靠的编辑/撤回版本字段；模型已预留相应字段，实际远端更新能力必须等待协议证据。超长历史相关召回当前使用结构化/关键词方式，不引入向量系统。

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from common.agent.context_builder import load_canonical_history, refresh_conversation_summary
 from common.db.base_class import Base
 from common.models import CanonicalConversation, CanonicalConversationMessage, ConversationMessageProvenance, ConversationSyncCursor, ReplyPolicyCandidate, ReviewedReplyPolicy, XYAutoReplyMessageLog
-from common.services.conversation_sync import ConversationSyncError, ConversationSyncService, RemoteConversation, RemoteMessage, RemotePage, normalized_content_hash
+from common.services.conversation_sync import ConversationSyncError, ConversationSyncService, ConversationSyncSettings, RemoteConversation, RemoteMessage, RemotePage, normalized_content_hash
 from common.services.reply_policy_mining import ExtractedCandidate, ReplyPolicyMiningService, select_runtime_policies
 
 MYSQL_URL = os.getenv("CONVERSATION_SYNC_MYSQL_URL")
@@ -33,6 +33,7 @@ if not MYSQL_URL and os.getenv("CONVERSATION_SYNC_MYSQL_DATABASE"):
         database=os.environ["CONVERSATION_SYNC_MYSQL_DATABASE"],
     )
 pytestmark = pytest.mark.skipif(not MYSQL_URL, reason="requires isolated CONVERSATION_SYNC_MYSQL_URL")
+SYNC_END = datetime(2026, 7, 16, 23, 59, 59)
 
 
 class FakeProvider:
@@ -47,6 +48,13 @@ class FakeProvider:
         if self.fail_messages:
             raise RuntimeError("synthetic provider failure")
         return RemotePage(tuple(self.messages), None, False)
+
+
+class PaginatedProvider(FakeProvider):
+    async def list_messages(self, *, platform_conversation_id, cursor, limit):
+        if cursor == "older-page":
+            return RemotePage((remote_message(1),), None, False)
+        return RemotePage((remote_message(2),), "older-page", True)
 
 
 @pytest_asyncio.fixture
@@ -90,9 +98,9 @@ async def test_incremental_idempotency_unknown_origin_and_cursor_rollback(db):
     provider.messages = [remote_message(1), remote_message(2, seller=True, content="历史卖家回复")]
     async with db() as session:
         service = ConversationSyncService(session, platform_user_id=91001, account_id="a-1", provider=provider)
-        first_list = await service.sync_conversations()
-        first = await service.sync_messages(platform_conversation_id="c-1")
-        second = await service.sync_messages(platform_conversation_id="c-1")
+        first_list = await service.sync_conversations(window_end_at=SYNC_END)
+        first = await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
+        second = await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
         assert first_list.inserted_count == 1
         assert (first.inserted_count, first.deduplicated_count) == (2, 0)
         assert (second.inserted_count, second.deduplicated_count) == (0, 2)
@@ -103,10 +111,55 @@ async def test_incremental_idempotency_unknown_origin_and_cursor_rollback(db):
 
         provider.fail_messages = True
         with pytest.raises(ConversationSyncError):
-            await service.sync_messages(platform_conversation_id="c-1")
+            await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
         await session.refresh(cursor)
         assert cursor.watermark_at == successful_watermark
         assert cursor.consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_page_limited_backfill_resumes_before_day_increment(db):
+    provider = PaginatedProvider()
+    settings = ConversationSyncSettings(page_size=1, max_pages=1, lookback_days=1)
+    async with db() as session:
+        service = ConversationSyncService(
+            session,
+            platform_user_id=91001,
+            account_id="a-1",
+            provider=provider,
+            settings=settings,
+        )
+        await service.sync_conversations(window_end_at=SYNC_END)
+        first = await service.sync_messages(
+            platform_conversation_id="c-1",
+            batch_id="batch-one",
+            window_end_at=SYNC_END,
+        )
+        assert first.status == "partial"
+        assert first.sync_mode == "initial_backfill"
+        assert first.truncated is True
+        cursor = (
+            await session.execute(
+                select(ConversationSyncCursor).where(ConversationSyncCursor.scope == "messages")
+            )
+        ).scalar_one()
+        assert cursor.remote_cursor == "older-page"
+        assert cursor.backfill_completed is False
+
+        second = await service.sync_messages(
+            platform_conversation_id="c-1",
+            batch_id="batch-two",
+            window_end_at=SYNC_END + timedelta(days=1),
+        )
+        assert second.status == "success"
+        assert second.sync_mode == "resume_backfill"
+        assert second.window_end_at == SYNC_END
+        await session.refresh(cursor)
+        assert cursor.remote_cursor is None
+        assert cursor.backfill_completed is True
+        assert (
+            await session.execute(select(func.count()).select_from(CanonicalConversationMessage))
+        ).scalar_one() == 2
 
 
 @pytest.mark.asyncio
@@ -121,7 +174,7 @@ async def test_summary_window_policy_filter_review_and_owner_isolation(db):
     ]
     async with db() as session:
         service = ConversationSyncService(session, platform_user_id=91001, account_id="a-1", provider=provider)
-        await service.sync_conversations(); await service.sync_messages(platform_conversation_id="c-1")
+        await service.sync_conversations(window_end_at=SYNC_END); await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
         conversation = (await session.execute(select(CanonicalConversation))).scalar_one()
         sellers = list((await session.execute(select(CanonicalConversationMessage).where(CanonicalConversationMessage.sender_role == "seller").order_by(CanonicalConversationMessage.id))).scalars())
         trusted = sellers[-1]
@@ -244,8 +297,8 @@ async def test_automatic_dispatch_provenance_and_ambiguity_are_conservative(db):
         service = ConversationSyncService(
             session, platform_user_id=91001, account_id="a-1", provider=provider
         )
-        await service.sync_conversations()
-        result = await service.sync_messages(platform_conversation_id="c-1")
+        await service.sync_conversations(window_end_at=SYNC_END)
+        result = await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
         rows = list(
             (
                 await session.execute(
@@ -310,8 +363,8 @@ async def test_successful_auto_reply_log_matches_exact_text_only_within_ten_seco
         ])
         await session.commit()
         service = ConversationSyncService(session, platform_user_id=91001, account_id="a-1", provider=provider)
-        await service.sync_conversations()
-        await service.sync_messages(platform_conversation_id="c-1")
+        await service.sync_conversations(window_end_at=SYNC_END)
+        await service.sync_messages(platform_conversation_id="c-1", window_end_at=SYNC_END)
         rows = list((await session.execute(select(CanonicalConversationMessage).order_by(CanonicalConversationMessage.remote_created_at))).scalars())
         assert (rows[0].content_origin, rows[0].dispatch_origin, rows[0].reply_type) == ("rule_template", "automatic", "rule_automatic")
         assert rows[0].origin_evidence_json["match_method"] == "composite"

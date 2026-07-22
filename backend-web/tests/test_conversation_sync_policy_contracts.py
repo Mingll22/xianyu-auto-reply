@@ -12,6 +12,7 @@ from common.services.conversation_sync import (
     default_remote_origin,
     normalize_message_content,
     normalized_content_hash,
+    plan_sync_window,
     remote_identity_key,
 )
 from common.services.reply_policy_mining import (
@@ -25,7 +26,7 @@ from common.services.reply_policy_mining import (
 )
 from common.services.reply_policy_mining import ReplyPolicyError
 from common.agent.runtime import answer_needs_human_review, unanswered_failure_stage
-from common.models import AgentUnansweredReview
+from common.models import AgentUnansweredReview, ConversationSyncCursor, ConversationSyncRun
 
 
 def message(**overrides) -> RemoteMessage:
@@ -51,6 +52,35 @@ def test_remote_identity_and_content_normalization_are_stable():
     assert normalized_content_hash(" 你好\n可以发货") == normalized_content_hash("你好 可以发货")
     fallback, confidence = remote_identity_key(message(platform_message_id=None))
     assert fallback.startswith("fallback:") and confidence == "low"
+
+
+def test_sync_windows_are_full_then_day_bounded_and_resumable():
+    started = datetime(2026, 7, 22, 12, 0, 0)
+    cursor = SimpleNamespace(
+        remote_cursor=None,
+        backfill_completed=False,
+        active_window_start_at=None,
+        active_window_end_at=None,
+    )
+    initial = plan_sync_window(cursor, started_at=started, lookback_days=1)
+    assert (initial.mode, initial.start_at, initial.end_at) == (
+        "initial_backfill", None, started,
+    )
+
+    cursor.backfill_completed = True
+    incremental = plan_sync_window(cursor, started_at=started, lookback_days=1)
+    assert incremental.mode == "incremental_day"
+    assert incremental.start_at == datetime(2026, 7, 21, 12, 0, 0)
+    assert incremental.end_at == started
+
+    cursor.remote_cursor = "next-page"
+    cursor.active_window_start_at = incremental.start_at
+    cursor.active_window_end_at = incremental.end_at
+    resumed = plan_sync_window(cursor, started_at=datetime(2026, 7, 23), lookback_days=1)
+    assert resumed.mode == "resume_window"
+    assert resumed.resume_cursor == "next-page"
+    assert resumed.start_at == incremental.start_at
+    assert resumed.end_at == incremental.end_at
 
 
 def test_unknown_seller_is_never_forced_to_human():
@@ -146,6 +176,8 @@ def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     paths = app.openapi()["paths"]
     assert "/api/v1/admin/agent/conversation-sync/conversations/sync" in paths
     assert "/api/v1/admin/agent/conversation-sync/messages/sync" in paths
+    assert "/api/v1/admin/agent/conversation-sync/accounts/sync" in paths
+    assert "/api/v1/admin/agent/conversation-sync/overview" in paths
     assert "/api/v1/admin/agent/reply-policies/candidates/{candidate_id}/approve" in paths
     assert "/api/v1/admin/agent/reply-policies/policies/{policy_id}/revise" in paths
     assert "/api/v1/admin/agent/reply-policies/unanswered" in paths
@@ -154,6 +186,15 @@ def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     assert "/api/v1/admin/agent/reply-policies/unanswered/{review_id}/dismiss" in paths
     relevant = "\n".join(path for path in paths if "conversation-sync" in path or "reply-policies" in path)
     assert "/send" not in relevant
+
+
+def test_sync_schema_tracks_resumable_windows_without_raw_remote_payloads():
+    cursor_columns = set(ConversationSyncCursor.__table__.columns.keys())
+    run_columns = set(ConversationSyncRun.__table__.columns.keys())
+    assert {"backfill_completed", "active_window_start_at", "active_window_end_at"} <= cursor_columns
+    assert {"batch_id", "sync_mode", "window_start_at", "window_end_at", "page_count", "truncated"} <= run_columns
+    assert not cursor_columns.intersection({"raw_response", "authorization", "cookie"})
+    assert not run_columns.intersection({"raw_response", "authorization", "cookie"})
 
 
 def test_unanswered_queue_routes_failures_and_natural_deferrals_without_sensitive_columns():

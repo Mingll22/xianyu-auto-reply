@@ -5,8 +5,12 @@ const POLICY = '/api/v1/admin/agent/reply-policies'
 
 export interface SyncStatus {
   account_id: string
-  scope: 'account' | 'conversation'
+  scope: 'conversations' | 'messages'
   platform_conversation_id?: string | null
+  remote_cursor?: string | null
+  backfill_completed: boolean
+  active_window_start_at?: string | null
+  active_window_end_at?: string | null
   watermark_at?: string | null
   last_success_at?: string | null
   last_attempt_at?: string | null
@@ -17,8 +21,13 @@ export interface SyncStatus {
 
 export interface SyncRun {
   sync_run_id: string
+  batch_id?: string | null
   account_id: string
   scope: string
+  trigger_source: string
+  sync_mode: 'batch' | 'initial_backfill' | 'resume_backfill' | 'resume_window' | 'incremental_day'
+  window_start_at?: string | null
+  window_end_at?: string | null
   platform_conversation_id?: string | null
   status: string
   started_at: string
@@ -28,7 +37,46 @@ export interface SyncRun {
   updated_count: number
   deduplicated_count: number
   ambiguous_count: number
+  page_count: number
+  truncated: boolean
   error_code?: string | null
+}
+
+export interface SyncOverviewAccount {
+  account_id: string
+  display_name: string
+  account_status: string
+  sync_state: 'never' | 'running' | 'completed' | 'partial' | 'failed'
+  conversation_total: number
+  conversation_pending: number
+  message_total: number
+  message_cursor_total: number
+  message_backfill_completed: number
+  resumable_scope_count: number
+  failed_scope_count: number
+  last_success_at?: string | null
+  last_attempt_at?: string | null
+  latest_run?: SyncRun | null
+}
+
+export interface SyncOverview {
+  summary: {
+    account_total: number
+    account_completed: number
+    account_attention: number
+    conversation_total: number
+    message_total: number
+  }
+  items: SyncOverviewAccount[]
+}
+
+export interface AccountsSyncResult {
+  batch_id: string
+  started_at: string
+  status: 'queued' | 'already_running'
+  account_total: number
+  account_queued: number
+  account_already_running: number
 }
 
 export interface CanonicalConversation {
@@ -41,14 +89,23 @@ export interface CanonicalConversation {
   last_message_preview?: string | null
   status: string
   needs_message_sync: boolean
+  message_count: number
   remote_updated_at?: string | null
   last_message_at?: string | null
+  message_sync?: {
+    backfill_completed: boolean
+    resumable: boolean
+    last_success_at?: string | null
+    last_attempt_at?: string | null
+    last_error_code?: string | null
+  } | null
 }
 
 export interface CanonicalMessage {
   id: number
   conversation_id: number
   platform_message_id?: string | null
+  sender_platform_id?: string | null
   sender_role: string
   direction: string
   message_type: string
@@ -59,6 +116,10 @@ export interface CanonicalMessage {
   origin_confidence: string
   reconciliation_status: string
   remote_created_at?: string | null
+  remote_updated_at?: string | null
+  ingested_at?: string | null
+  attachment_summary?: Record<string, unknown>
+  origin_evidence?: Record<string, unknown>
   delivery_status?: string | null
   is_recalled: boolean
   is_edited: boolean
@@ -139,8 +200,11 @@ const query = (values: Record<string, string | number | undefined | null>) => {
 
 export const getSyncStatus = (accountId?: string) =>
   get<{ items: SyncStatus[] }>(`${SYNC}/status?${query({ account_id: accountId })}`)
+export const getSyncOverview = () => get<SyncOverview>(`${SYNC}/overview`)
 export const getSyncRuns = (accountId?: string) =>
   get<{ items: SyncRun[] }>(`${SYNC}/runs?${query({ account_id: accountId })}`)
+export const syncAccounts = (accountIds?: string[]) =>
+  post<AccountsSyncResult>(`${SYNC}/accounts/sync`, { account_ids: accountIds?.length ? accountIds : null })
 export const syncConversationList = (accountId: string) =>
   post<SyncRun>(`${SYNC}/conversations/sync`, { account_id: accountId })
 export const syncConversationMessages = (accountId: string, platformConversationId: string) =>
