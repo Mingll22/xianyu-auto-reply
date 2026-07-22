@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from common.agent.context_builder import load_canonical_history, refresh_conversation_summary
 from common.db.base_class import Base
-from common.models import CanonicalConversation, CanonicalConversationMessage, ConversationMessageProvenance, ConversationSyncCursor, ReplyPolicyCandidate, ReviewedReplyPolicy, XYAutoReplyMessageLog
+from app.api.routes.conversation_sync import _prune_account_sync_runs
+from common.models import CanonicalConversation, CanonicalConversationMessage, ConversationMessageProvenance, ConversationSyncCursor, ConversationSyncRun, ReplyPolicyCandidate, ReviewedReplyPolicy, XYAutoReplyMessageLog
 from common.services.conversation_sync import ConversationSyncError, ConversationSyncService, ConversationSyncSettings, RemoteConversation, RemoteMessage, RemotePage, normalized_content_hash
 from common.services.reply_policy_mining import ExtractedCandidate, ReplyPolicyMiningService, select_runtime_policies
 
@@ -372,3 +373,70 @@ async def test_successful_auto_reply_log_matches_exact_text_only_within_ten_seco
         assert rows[1].reconciliation_status == "unmatched"
         assert rows[2].content_origin == "imported_unknown"
         assert rows[2].reconciliation_status == "unmatched"
+
+
+@pytest.mark.asyncio
+async def test_sync_run_retention_keeps_latest_batches_and_active_work(db):
+    async with db() as session:
+        for index in range(12):
+            batch_id = f"batch-{index:02d}"
+            started_at = SYNC_END + timedelta(minutes=index)
+            session.add_all(
+                [
+                    ConversationSyncRun(
+                        sync_run_id=f"root-{index:02d}",
+                        batch_id=batch_id,
+                        platform_user_id=91001,
+                        account_id="a-1",
+                        scope="account_batch",
+                        trigger_source="scheduled",
+                        sync_mode="batch",
+                        started_at=started_at,
+                        finished_at=started_at,
+                        status="success",
+                    ),
+                    ConversationSyncRun(
+                        sync_run_id=f"child-{index:02d}",
+                        batch_id=batch_id,
+                        platform_user_id=91001,
+                        account_id="a-1",
+                        scope="messages",
+                        platform_conversation_id=f"conversation-{index:02d}",
+                        trigger_source="scheduled",
+                        sync_mode="incremental_day",
+                        started_at=started_at,
+                        finished_at=started_at,
+                        status="success",
+                    ),
+                ]
+            )
+        session.add(
+            ConversationSyncRun(
+                sync_run_id="active-old-root",
+                batch_id="active-old-batch",
+                platform_user_id=91001,
+                account_id="a-1",
+                scope="account_batch",
+                trigger_source="scheduled",
+                sync_mode="batch",
+                started_at=SYNC_END - timedelta(days=1),
+                status="running",
+            )
+        )
+        await session.commit()
+
+        await _prune_account_sync_runs(session, owner_id=91001, account_id="a-1")
+
+        rows = list(
+            (
+                await session.execute(
+                    select(ConversationSyncRun).order_by(ConversationSyncRun.sync_run_id)
+                )
+            ).scalars()
+        )
+        root_ids = {row.sync_run_id for row in rows if row.scope == "account_batch"}
+        child_batches = {row.batch_id for row in rows if row.scope == "messages"}
+        assert "active-old-root" in root_ids
+        assert {f"root-{index:02d}" for index in range(2, 12)} <= root_ids
+        assert "root-00" not in root_ids and "root-01" not in root_ids
+        assert child_batches == {f"batch-{index:02d}" for index in range(2, 12)}

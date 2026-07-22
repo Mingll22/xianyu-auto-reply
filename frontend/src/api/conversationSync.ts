@@ -22,6 +22,8 @@ export interface SyncStatus {
 export interface SyncRun {
   sync_run_id: string
   batch_id?: string | null
+  retry_of_sync_run_id?: string | null
+  attempt: number
   account_id: string
   scope: string
   trigger_source: string
@@ -32,6 +34,11 @@ export interface SyncRun {
   status: string
   started_at: string
   finished_at?: string | null
+  heartbeat_at?: string | null
+  current_scope?: string | null
+  current_conversation_id?: string | null
+  processed_count: number
+  total_count: number
   fetched_count: number
   inserted_count: number
   updated_count: number
@@ -40,12 +47,44 @@ export interface SyncRun {
   page_count: number
   truncated: boolean
   error_code?: string | null
+  diagnostic?: SyncDiagnostic | null
+}
+
+export interface SyncDiagnostic {
+  code: string
+  title: string
+  message: string
+  action: string
+  retryable: boolean
+  severity: 'info' | 'warning' | 'error'
+}
+
+export interface SyncQueueItem extends SyncRun {
+  account_display_name: string
+  account_connected: boolean
+  queue_position?: number | null
+  progress_percent: number
+  duration_seconds: number
+  stalled: boolean
+}
+
+export interface SyncQueuePage {
+  summary: { queued: number; running: number; failed: number; completed: number }
+  items: SyncQueueItem[]
+}
+
+export interface SyncQueueDetail {
+  job: SyncQueueItem
+  children: { total: number; completed: number; partial: number; failed: number }
+  failures: SyncRun[]
+  recent_children: SyncRun[]
 }
 
 export interface SyncOverviewAccount {
   account_id: string
   display_name: string
   account_status: string
+  account_connected: boolean
   sync_state: 'never' | 'running' | 'completed' | 'partial' | 'failed'
   conversation_total: number
   conversation_pending: number
@@ -73,10 +112,11 @@ export interface SyncOverview {
 export interface AccountsSyncResult {
   batch_id: string
   started_at: string
-  status: 'queued' | 'already_running'
+  status: 'queued' | 'already_running' | 'deferred'
   account_total: number
   account_queued: number
   account_already_running: number
+  account_deferred: number
 }
 
 export interface CanonicalConversation {
@@ -203,6 +243,12 @@ export const getSyncStatus = (accountId?: string) =>
 export const getSyncOverview = () => get<SyncOverview>(`${SYNC}/overview`)
 export const getSyncRuns = (accountId?: string) =>
   get<{ items: SyncRun[] }>(`${SYNC}/runs?${query({ account_id: accountId })}`)
+export const getSyncQueue = (status: 'all' | 'active' | 'failed' | 'completed' = 'all') =>
+  get<SyncQueuePage>(`${SYNC}/queue?${query({ status })}`)
+export const getSyncQueueDetail = (syncRunId: string) =>
+  get<SyncQueueDetail>(`${SYNC}/queue/${encodeURIComponent(syncRunId)}`)
+export const retrySyncQueueJob = (syncRunId: string) =>
+  post<SyncQueueItem>(`${SYNC}/queue/${encodeURIComponent(syncRunId)}/retry`, {})
 export const syncAccounts = (accountIds?: string[]) =>
   post<AccountsSyncResult>(`${SYNC}/accounts/sync`, { account_ids: accountIds?.length ? accountIds : null })
 export const syncConversationList = (accountId: string) =>

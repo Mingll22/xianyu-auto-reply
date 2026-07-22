@@ -23,10 +23,11 @@ class ConversationSyncTaskService:
             return
         data = result.get("data") or {}
         logger.info(
-            "[会话同步] 周期任务已入队 accounts={} queued={} already_running={}",
+            "[会话同步] 周期任务已入队 accounts={} queued={} already_running={} deferred={}",
             data.get("accounts", 0),
             data.get("queued", 0),
             data.get("already_running", 0),
+            data.get("deferred", 0),
         )
 
 

@@ -129,6 +129,7 @@ class ConversationSyncRun(Base):
     __table_args__ = (
         UniqueConstraint("sync_run_id", name="uk_conversation_sync_run_public_id"),
         Index("idx_csr_owner_started", "platform_user_id", "started_at"),
+        Index("idx_csr_owner_queue", "platform_user_id", "scope", "status", "started_at"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -138,6 +139,9 @@ class ConversationSyncRun(Base):
     scope: Mapped[str] = mapped_column(String(24), nullable=False)
     platform_conversation_id: Mapped[str | None] = mapped_column(String(160))
     batch_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    retry_of_sync_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    requested_by: Mapped[int | None] = mapped_column(BigInteger)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     trigger_source: Mapped[str] = mapped_column(String(24), nullable=False, default="manual")
     sync_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="initial_backfill")
     window_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -145,6 +149,11 @@ class ConversationSyncRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24), nullable=False)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    current_scope: Mapped[str | None] = mapped_column(String(32))
+    current_conversation_id: Mapped[str | None] = mapped_column(String(160))
+    processed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     fetched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     inserted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

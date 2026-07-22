@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 
 from app.api.routes._exports import api_router
+from app.api.routes.conversation_sync import _diagnostic
 from common.services.conversation_sync import (
     RemoteMessage,
     can_manually_correct_message_origin,
@@ -178,6 +179,9 @@ def test_owner_scoped_admin_routes_are_registered_without_send_endpoint():
     assert "/api/v1/admin/agent/conversation-sync/messages/sync" in paths
     assert "/api/v1/admin/agent/conversation-sync/accounts/sync" in paths
     assert "/api/v1/admin/agent/conversation-sync/overview" in paths
+    assert "/api/v1/admin/agent/conversation-sync/queue" in paths
+    assert "/api/v1/admin/agent/conversation-sync/queue/{sync_run_id}" in paths
+    assert "/api/v1/admin/agent/conversation-sync/queue/{sync_run_id}/retry" in paths
     assert "/api/v1/admin/agent/reply-policies/candidates/{candidate_id}/approve" in paths
     assert "/api/v1/admin/agent/reply-policies/policies/{policy_id}/revise" in paths
     assert "/api/v1/admin/agent/reply-policies/unanswered" in paths
@@ -193,8 +197,36 @@ def test_sync_schema_tracks_resumable_windows_without_raw_remote_payloads():
     run_columns = set(ConversationSyncRun.__table__.columns.keys())
     assert {"backfill_completed", "active_window_start_at", "active_window_end_at"} <= cursor_columns
     assert {"batch_id", "sync_mode", "window_start_at", "window_end_at", "page_count", "truncated"} <= run_columns
+    assert {
+        "retry_of_sync_run_id",
+        "requested_by",
+        "attempt",
+        "heartbeat_at",
+        "current_scope",
+        "current_conversation_id",
+        "processed_count",
+        "total_count",
+    } <= run_columns
     assert not cursor_columns.intersection({"raw_response", "authorization", "cookie"})
     assert not run_columns.intersection({"raw_response", "authorization", "cookie"})
+
+
+def test_sync_diagnostics_are_safe_actionable_and_retry_aware():
+    unavailable = _diagnostic("CONVERSATION_SYNC_REMOTE_UNAVAILABLE")
+    assert unavailable == {
+        "code": "CONVERSATION_SYNC_REMOTE_UNAVAILABLE",
+        "title": "在线聊天连接不可用",
+        "message": "账号未连接，或平台要求人工完成安全验证。",
+        "action": "前往在线聊天连接该账号；如出现验证提示，先完成人工验证再重试。",
+        "retryable": True,
+        "severity": "warning",
+    }
+    deleted_account = _diagnostic("CONVERSATION_SYNC_ACCOUNT_NOT_FOUND")
+    assert deleted_account is not None and deleted_account["retryable"] is False
+    unknown = _diagnostic("CONVERSATION_SYNC_UNKNOWN")
+    assert unknown is not None and unknown["code"] == "CONVERSATION_SYNC_UNKNOWN"
+    assert "未分类" in unknown["message"]
+    assert _diagnostic(None) is None
 
 
 def test_unanswered_queue_routes_failures_and_natural_deferrals_without_sensitive_columns():

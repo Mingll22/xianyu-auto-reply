@@ -1,19 +1,18 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Activity,
-  AlertTriangle,
   Archive,
   BookOpenCheck,
   Check,
-  CheckCircle2,
+  ChevronDown,
   ChevronRight,
-  Clock3,
   Database,
   History,
   Loader2,
   MessageCircleQuestion,
   MessagesSquare,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -29,7 +28,8 @@ import {
   generatePolicyCandidates,
   getPolicyCandidate,
   getSyncOverview,
-  getSyncRuns,
+  getSyncQueue,
+  getSyncQueueDetail,
   getSyncStatus,
   getUnansweredReview,
   listAmbiguousMessages,
@@ -40,6 +40,7 @@ import {
   listUnansweredReviews,
   rejectPolicyCandidate,
   reviseReviewedPolicy,
+  retrySyncQueueJob,
   syncAccounts as syncAccountHistory,
   syncConversationMessages,
   type CanonicalConversation,
@@ -47,6 +48,9 @@ import {
   type PolicyCandidate,
   type ReviewedPolicy,
   type SyncRun,
+  type SyncQueueDetail,
+  type SyncQueueItem,
+  type SyncQueuePage,
   type SyncOverview,
   type SyncOverviewAccount,
   type SyncStatus,
@@ -76,7 +80,6 @@ const stageLabel: Record<string, string> = { reply_validation: '回复校验', t
 const confidenceLabel: Record<string, string> = { high: '高置信', medium: '中置信', low: '低置信' }
 const reconciliationLabel: Record<string, string> = { matched: '已匹配', ambiguous: '待核对', unmatched: '未匹配' }
 const syncStateLabel: Record<string, string> = { never: '尚未同步', queued: '排队中', running: '同步中', completed: '已完成', partial: '待续传', failed: '异常' }
-const syncModeLabel: Record<string, string> = { batch: '账号批次', initial_backfill: '首次全量', resume_backfill: '继续全量', resume_window: '继续日窗口', incremental_day: '最近 1 天' }
 
 export const policyDisplayTitle = (instructions: string) => {
   const normalized = instructions.replace(/\s+/g, ' ').trim()
@@ -133,7 +136,10 @@ export function ConversationPolicyPage() {
   const [accountId, setAccountId] = useState('')
   const [syncOverview, setSyncOverview] = useState<SyncOverview>({ summary: { account_total: 0, account_completed: 0, account_attention: 0, conversation_total: 0, message_total: 0 }, items: [] })
   const [syncStatus, setSyncStatus] = useState<SyncStatus[]>([])
-  const [syncRuns, setSyncRuns] = useState<SyncRun[]>([])
+  const [syncQueue, setSyncQueue] = useState<SyncQueuePage>({ summary: { queued: 0, running: 0, failed: 0, completed: 0 }, items: [] })
+  const [expandedQueueIds, setExpandedQueueIds] = useState<Set<string>>(new Set())
+  const [queueDetails, setQueueDetails] = useState<Record<string, SyncQueueDetail>>({})
+  const autoExpandedQueueRef = useRef(false)
   const [conversations, setConversations] = useState<CanonicalConversation[]>([])
   const [liveConversations, setLiveConversations] = useState<Record<string, Conversation>>({})
   const [selectedConversation, setSelectedConversation] = useState<number | null>(null)
@@ -163,42 +169,56 @@ export function ConversationPolicyPage() {
         account_id: row.account_id,
         display_name: row.display_name,
         remark: '',
-        connected: false,
+        connected: row.account_connected,
         status: row.account_status,
       }))
       const resolved = allowedIds.has(accountId) ? accountId : scopedAccounts[0]?.account_id || ''
       setAccounts(scopedAccounts)
       setSyncOverview(overviewPage)
       if (accountId !== resolved) setAccountId(resolved)
-      const [status, runs, conversationPage, ambiguousPage, unansweredPage, candidatePage, policyPage] = await Promise.all([
-        getSyncStatus(resolved || undefined), getSyncRuns(resolved || undefined), listCanonicalConversations(resolved || undefined, 50, 0),
+      const [status, queuePage, conversationPage, ambiguousPage, unansweredPage, candidatePage, policyPage] = await Promise.all([
+        getSyncStatus(resolved || undefined), getSyncQueue(), listCanonicalConversations(resolved || undefined, 50, 0),
         listAmbiguousMessages(), listUnansweredReviews('open', 50, 0), listPolicyCandidates('pending', 50, 0), listReviewedPolicies(),
       ])
-      setSyncStatus(status.items); setSyncRuns(runs.items); setConversations(conversationPage.items); setAmbiguous(ambiguousPage.items)
+      setSyncStatus(status.items); setSyncQueue(queuePage); setConversations(conversationPage.items); setAmbiguous(ambiguousPage.items)
       setUnanswered(unansweredPage.items); setCandidates(candidatePage.items); setPolicies(policyPage.items)
     } catch (reason) { setError(getApiErrorMessage(reason, '工作台数据加载失败')) }
   }, [accountId])
 
   const loadSyncProgress = useCallback(async () => {
     try {
-      const [overviewPage, status, runs, conversationPage] = await Promise.all([
+      const [overviewPage, status, queuePage, conversationPage] = await Promise.all([
         getSyncOverview(),
         getSyncStatus(accountId || undefined),
-        getSyncRuns(accountId || undefined),
+        getSyncQueue(),
         listCanonicalConversations(accountId || undefined, 50, 0),
       ])
       setSyncOverview(overviewPage)
       setSyncStatus(status.items)
-      setSyncRuns(runs.items)
+      setSyncQueue(queuePage)
       setConversations(conversationPage.items)
+      if (expandedQueueIds.size) {
+        const details = await Promise.all([...expandedQueueIds].map(id => getSyncQueueDetail(id)))
+        setQueueDetails(Object.fromEntries(details.map(detail => [detail.job.sync_run_id, detail])))
+      }
     } catch (reason) {
       setError(getApiErrorMessage(reason, '同步进度刷新失败'))
     }
-  }, [accountId])
+  }, [accountId, expandedQueueIds])
 
   useEffect(() => { void load() }, [load])
   useEffect(() => {
-    if (!syncOverview.items.some(row => ['queued', 'running'].includes(row.latest_run?.status || ''))) return
+    if (autoExpandedQueueRef.current || expandedQueueIds.size) return
+    const firstFailure = syncQueue.items.find(row => ['failed', 'partial'].includes(row.status))
+    if (!firstFailure) return
+    autoExpandedQueueRef.current = true
+    setExpandedQueueIds(new Set([firstFailure.sync_run_id]))
+    void getSyncQueueDetail(firstFailure.sync_run_id)
+      .then(detail => setQueueDetails(current => ({ ...current, [firstFailure.sync_run_id]: detail })))
+      .catch(() => undefined)
+  }, [expandedQueueIds.size, syncQueue.items])
+  useEffect(() => {
+    if (!(syncQueue.summary.queued || syncQueue.summary.running)) return
     let stopped = false
     let timer = 0
     const schedule = () => {
@@ -219,7 +239,7 @@ export function ConversationPolicyPage() {
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [loadSyncProgress, syncOverview.items])
+  }, [loadSyncProgress, syncQueue.summary.queued, syncQueue.summary.running])
   useEffect(() => {
     if (!accountId) return setLiveConversations({})
     let active = true
@@ -241,6 +261,21 @@ export function ConversationPolicyPage() {
     setBusy(key); setError(null); setFeedback(null)
     try { await action(); setFeedback(success); await load() } catch (reason) { setError(getApiErrorMessage(reason, '操作失败')) } finally { setBusy('') }
   }
+  const toggleQueue = async (syncRunId: string) => {
+    if (expandedQueueIds.has(syncRunId)) {
+      setExpandedQueueIds(current => {
+        const next = new Set(current); next.delete(syncRunId); return next
+      })
+      return
+    }
+    setExpandedQueueIds(current => new Set(current).add(syncRunId))
+    if (!queueDetails[syncRunId]) {
+      try {
+        const detail = await getSyncQueueDetail(syncRunId)
+        setQueueDetails(current => ({ ...current, [syncRunId]: detail }))
+      } catch (reason) { setError(getApiErrorMessage(reason, '任务详情加载失败')) }
+    }
+  }
   const openUnanswered = async (row: UnansweredReview) => {
     setBusy(`unanswered-${row.id}`)
     try {
@@ -258,10 +293,10 @@ export function ConversationPolicyPage() {
     return !search.trim() || `${conversationDisplayName(live, row)} ${row.item_title || ''} ${row.last_message_preview || ''}`.toLowerCase().includes(search.trim().toLowerCase())
   }), [conversations, liveConversations, search])
   const latestStatus = syncStatus[0]
-  const latestRun = syncRuns[0]
+  const latestRun = syncQueue.items[0]
   const currentConversation = conversations.find(row => row.id === selectedConversation)
 
-  return <AgentPageShell workspace>
+  return <AgentPageShell workspace><div className="flex h-full min-h-0 flex-col gap-4">
     <AgentFeedbackNotice message={feedback}/>
     {error && <SafeErrorPanel title="会话学习工作台操作失败" detail={error}/>}
     <AgentPageHeader title="会话与策略" actions={<>
@@ -282,7 +317,7 @@ export function ConversationPolicyPage() {
     </section>
 
     <main className="min-h-0 flex-1">
-      {workspace === 'sync' && <SyncWorkspace overview={syncOverview} selectedAccountId={accountId} onSelectAccount={setAccountId} conversations={conversations} runs={syncRuns} />}
+      {workspace === 'sync' && <SyncWorkspace overview={syncOverview} selectedAccountId={accountId} onSelectAccount={setAccountId} conversations={conversations} queue={syncQueue} expandedQueueIds={expandedQueueIds} queueDetails={queueDetails} onToggleQueue={syncRunId => void toggleQueue(syncRunId)} onRetry={job => void perform(`retry-${job.sync_run_id}`, () => retrySyncQueueJob(job.sync_run_id), '失败任务已重新进入队列')} busy={busy} />}
       {workspace === 'improve' && <div className="grid h-full min-h-0 grid-cols-[minmax(300px,.72fr)_minmax(430px,1.08fr)_minmax(330px,.78fr)] gap-3">
         <Pane title="待改进问题" meta={<Badge tone={unanswered.length ? 'amber' : 'emerald'}>{unanswered.length} 条</Badge>}>
           {unanswered.length === 0 ? <Empty title="当前没有回答盲区" detail="模型失败或只能保守回答时，会把原问题、上下文和安全商品证据放到这里。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{unanswered.map(row => <button key={row.id} type="button" className={`w-full px-4 py-3 text-left transition ${selectedUnanswered?.id === row.id ? 'bg-emerald-50 dark:bg-emerald-950/25' : 'hover:bg-slate-50 dark:hover:bg-slate-900/30'}`} onClick={() => void openUnanswered(row)}><div className="flex items-center justify-between gap-3"><Badge tone={row.failure_stage === 'answer_deferred' ? 'amber' : 'rose'}>{stageLabel[row.failure_stage] || row.failure_stage}</Badge><time className="text-[10px] text-slate-400">{localTime(row.created_at)}</time></div><p className="mt-2 line-clamp-3 text-sm font-semibold leading-5 text-slate-900 dark:text-white">{row.buyer_message}</p><div className="mt-2 flex items-center justify-between text-[11px] text-slate-400"><span>Run #{row.agent_run_id}</span><ChevronRight size={14}/></div></button>)}</div>}
@@ -325,7 +360,7 @@ export function ConversationPolicyPage() {
         </Pane>
       </div>}
     </main>
-  </AgentPageShell>
+  </div></AgentPageShell>
 }
 
 function syncTone(state: string): 'slate' | 'amber' | 'emerald' | 'rose' | 'sky' {
@@ -341,61 +376,110 @@ function SyncWorkspace({
   selectedAccountId,
   onSelectAccount,
   conversations,
-  runs,
+  queue,
+  expandedQueueIds,
+  queueDetails,
+  onToggleQueue,
+  onRetry,
+  busy,
 }: {
   overview: SyncOverview
   selectedAccountId: string
   onSelectAccount: (accountId: string) => void
   conversations: CanonicalConversation[]
-  runs: SyncRun[]
+  queue: SyncQueuePage
+  expandedQueueIds: Set<string>
+  queueDetails: Record<string, SyncQueueDetail>
+  onToggleQueue: (syncRunId: string) => void
+  onRetry: (job: SyncQueueItem) => void
+  busy: string
 }) {
+  const [queueFilter, setQueueFilter] = useState<'all' | 'active' | 'failed' | 'completed'>('all')
+  const [expandedConversations, setExpandedConversations] = useState<Set<number>>(new Set())
   const selected = overview.items.find(row => row.account_id === selectedAccountId)
-  const metrics = [
-    ['可同步账号', overview.summary.account_total, Database],
-    ['已完整账号', overview.summary.account_completed, CheckCircle2],
-    ['需要关注', overview.summary.account_attention, AlertTriangle],
-    ['本地会话', overview.summary.conversation_total, MessagesSquare],
-    ['本地消息', overview.summary.message_total, History],
+  const filteredQueue = queue.items.filter(job => queueFilter === 'all'
+    || (queueFilter === 'active' && ['queued', 'running'].includes(job.status))
+    || (queueFilter === 'failed' && ['failed', 'partial'].includes(job.status))
+    || (queueFilter === 'completed' && job.status === 'completed'))
+  const filters = [
+    ['all', '全部', queue.items.length],
+    ['active', '进行中', queue.summary.queued + queue.summary.running],
+    ['failed', '需处理', queue.summary.failed],
+    ['completed', '已完成', queue.summary.completed],
   ] as const
+  const toggleConversation = (id: number) => setExpandedConversations(current => {
+    const next = new Set(current); next.has(id) ? next.delete(id) : next.add(id); return next
+  })
   return <div className="flex h-full min-h-0 flex-col gap-3">
-    <section className="grid shrink-0 grid-cols-5 gap-3">
-      {metrics.map(([label, value, Icon]) => <div key={label} className="flex h-16 items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-sm shadow-slate-950/[0.03] dark:border-slate-700 dark:bg-slate-800"><span className="grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-200"><Icon size={16}/></span><div><p className="text-[11px] font-semibold text-slate-500">{label}</p><p className="mt-0.5 text-xl font-black tabular-nums text-slate-950 dark:text-white">{value.toLocaleString()}</p></div></div>)}
+    <section className="flex h-16 shrink-0 items-center rounded-xl border border-slate-200 bg-white px-4 shadow-sm shadow-slate-950/[0.03] dark:border-slate-700 dark:bg-slate-800">
+      <div className="flex min-w-0 flex-1 items-center gap-3"><span className={`h-2.5 w-2.5 rounded-full ${queue.summary.running ? 'animate-pulse bg-sky-500 motion-reduce:animate-none' : queue.summary.failed ? 'bg-rose-500' : 'bg-emerald-500'}`}/><div><p className="text-xs font-bold text-slate-900 dark:text-white">同步服务{queue.summary.running ? '正在处理任务' : queue.summary.failed ? '存在待处理异常' : '运行正常'}</p><p className="mt-0.5 text-[10px] text-slate-500">只读同步 · 首次全量 · 完成后回看最近 1 天</p></div></div>
+      <div className="flex h-9 items-stretch divide-x divide-slate-200 dark:divide-slate-700">
+        {[['账号', overview.summary.account_total], ['完整', overview.summary.account_completed], ['需关注', overview.summary.account_attention], ['会话', overview.summary.conversation_total], ['消息', overview.summary.message_total]].map(([label, value]) => <div key={String(label)} className="min-w-24 px-4 text-right"><p className="text-[10px] font-semibold text-slate-400">{label}</p><p className="mt-0.5 text-base font-black tabular-nums text-slate-900 dark:text-white">{Number(value).toLocaleString()}</p></div>)}
+      </div>
     </section>
-    <div className="grid min-h-0 flex-1 grid-cols-[minmax(380px,.72fr)_minmax(680px,1.28fr)] gap-3">
-      <Pane title="账号同步状态" meta={<Badge tone={overview.summary.account_attention ? 'amber' : 'emerald'}>{overview.items.length} 个账号</Badge>}>
-        {overview.items.length === 0 ? <Empty title="没有可同步账号" detail="当前用户没有带有效 Cookie 的在线聊天账号。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{overview.items.map(account => <AccountSyncRow key={account.account_id} account={account} active={account.account_id === selectedAccountId} onClick={() => onSelectAccount(account.account_id)}/>)}</div>}
+    <div className="grid min-h-0 flex-1 grid-cols-[minmax(600px,1.02fr)_minmax(680px,1.18fr)] gap-3">
+      <Pane title="同步队列" meta={<Badge tone={queue.summary.failed ? 'amber' : queue.summary.running ? 'sky' : 'emerald'}>{queue.summary.queued + queue.summary.running} 个进行中</Badge>} actions={<div className="flex rounded-lg bg-slate-100 p-0.5 dark:bg-slate-900">{filters.map(([value, label, count]) => <button key={value} type="button" className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition ${queueFilter === value ? 'bg-white text-slate-950 shadow-sm dark:bg-slate-700 dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`} onClick={() => setQueueFilter(value)}>{label} {count}</button>)}</div>}>
+        {filteredQueue.length === 0 ? <Empty title="当前筛选没有任务" detail="手工同步或周期调度入队后，会在这里显示实时阶段、进度和处置建议。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{filteredQueue.map(job => <QueueJobRow key={job.sync_run_id} job={job} expanded={expandedQueueIds.has(job.sync_run_id)} detail={queueDetails[job.sync_run_id]} onToggle={() => onToggleQueue(job.sync_run_id)} onRetry={() => onRetry(job)} retryBusy={busy === `retry-${job.sync_run_id}`}/>)}</div>}
       </Pane>
-      <Pane title={selected ? `${selected.display_name} · 同步明细` : '同步明细'} meta={selected && <Badge tone={syncTone(selected.sync_state)}>{syncStateLabel[selected.sync_state] || selected.sync_state}</Badge>}>
-        {!selected ? <Empty title="选择账号查看同步明细" detail="可查看每个会话的回填进度、消息数量和最近运行记录。"/> : <div className="space-y-5 p-5">
-          <section className="grid grid-cols-4 gap-3">
-            {[['会话', selected.conversation_total], ['消息', selected.message_total], ['待同步', selected.conversation_pending], ['续传范围', selected.resumable_scope_count]].map(([label, value]) => <div key={String(label)} className="rounded-xl bg-slate-50 px-3 py-3 dark:bg-slate-900/40"><p className="text-[10px] font-bold text-slate-400">{label}</p><p className="mt-1 text-lg font-black tabular-nums text-slate-900 dark:text-white">{value}</p></div>)}
-          </section>
-          <section>
-            <div className="mb-2 flex items-center justify-between"><h3 className="text-xs font-black text-slate-700 dark:text-slate-200">会话回填状态</h3><span className="text-[10px] text-slate-400">当前显示最近 {conversations.length} 个会话</span></div>
-            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
-              <div className="grid grid-cols-[minmax(200px,1fr)_90px_110px_150px] gap-3 bg-slate-50 px-3 py-2 text-[10px] font-bold text-slate-500 dark:bg-slate-900/50"><span>会话</span><span>消息</span><span>状态</span><span>最近成功</span></div>
-              {conversations.length === 0 ? <p className="px-3 py-6 text-center text-xs text-slate-400">尚未发现会话</p> : conversations.map(row => { const state = row.message_sync?.last_error_code ? 'failed' : row.message_sync?.resumable || row.needs_message_sync ? 'partial' : row.message_sync?.backfill_completed ? 'completed' : 'never'; return <div key={row.id} className="grid grid-cols-[minmax(200px,1fr)_90px_110px_150px] items-center gap-3 border-t border-slate-100 px-3 py-2.5 text-xs dark:border-slate-700"><div className="min-w-0"><p className="truncate font-bold text-slate-800 dark:text-slate-100">{row.counterparty_name || row.item_title || '未命名会话'}</p><p className="mt-0.5 truncate text-[10px] text-slate-400">{row.platform_conversation_id}</p></div><span className="font-bold tabular-nums text-slate-700 dark:text-slate-200">{row.message_count}</span><Badge tone={syncTone(state)}>{syncStateLabel[state]}</Badge><time className="text-[10px] text-slate-400">{localTime(row.message_sync?.last_success_at)}</time></div> })}
-            </div>
-          </section>
-          <section>
-            <div className="mb-2 flex items-center justify-between"><h3 className="text-xs font-black text-slate-700 dark:text-slate-200">最近运行</h3><span className="text-[10px] text-slate-400">首次全量完成后，固定回看最近 1 天</span></div>
-            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
-              <div className="grid grid-cols-[120px_110px_100px_minmax(190px,1fr)_80px_150px] gap-3 bg-slate-50 px-3 py-2 text-[10px] font-bold text-slate-500 dark:bg-slate-900/50"><span>范围</span><span>模式</span><span>结果</span><span>读入 / 新增 / 更新 / 去重</span><span>页数</span><span>开始时间</span></div>
-              {runs.length === 0 ? <p className="px-3 py-6 text-center text-xs text-slate-400">尚无同步运行记录</p> : runs.slice(0, 20).map(run => <div key={run.sync_run_id} className="grid grid-cols-[120px_110px_100px_minmax(190px,1fr)_80px_150px] items-center gap-3 border-t border-slate-100 px-3 py-2.5 text-xs dark:border-slate-700"><span className="truncate font-semibold text-slate-700 dark:text-slate-200">{run.scope === 'account_batch' ? '账号批次' : run.scope === 'conversations' ? '会话列表' : '聊天消息'}</span><span className="text-[11px] text-slate-500">{syncModeLabel[run.sync_mode] || run.sync_mode}</span><div className="min-w-0"><Badge tone={syncTone(run.status)}>{syncStateLabel[run.status] || run.status}</Badge>{run.error_code && <p className="mt-1 truncate font-mono text-[9px] text-rose-600" title={run.error_code}>{run.error_code}</p>}</div><span className="tabular-nums text-slate-600 dark:text-slate-300">{run.fetched_count} / {run.inserted_count} / {run.updated_count} / {run.deduplicated_count}</span><span className="inline-flex items-center gap-1 tabular-nums text-slate-500"><Clock3 size={12}/>{run.page_count}{run.truncated ? '+' : ''}</span><time className="text-[10px] text-slate-400">{localTime(run.started_at)}</time></div>)}
-            </div>
-          </section>
-        </div>}
-      </Pane>
+      <div className="grid min-h-0 grid-rows-[minmax(210px,.38fr)_minmax(0,1fr)] gap-3">
+        <Pane title="账号与数据状态" meta={<Badge tone={overview.summary.account_attention ? 'amber' : 'emerald'}>{overview.items.length} 个账号</Badge>}>
+          {overview.items.length === 0 ? <Empty title="没有可同步账号" detail="当前用户没有带有效 Cookie 的在线聊天账号。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{overview.items.map(account => <AccountSyncRow key={account.account_id} account={account} active={account.account_id === selectedAccountId} onClick={() => onSelectAccount(account.account_id)}/>)}</div>}
+        </Pane>
+        <Pane title={selected ? `${selected.display_name} · 会话同步明细` : '会话同步明细'} meta={selected && <Badge tone={syncTone(selected.sync_state)}>{syncStateLabel[selected.sync_state] || selected.sync_state}</Badge>} actions={<span className="text-[10px] text-slate-400">最近 {conversations.length} 个会话</span>}>
+          {!selected ? <Empty title="选择账号查看明细" detail="账号列表和会话列表均可折叠，异常范围会显示可恢复信息。"/> : conversations.length === 0 ? <Empty title="尚未发现会话" detail="启动一次账号同步后，会话列表和消息回填状态会显示在这里。"/> : <div className="divide-y divide-slate-100 dark:divide-slate-700">{conversations.map(row => <ConversationSyncRow key={row.id} row={row} expanded={expandedConversations.has(row.id)} onToggle={() => toggleConversation(row.id)}/>)}</div>}
+        </Pane>
+      </div>
     </div>
   </div>
 }
 
 function AccountSyncRow({ account, active, onClick }: { account: SyncOverviewAccount; active: boolean; onClick: () => void }) {
-  return <button type="button" className={`w-full px-4 py-3 text-left transition ${active ? 'bg-emerald-50 dark:bg-emerald-950/25' : 'hover:bg-slate-50 dark:hover:bg-slate-900/30'}`} onClick={onClick}>
-    <div className="flex items-center justify-between gap-3"><strong className="truncate text-sm text-slate-900 dark:text-white">{account.display_name}</strong><Badge tone={syncTone(account.sync_state)}>{syncStateLabel[account.sync_state] || account.sync_state}</Badge></div>
-    <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] text-slate-500"><span>会话 <b className="text-slate-800 dark:text-slate-100">{account.conversation_total}</b></span><span>消息 <b className="text-slate-800 dark:text-slate-100">{account.message_total}</b></span><span>待处理 <b className={account.conversation_pending ? 'text-amber-700' : 'text-slate-800 dark:text-slate-100'}>{account.conversation_pending}</b></span></div>
-    <div className="mt-2 flex items-center justify-between gap-3 text-[10px] text-slate-400"><span className="min-w-0 truncate" title={account.latest_run?.error_code || undefined}>{account.latest_run?.error_code || (account.failed_scope_count ? `${account.failed_scope_count} 个范围异常` : account.resumable_scope_count ? `${account.resumable_scope_count} 个范围可续传` : '只读同步')}</span><time className="shrink-0">{localTime(account.last_attempt_at)}</time></div>
+  return <button type="button" aria-expanded={active} className={`w-full px-4 py-3 text-left transition ${active ? 'bg-emerald-50/80 dark:bg-emerald-950/25' : 'hover:bg-slate-50 dark:hover:bg-slate-900/30'}`} onClick={onClick}>
+    <div className="flex items-center gap-3"><ChevronRight size={15} className={`shrink-0 text-slate-400 transition-transform duration-200 ${active ? 'rotate-90' : ''}`}/><span className={`h-2 w-2 shrink-0 rounded-full ${account.account_connected ? 'bg-emerald-500' : 'bg-slate-300'}`}/><strong className="min-w-0 flex-1 truncate text-sm text-slate-900 dark:text-white">{account.display_name}</strong><span className="text-[10px] text-slate-400">{account.account_connected ? '已连接' : '未连接'}</span><Badge tone={syncTone(account.sync_state)}>{syncStateLabel[account.sync_state] || account.sync_state}</Badge></div>
+    {active && <div className="ml-8 mt-3 grid grid-cols-4 gap-3 border-t border-emerald-100 pt-3 text-[11px] dark:border-emerald-900"><span>会话 <b className="block text-sm text-slate-900 dark:text-white">{account.conversation_total}</b></span><span>消息 <b className="block text-sm text-slate-900 dark:text-white">{account.message_total}</b></span><span>待处理 <b className="block text-sm text-slate-900 dark:text-white">{account.conversation_pending}</b></span><span>可续传 <b className="block text-sm text-slate-900 dark:text-white">{account.resumable_scope_count}</b></span><span className="col-span-4 truncate text-[10px] text-slate-500" title={account.latest_run?.diagnostic?.action || undefined}>{account.latest_run?.diagnostic?.title || `最近成功 ${localTime(account.last_success_at)}`}</span></div>}
   </button>
+}
+
+function QueueJobRow({ job, expanded, detail, onToggle, onRetry, retryBusy }: { job: SyncQueueItem; expanded: boolean; detail?: SyncQueueDetail; onToggle: () => void; onRetry: () => void; retryBusy: boolean }) {
+  const active = ['queued', 'running'].includes(job.status)
+  const phase = job.status === 'queued'
+    ? `队列第 ${job.queue_position || 1} 位`
+    : job.status === 'completed'
+      ? '已完成'
+      : ['failed', 'partial'].includes(job.status)
+        ? job.diagnostic?.title || '执行异常'
+        : job.current_scope === 'conversations'
+          ? '读取会话列表'
+          : job.current_scope === 'messages'
+            ? '回填聊天消息'
+            : job.current_scope || '正在启动'
+  return <article className={expanded ? 'bg-slate-50/80 dark:bg-slate-900/30' : ''}>
+    <button type="button" aria-expanded={expanded} className="w-full px-4 py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-900/30" onClick={onToggle}>
+      <div className="flex items-center gap-3"><ChevronDown size={15} className={`shrink-0 text-slate-400 transition-transform duration-200 ${expanded ? '' : '-rotate-90'}`}/><span className={`h-2 w-2 shrink-0 rounded-full ${job.status === 'running' ? 'animate-pulse bg-sky-500 motion-reduce:animate-none' : job.status === 'queued' ? 'bg-amber-500' : ['failed', 'partial'].includes(job.status) ? 'bg-rose-500' : 'bg-emerald-500'}`}/><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="truncate text-sm text-slate-900 dark:text-white">{job.account_display_name}</strong><span className="text-[10px] text-slate-400">第 {job.attempt} 次</span>{job.retry_of_sync_run_id && <Badge tone="sky">重试</Badge>}</div><p className="mt-0.5 truncate text-[10px] text-slate-500">{phase} · {localTime(job.started_at)}</p></div><Badge tone={syncTone(job.status)}>{job.stalled ? '心跳超时' : syncStateLabel[job.status] || job.status}</Badge></div>
+      <div className="ml-8 mt-2 flex items-center gap-3"><div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><span className={`block h-full rounded-full transition-[width] duration-200 ${['failed', 'partial'].includes(job.status) ? 'bg-rose-500' : active ? 'bg-sky-500' : 'bg-emerald-500'}`} style={{ width: `${job.status === 'completed' ? 100 : job.progress_percent}%` }}/></div><span className="w-24 text-right text-[10px] tabular-nums text-slate-500">{job.total_count ? `${job.processed_count}/${job.total_count}` : phase}</span></div>
+    </button>
+    {expanded && <div className="border-t border-slate-200 px-4 py-4 dark:border-slate-700">{!detail ? <div className="space-y-2"><div className="h-12 animate-pulse rounded-lg bg-slate-200 motion-reduce:animate-none dark:bg-slate-700"/><div className="h-20 animate-pulse rounded-lg bg-slate-200 motion-reduce:animate-none dark:bg-slate-700"/></div> : <div className="space-y-4">
+      {job.diagnostic && <section className={`rounded-lg border p-3 ${job.diagnostic.severity === 'error' ? 'border-rose-200 bg-rose-50 text-rose-950 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-100' : job.diagnostic.severity === 'warning' ? 'border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100' : 'border-sky-200 bg-sky-50 text-sky-950 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-100'}`}><div className="flex items-start justify-between gap-3"><div><p className="text-xs font-black">{job.diagnostic.title}</p><p className="mt-1 text-[11px] leading-5 opacity-80">{job.diagnostic.message}</p><p className="mt-1 text-[11px] font-semibold leading-5">处置：{job.diagnostic.action}</p></div>{job.diagnostic.retryable && ['failed', 'partial'].includes(job.status) && <button type="button" className={agentSecondaryButtonClass} disabled={retryBusy} onClick={event => { event.stopPropagation(); onRetry() }}>{retryBusy ? <Loader2 className="animate-spin" size={14}/> : <RotateCcw size={14}/>}重试</button>}</div><code className="mt-2 block text-[9px] opacity-60">{job.diagnostic.code}</code></section>}
+      <section className="grid grid-cols-6 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white py-3 dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-800">{[['子任务', detail.children.total], ['完成', detail.children.completed], ['局部', detail.children.partial], ['失败', detail.children.failed], ['读取', job.fetched_count], ['页数', job.page_count]].map(([label, value]) => <div key={String(label)} className="px-3 text-center"><p className="text-[9px] font-semibold text-slate-400">{label}</p><p className="mt-1 text-sm font-black tabular-nums text-slate-900 dark:text-white">{value}</p></div>)}</section>
+      <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-[11px] text-slate-500"><span>批次 <code className="text-slate-700 dark:text-slate-300">{job.batch_id?.slice(0, 12)}</code></span><span>耗时 <b className="text-slate-700 dark:text-slate-300">{formatDuration(job.duration_seconds)}</b></span><span>最后心跳 <b className="text-slate-700 dark:text-slate-300">{localTime(job.heartbeat_at)}</b></span><span>窗口 <b className="text-slate-700 dark:text-slate-300">{localTime(job.window_start_at)} 至 {localTime(job.window_end_at)}</b></span></div>
+      {detail.failures.length > 0 && <section><p className="mb-2 text-[10px] font-black text-slate-500">失败子任务</p><div className="max-h-32 space-y-1 overflow-y-auto">{detail.failures.map(row => <ChildRunRow key={row.sync_run_id} row={row}/>)}</div></section>}
+    </div>}</div>}
+  </article>
+}
+
+function ChildRunRow({ row }: { row: SyncRun }) {
+  return <div className="flex items-center gap-2 rounded-md bg-white px-2.5 py-2 text-[10px] dark:bg-slate-800"><Badge tone={syncTone(row.status)}>{syncStateLabel[row.status] || row.status}</Badge><span className="min-w-0 flex-1 truncate text-slate-600 dark:text-slate-300">{row.scope === 'conversations' ? '会话列表' : row.platform_conversation_id || '聊天消息'}</span><code className="max-w-52 truncate text-rose-600" title={row.error_code || undefined}>{row.error_code || '—'}</code></div>
+}
+
+function ConversationSyncRow({ row, expanded, onToggle }: { row: CanonicalConversation; expanded: boolean; onToggle: () => void }) {
+  const state = row.message_sync?.last_error_code ? 'failed' : row.message_sync?.resumable || row.needs_message_sync ? 'partial' : row.message_sync?.backfill_completed ? 'completed' : 'never'
+  return <button type="button" aria-expanded={expanded} className="w-full px-3 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-900/30" onClick={onToggle}><div className="grid grid-cols-[18px_minmax(200px,1fr)_80px_100px_145px] items-center gap-3 text-xs"><ChevronRight size={14} className={`text-slate-400 transition-transform duration-200 ${expanded ? 'rotate-90' : ''}`}/><div className="min-w-0"><p className="truncate font-bold text-slate-800 dark:text-slate-100">{row.counterparty_name || row.item_title || '未命名会话'}</p><p className="mt-0.5 truncate text-[10px] text-slate-400">{row.platform_conversation_id}</p></div><span className="font-bold tabular-nums text-slate-700 dark:text-slate-200">{row.message_count}</span><Badge tone={syncTone(state)}>{syncStateLabel[state]}</Badge><time className="text-[10px] text-slate-400">{localTime(row.message_sync?.last_success_at)}</time></div>{expanded && <div className="ml-8 mt-2 grid grid-cols-[minmax(0,1fr)_180px] gap-4 rounded-lg bg-slate-100 px-3 py-2 text-[10px] text-slate-600 dark:bg-slate-900 dark:text-slate-300"><span className="line-clamp-2">{row.last_message_preview || row.item_title || '没有可展示的消息预览'}</span><span><b>最近尝试</b> {localTime(row.message_sync?.last_attempt_at)}{row.message_sync?.last_error_code && <code className="mt-1 block truncate text-rose-600">{row.message_sync.last_error_code}</code>}</span></div>}</button>
+}
+
+function formatDuration(seconds: number) {
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes} 分 ${seconds % 60} 秒`
 }
 
 function inferIntent(message: string) {

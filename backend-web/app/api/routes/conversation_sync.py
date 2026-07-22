@@ -7,11 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.services.chat_new.im_session_manager import get_im_session_manager
 from app.services.conversation_sync_provider import GoofishConversationSyncProvider
 from common.agent.context_builder import refresh_conversation_summary
 from common.models import (
@@ -34,7 +36,58 @@ from common.db.session import async_session_maker
 
 
 router = APIRouter(prefix="/agent/conversation-sync", tags=["Agent Conversation Sync"])
-BATCH_STALE_AFTER = timedelta(hours=6)
+
+SYNC_ERROR_CATALOG = {
+    "CONVERSATION_SYNC_REMOTE_UNAVAILABLE": {
+        "title": "在线聊天连接不可用",
+        "message": "账号未连接，或平台要求人工完成安全验证。",
+        "action": "前往在线聊天连接该账号；如出现验证提示，先完成人工验证再重试。",
+        "retryable": True,
+        "severity": "warning",
+    },
+    "CONVERSATION_SYNC_REMOTE_ERROR": {
+        "title": "远端读取失败",
+        "message": "闲鱼只读会话接口返回了异常结果。",
+        "action": "稍后重试；持续失败时检查账号登录状态和平台服务状态。",
+        "retryable": True,
+        "severity": "error",
+    },
+    "CONVERSATION_SYNC_LOCKED": {
+        "title": "同步范围仍被占用",
+        "message": "同一账号或会话已有同步操作持有锁。",
+        "action": "等待当前任务完成；若任务已失活，系统会按心跳超时自动恢复。",
+        "retryable": True,
+        "severity": "info",
+    },
+    "CONVERSATION_SYNC_INVALID_REMOTE_CURSOR": {
+        "title": "分页游标不完整",
+        "message": "远端声明仍有下一页，但没有返回可续传游标。",
+        "action": "保留当前数据并重试；持续出现时需要检查远端协议变化。",
+        "retryable": True,
+        "severity": "error",
+    },
+    "CONVERSATION_SYNC_BATCH_STALE": {
+        "title": "任务心跳超时",
+        "message": "同步进程长时间没有更新进度，已安全失败收口。",
+        "action": "确认后端服务稳定后重试；旧任务不会继续推进游标。",
+        "retryable": True,
+        "severity": "error",
+    },
+    "CONVERSATION_SYNC_ACCOUNT_NOT_FOUND": {
+        "title": "账号已不存在",
+        "message": "任务对应账号已从当前用户账号列表中移除。",
+        "action": "无需重试；系统会清理该账号的遗留同步数据。",
+        "retryable": False,
+        "severity": "error",
+    },
+    "CONVERSATION_SYNC_BATCH_FAILED": {
+        "title": "批次执行失败",
+        "message": "同步批次在安全边界内失败，未推进未完成范围的游标。",
+        "action": "可重试；若重复失败，请结合子任务错误码定位具体阶段。",
+        "retryable": True,
+        "severity": "error",
+    },
+}
 
 
 class AccountSyncRequest(BaseModel):
@@ -77,6 +130,8 @@ def _run_view(row: ConversationSyncRun) -> dict:
     return {
         "sync_run_id": row.sync_run_id,
         "batch_id": row.batch_id,
+        "retry_of_sync_run_id": row.retry_of_sync_run_id,
+        "attempt": row.attempt,
         "account_id": row.account_id,
         "scope": row.scope,
         "platform_conversation_id": row.platform_conversation_id,
@@ -87,6 +142,11 @@ def _run_view(row: ConversationSyncRun) -> dict:
         "status": "completed" if row.status == "success" else row.status,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
+        "heartbeat_at": row.heartbeat_at,
+        "current_scope": row.current_scope,
+        "current_conversation_id": row.current_conversation_id,
+        "processed_count": row.processed_count,
+        "total_count": row.total_count,
         "fetched_count": row.fetched_count,
         "inserted_count": row.inserted_count,
         "updated_count": row.updated_count,
@@ -96,6 +156,45 @@ def _run_view(row: ConversationSyncRun) -> dict:
         "truncated": row.truncated,
         "error_code": row.error_code,
         "event_counts": row.safe_event_counts_json,
+        "diagnostic": _diagnostic(row.error_code),
+    }
+
+
+def _diagnostic(error_code: str | None) -> dict | None:
+    if not error_code:
+        return None
+    return {
+        "code": error_code,
+        **SYNC_ERROR_CATALOG.get(
+            error_code,
+            {
+                "title": "同步执行异常",
+                "message": "任务返回了未分类的安全错误码。",
+                "action": "重试任务；如重复出现，请保留错误码并检查后端日志。",
+                "retryable": True,
+                "severity": "error",
+            },
+        ),
+    }
+
+
+def _queue_view(row: ConversationSyncRun, *, queue_position: int | None = None) -> dict:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    settings = get_settings()
+    heartbeat = row.heartbeat_at or row.started_at
+    terminal_at = row.finished_at or now
+    total = max(0, row.total_count or 0)
+    processed = min(max(0, row.processed_count or 0), total) if total else 0
+    return {
+        **_run_view(row),
+        "queue_position": queue_position,
+        "progress_percent": round(processed * 100 / total, 1) if total else 0,
+        "duration_seconds": max(0, int((terminal_at - row.started_at).total_seconds())),
+        "stalled": bool(
+            row.status == "running"
+            and heartbeat
+            and heartbeat < now - timedelta(seconds=settings.conversation_sync_batch_stale_seconds)
+        ),
     }
 
 
@@ -172,6 +271,7 @@ async def _sync_account_history(
     trigger_source: str,
     batch_id: str,
     window_end_at: datetime,
+    root_id: int,
 ) -> dict:
     owner_id = account.owner_id
     account_id = account.account_id
@@ -216,7 +316,29 @@ async def _sync_account_history(
     )
     completed = 0
     partial = 0
+    fetched = runs[0]["fetched_count"]
+    inserted = runs[0]["inserted_count"]
+    updated = runs[0]["updated_count"]
+    deduplicated = runs[0]["deduplicated_count"]
+    page_count = runs[0]["page_count"]
+    await _persist_batch_progress(
+        session,
+        root_id=root_id,
+        current_scope="messages",
+        current_conversation_id=None,
+        processed_count=0,
+        total_count=len(conversation_ids),
+        fetched_count=fetched,
+        inserted_count=inserted,
+        updated_count=updated,
+        deduplicated_count=deduplicated,
+        page_count=page_count,
+        conversation_completed=0,
+        conversation_partial=0,
+        conversation_failed=0,
+    )
     for platform_conversation_id in conversation_ids:
+        failed_this_conversation = False
         try:
             message_run = await service.sync_messages(
                 platform_conversation_id=platform_conversation_id,
@@ -225,17 +347,45 @@ async def _sync_account_history(
                 window_end_at=window_end_at,
             )
             runs.append(_run_view(message_run))
+            fetched += message_run.fetched_count
+            inserted += message_run.inserted_count
+            updated += message_run.updated_count
+            deduplicated += message_run.deduplicated_count
+            page_count += message_run.page_count
             if message_run.status == "partial":
                 partial += 1
             else:
                 completed += 1
         except ConversationSyncError as exc:
+            failed_this_conversation = True
             failures.append(
                 {
                     "scope": "messages",
                     "platform_conversation_id": platform_conversation_id,
                     "error_code": exc.code,
                 }
+            )
+        processed = completed + partial + len(failures)
+        if (
+            processed % 10 == 0
+            or processed == len(conversation_ids)
+            or failed_this_conversation
+        ):
+            await _persist_batch_progress(
+                session,
+                root_id=root_id,
+                current_scope="messages",
+                current_conversation_id=platform_conversation_id,
+                processed_count=processed,
+                total_count=len(conversation_ids),
+                fetched_count=fetched,
+                inserted_count=inserted,
+                updated_count=updated,
+                deduplicated_count=deduplicated,
+                page_count=page_count,
+                conversation_completed=completed,
+                conversation_partial=partial,
+                conversation_failed=len(failures),
             )
 
     list_partial = bool(runs and runs[0]["status"] == "partial")
@@ -254,6 +404,101 @@ async def _sync_account_history(
     }
 
 
+async def _persist_batch_progress(
+    session: AsyncSession,
+    *,
+    root_id: int,
+    current_scope: str,
+    current_conversation_id: str | None,
+    processed_count: int,
+    total_count: int,
+    fetched_count: int,
+    inserted_count: int,
+    updated_count: int,
+    deduplicated_count: int,
+    page_count: int,
+    conversation_completed: int,
+    conversation_partial: int,
+    conversation_failed: int,
+) -> None:
+    heartbeat = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.execute(
+        update(ConversationSyncRun)
+        .where(ConversationSyncRun.id == root_id)
+        .values(
+            heartbeat_at=heartbeat,
+            current_scope=current_scope,
+            current_conversation_id=current_conversation_id,
+            processed_count=processed_count,
+            total_count=total_count,
+            fetched_count=fetched_count,
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            deduplicated_count=deduplicated_count,
+            page_count=page_count,
+            safe_event_counts_json={
+                "conversation_total": total_count,
+                "conversation_completed": conversation_completed,
+                "conversation_partial": conversation_partial,
+                "conversation_failed": conversation_failed,
+            },
+        )
+    )
+    await session.commit()
+
+
+async def _prune_account_sync_runs(
+    session: AsyncSession,
+    *,
+    owner_id: int,
+    account_id: str,
+) -> None:
+    retention = get_settings().conversation_sync_run_retention_batches
+    retained_batches = list(
+        (
+            await session.execute(
+                select(ConversationSyncRun.batch_id)
+                .where(
+                    ConversationSyncRun.platform_user_id == owner_id,
+                    ConversationSyncRun.account_id == account_id,
+                    ConversationSyncRun.scope == "account_batch",
+                    ConversationSyncRun.batch_id.isnot(None),
+                )
+                .order_by(desc(ConversationSyncRun.started_at), desc(ConversationSyncRun.id))
+                .limit(retention)
+            )
+        ).scalars().all()
+    )
+    active_batches = list(
+        (
+            await session.execute(
+                select(ConversationSyncRun.batch_id).where(
+                    ConversationSyncRun.platform_user_id == owner_id,
+                    ConversationSyncRun.account_id == account_id,
+                    ConversationSyncRun.scope == "account_batch",
+                    ConversationSyncRun.batch_id.isnot(None),
+                    ConversationSyncRun.status.in_(("queued", "running")),
+                )
+            )
+        ).scalars().all()
+    )
+    retained_batch_ids = list(dict.fromkeys([*retained_batches, *active_batches]))
+    if not retained_batch_ids:
+        return
+    await session.execute(
+        delete(ConversationSyncRun).where(
+            ConversationSyncRun.platform_user_id == owner_id,
+            ConversationSyncRun.account_id == account_id,
+            ~ConversationSyncRun.status.in_(("queued", "running")),
+            or_(
+                ConversationSyncRun.batch_id.is_(None),
+                ~ConversationSyncRun.batch_id.in_(retained_batch_ids),
+            ),
+        )
+    )
+    await session.commit()
+
+
 async def _queue_sync_batch(
     session: AsyncSession,
     *,
@@ -261,12 +506,22 @@ async def _queue_sync_batch(
     trigger_source: str,
     batch_id: str,
     started_at: datetime,
-) -> list[tuple[int, str]]:
-    stale_before = started_at - BATCH_STALE_AFTER
+    requested_by: int | None = None,
+    retry_of_by_account: dict[str, ConversationSyncRun] | None = None,
+) -> dict:
+    settings = get_settings()
+    stale_before = started_at - timedelta(seconds=settings.conversation_sync_batch_stale_seconds)
+    cooldown_before = started_at - timedelta(
+        seconds=settings.conversation_sync_schedule_min_interval_seconds
+    )
     queued: list[tuple[int, str]] = []
+    already_running = 0
+    deferred = 0
     for account in accounts:
-        key = (account.owner_id, account.account_id)
-        lock_name = f"conversation_sync_batch_queue:{account.owner_id}:{account.account_id}"
+        owner_id = account.owner_id
+        account_id = account.account_id
+        key = (owner_id, account_id)
+        lock_name = f"conversation_sync_batch_queue:{owner_id}:{account_id}"
         async with distributed_lock(
             lock_name,
             expire=30,
@@ -274,13 +529,14 @@ async def _queue_sync_batch(
             timeout=5,
         ) as lock:
             if not lock.is_locked:
+                already_running += 1
                 continue
             active = (
                 await session.execute(
                     select(ConversationSyncRun)
                     .where(
-                        ConversationSyncRun.platform_user_id == account.owner_id,
-                        ConversationSyncRun.account_id == account.account_id,
+                        ConversationSyncRun.platform_user_id == owner_id,
+                        ConversationSyncRun.account_id == account_id,
                         ConversationSyncRun.scope == "account_batch",
                         ConversationSyncRun.status.in_(("queued", "running")),
                     )
@@ -288,31 +544,61 @@ async def _queue_sync_batch(
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if active and active.started_at >= stale_before:
+            heartbeat = (active.heartbeat_at or active.started_at) if active else None
+            if active and heartbeat and heartbeat >= stale_before:
+                already_running += 1
                 continue
             if active:
                 active.status = "failed"
                 active.finished_at = started_at
                 active.error_code = "CONVERSATION_SYNC_BATCH_STALE"
                 active.safe_event_counts_json = {"batch_stale_recovered": 1}
+                await session.commit()
+            if trigger_source == "scheduled" and active is None:
+                latest_terminal = (
+                    await session.execute(
+                        select(ConversationSyncRun)
+                        .where(
+                            ConversationSyncRun.platform_user_id == owner_id,
+                            ConversationSyncRun.account_id == account_id,
+                            ConversationSyncRun.scope == "account_batch",
+                            ~ConversationSyncRun.status.in_(("queued", "running")),
+                        )
+                        .order_by(desc(ConversationSyncRun.finished_at), desc(ConversationSyncRun.id))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if latest_terminal and (latest_terminal.finished_at or latest_terminal.started_at) >= cooldown_before:
+                    deferred += 1
+                    continue
+            retry_of = (retry_of_by_account or {}).get(account_id)
             session.add(
                 ConversationSyncRun(
                     sync_run_id=uuid.uuid4().hex,
                     batch_id=batch_id,
-                    platform_user_id=account.owner_id,
-                    account_id=account.account_id,
+                    platform_user_id=owner_id,
+                    account_id=account_id,
                     scope="account_batch",
+                    retry_of_sync_run_id=retry_of.sync_run_id if retry_of else None,
+                    requested_by=requested_by,
+                    attempt=(retry_of.attempt + 1) if retry_of else 1,
                     trigger_source=trigger_source,
                     sync_mode="batch",
                     window_end_at=started_at,
                     started_at=started_at,
                     status="queued",
+                    heartbeat_at=started_at,
+                    current_scope="queue",
                     safe_event_counts_json={"batch_queued": 1},
                 )
             )
             await session.commit()
             queued.append(key)
-    return queued
+    return {
+        "targets": queued,
+        "already_running": already_running,
+        "deferred": deferred,
+    }
 
 
 async def _execute_sync_batch(
@@ -335,6 +621,8 @@ async def _execute_sync_batch(
                 )
             ).scalar_one()
             root_id = root.id
+            if root.status != "queued":
+                continue
             account = (
                 await session.execute(
                     select(XYAccount).where(
@@ -347,10 +635,17 @@ async def _execute_sync_batch(
                 root.status = "failed"
                 root.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 root.error_code = "CONVERSATION_SYNC_ACCOUNT_NOT_FOUND"
+                root.heartbeat_at = root.finished_at
+                root.current_scope = "failed"
                 root.safe_event_counts_json = {"batch_failed": 1}
                 await session.commit()
+                await _prune_account_sync_runs(
+                    session, owner_id=owner_id, account_id=account_id
+                )
                 continue
             root.status = "running"
+            root.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            root.current_scope = "conversations"
             root.safe_event_counts_json = {"batch_started": 1}
             await session.commit()
             try:
@@ -360,6 +655,7 @@ async def _execute_sync_batch(
                     trigger_source=trigger_source,
                     batch_id=batch_id,
                     window_end_at=started_at,
+                    root_id=root_id,
                 )
                 root = (
                     await session.execute(
@@ -369,6 +665,11 @@ async def _execute_sync_batch(
                 child_runs = result["runs"]
                 root.status = "success" if result["status"] == "completed" else result["status"]
                 root.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                root.heartbeat_at = root.finished_at
+                root.current_scope = "completed" if root.status == "success" else root.status
+                root.current_conversation_id = None
+                root.processed_count = result["conversation_total"]
+                root.total_count = result["conversation_total"]
                 root.fetched_count = sum(row["fetched_count"] for row in child_runs)
                 root.inserted_count = sum(row["inserted_count"] for row in child_runs)
                 root.updated_count = sum(row["updated_count"] for row in child_runs)
@@ -390,7 +691,15 @@ async def _execute_sync_batch(
                     "conversation_failed": result["conversation_failed"],
                 }
                 await session.commit()
-            except Exception:
+            except Exception as exc:
+                logger.error(
+                    "conversation sync batch failed owner_id={} account_id={} "
+                    "batch_id={} exception_type={}",
+                    owner_id,
+                    account_id,
+                    batch_id,
+                    type(exc).__name__,
+                )
                 await session.rollback()
                 root = (
                     await session.execute(
@@ -404,9 +713,14 @@ async def _execute_sync_batch(
                 ).scalar_one()
                 root.status = "failed"
                 root.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                root.heartbeat_at = root.finished_at
+                root.current_scope = "failed"
                 root.error_code = "CONVERSATION_SYNC_BATCH_FAILED"
                 root.safe_event_counts_json = {"batch_failed": 1}
                 await session.commit()
+            await _prune_account_sync_runs(
+                session, owner_id=owner_id, account_id=account_id
+            )
 
 
 @router.get("/status")
@@ -489,13 +803,14 @@ async def scheduled_sync(
     )
     batch_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    targets = await _queue_sync_batch(
+    queue_result = await _queue_sync_batch(
         session,
         accounts=accounts,
         trigger_source="scheduled",
         batch_id=batch_id,
         started_at=started_at,
     )
+    targets = queue_result["targets"]
     if targets:
         background_tasks.add_task(
             _execute_sync_batch,
@@ -511,7 +826,8 @@ async def scheduled_sync(
             "batch_id": batch_id,
             "accounts": len(accounts),
             "queued": len(targets),
-            "already_running": len(accounts) - len(targets),
+            "already_running": queue_result["already_running"],
+            "deferred": queue_result["deferred"],
             "conversations": 0,
             "failures": 0,
         },
@@ -554,6 +870,226 @@ async def runs(
         )
     ).scalars().all()
     return {"items": [_run_view(row) for row in rows]}
+
+
+@router.get("/queue")
+async def queue(
+    status_filter: Literal["all", "active", "failed", "completed"] = Query(
+        default="all", alias="status"
+    ),
+    limit: int = Query(default=50, ge=1, le=100),
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    conditions = [
+        ConversationSyncRun.platform_user_id == current.id,
+        ConversationSyncRun.scope == "account_batch",
+    ]
+    if status_filter == "active":
+        conditions.append(ConversationSyncRun.status.in_(("queued", "running")))
+    elif status_filter == "failed":
+        conditions.append(ConversationSyncRun.status.in_(("failed", "partial")))
+    elif status_filter == "completed":
+        conditions.append(ConversationSyncRun.status == "success")
+    rows = list(
+        (
+            await session.execute(
+                select(ConversationSyncRun)
+                .where(*conditions)
+                .order_by(desc(ConversationSyncRun.started_at), desc(ConversationSyncRun.id))
+                .limit(limit)
+            )
+        ).scalars().all()
+    )
+    accounts = list(
+        (
+            await session.execute(
+                select(XYAccount).where(XYAccount.owner_id == current.id)
+            )
+        ).scalars().all()
+    )
+    account_map = {row.account_id: row for row in accounts}
+    connected_ids = get_im_session_manager().get_connected_account_ids()
+    queued_rows = sorted(
+        (row for row in rows if row.status == "queued"), key=lambda row: (row.started_at, row.id)
+    )
+    positions = {row.id: index + 1 for index, row in enumerate(queued_rows)}
+    status_counts = dict(
+        (
+            await session.execute(
+                select(ConversationSyncRun.status, func.count(ConversationSyncRun.id))
+                .where(
+                    ConversationSyncRun.platform_user_id == current.id,
+                    ConversationSyncRun.scope == "account_batch",
+                )
+                .group_by(ConversationSyncRun.status)
+            )
+        ).all()
+    )
+    items = []
+    for row in rows:
+        account = account_map.get(row.account_id)
+        items.append(
+            {
+                **_queue_view(row, queue_position=positions.get(row.id)),
+                "account_display_name": (
+                    account.display_name or account.remark or account.account_id
+                    if account
+                    else row.account_id
+                ),
+                "account_connected": row.account_id in connected_ids,
+            }
+        )
+    return {
+        "summary": {
+            "queued": int(status_counts.get("queued", 0)),
+            "running": int(status_counts.get("running", 0)),
+            "failed": int(status_counts.get("failed", 0) + status_counts.get("partial", 0)),
+            "completed": int(status_counts.get("success", 0)),
+        },
+        "items": items,
+    }
+
+
+@router.get("/queue/{sync_run_id}")
+async def queue_detail(
+    sync_run_id: str,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    root = (
+        await session.execute(
+            select(ConversationSyncRun).where(
+                ConversationSyncRun.sync_run_id == sync_run_id,
+                ConversationSyncRun.platform_user_id == current.id,
+                ConversationSyncRun.scope == "account_batch",
+            )
+        )
+    ).scalar_one_or_none()
+    if root is None:
+        raise HTTPException(status_code=404, detail={"code": "CONVERSATION_SYNC_RUN_NOT_FOUND"})
+    child_conditions = [
+        ConversationSyncRun.platform_user_id == current.id,
+        ConversationSyncRun.batch_id == root.batch_id,
+        ConversationSyncRun.scope != "account_batch",
+    ]
+    child_counts = dict(
+        (
+            await session.execute(
+                select(ConversationSyncRun.status, func.count(ConversationSyncRun.id))
+                .where(*child_conditions)
+                .group_by(ConversationSyncRun.status)
+            )
+        ).all()
+    )
+    failures = list(
+        (
+            await session.execute(
+                select(ConversationSyncRun)
+                .where(
+                    *child_conditions,
+                    ConversationSyncRun.status.in_(("failed", "partial")),
+                )
+                .order_by(desc(ConversationSyncRun.started_at), desc(ConversationSyncRun.id))
+                .limit(30)
+            )
+        ).scalars().all()
+    )
+    recent_children = list(
+        (
+            await session.execute(
+                select(ConversationSyncRun)
+                .where(*child_conditions)
+                .order_by(desc(ConversationSyncRun.started_at), desc(ConversationSyncRun.id))
+                .limit(30)
+            )
+        ).scalars().all()
+    )
+    account = (
+        await session.execute(
+            select(XYAccount).where(
+                XYAccount.owner_id == current.id,
+                XYAccount.account_id == root.account_id,
+            )
+        )
+    ).scalar_one_or_none()
+    return {
+        "job": {
+            **_queue_view(root),
+            "account_display_name": (
+                account.display_name or account.remark or account.account_id
+                if account
+                else root.account_id
+            ),
+            "account_connected": root.account_id
+            in get_im_session_manager().get_connected_account_ids(),
+        },
+        "children": {
+            "total": sum(int(value) for value in child_counts.values()),
+            "completed": int(child_counts.get("success", 0)),
+            "partial": int(child_counts.get("partial", 0)),
+            "failed": int(child_counts.get("failed", 0)),
+        },
+        "failures": [_run_view(row) for row in failures],
+        "recent_children": [_run_view(row) for row in recent_children],
+    }
+
+
+@router.post("/queue/{sync_run_id}/retry")
+async def retry_queue_job(
+    sync_run_id: str,
+    background_tasks: BackgroundTasks,
+    current: User = Depends(deps.get_current_admin_user),
+    session: AsyncSession = Depends(deps.get_db_session),
+):
+    source = (
+        await session.execute(
+            select(ConversationSyncRun).where(
+                ConversationSyncRun.sync_run_id == sync_run_id,
+                ConversationSyncRun.platform_user_id == current.id,
+                ConversationSyncRun.scope == "account_batch",
+            )
+        )
+    ).scalar_one_or_none()
+    if source is None:
+        raise HTTPException(status_code=404, detail={"code": "CONVERSATION_SYNC_RUN_NOT_FOUND"})
+    if source.status not in {"failed", "partial"}:
+        raise HTTPException(status_code=409, detail={"code": "CONVERSATION_SYNC_RETRY_NOT_ALLOWED"})
+    diagnostic = _diagnostic(source.error_code)
+    if diagnostic and not diagnostic["retryable"]:
+        raise HTTPException(status_code=409, detail={"code": "CONVERSATION_SYNC_RETRY_NOT_ALLOWED"})
+    account = await _owned_account(session, current.id, source.account_id)
+    batch_id = uuid.uuid4().hex
+    started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    queue_result = await _queue_sync_batch(
+        session,
+        accounts=[account],
+        trigger_source="manual_retry",
+        batch_id=batch_id,
+        started_at=started_at,
+        requested_by=current.id,
+        retry_of_by_account={account.account_id: source},
+    )
+    targets = queue_result["targets"]
+    if not targets:
+        raise HTTPException(status_code=409, detail={"code": "CONVERSATION_SYNC_ALREADY_RUNNING"})
+    background_tasks.add_task(
+        _execute_sync_batch,
+        targets=targets,
+        trigger_source="manual_retry",
+        batch_id=batch_id,
+        started_at=started_at,
+    )
+    queued_run = (
+        await session.execute(
+            select(ConversationSyncRun).where(
+                ConversationSyncRun.batch_id == batch_id,
+                ConversationSyncRun.account_id == account.account_id,
+                ConversationSyncRun.scope == "account_batch",
+            )
+        )
+    ).scalar_one()
+    return _queue_view(queued_run, queue_position=1)
 
 
 @router.get("/conversations")
@@ -895,6 +1431,7 @@ async def overview(
         ).all()
         message_counts.update({account_id: int(count) for account_id, count in counts})
 
+    connected_ids = get_im_session_manager().get_connected_account_ids()
     items = []
     for account in accounts:
         account_conversations = conversations_by_account[account.account_id]
@@ -920,6 +1457,7 @@ async def overview(
                 .where(
                     ConversationSyncRun.platform_user_id == current.id,
                     ConversationSyncRun.account_id == account.account_id,
+                    ConversationSyncRun.scope == "account_batch",
                 )
                 .order_by(
                     desc(
@@ -937,10 +1475,10 @@ async def overview(
         failed_cursors = sum(bool(row.last_error_code) for row in account_cursors)
         resumable = sum(bool(row.remote_cursor) for row in account_cursors)
         completed_cursors = sum(bool(row.backfill_completed and not row.remote_cursor) for row in message_cursors)
-        if failed_cursors:
-            sync_state = "failed"
-        elif active_root:
+        if active_root:
             sync_state = "running"
+        elif failed_cursors:
+            sync_state = "failed"
         elif resumable or pending or (list_cursor and not list_cursor.backfill_completed):
             sync_state = "partial"
         elif list_cursor and list_cursor.backfill_completed:
@@ -952,6 +1490,7 @@ async def overview(
                 "account_id": account.account_id,
                 "display_name": account.display_name or account.remark or account.account_id,
                 "account_status": account.status or "unknown",
+                "account_connected": account.account_id in connected_ids,
                 "sync_state": sync_state,
                 "conversation_total": len(account_conversations),
                 "conversation_pending": pending,
@@ -993,13 +1532,15 @@ async def sync_accounts(
     accounts = await _available_accounts(session, current.id, payload.account_ids)
     batch_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    targets = await _queue_sync_batch(
+    queue_result = await _queue_sync_batch(
         session,
         accounts=accounts,
         trigger_source="manual_all",
         batch_id=batch_id,
         started_at=started_at,
+        requested_by=current.id,
     )
+    targets = queue_result["targets"]
     if targets:
         background_tasks.add_task(
             _execute_sync_batch,
@@ -1011,8 +1552,15 @@ async def sync_accounts(
     return {
         "batch_id": batch_id,
         "started_at": started_at,
-        "status": "queued" if targets else "already_running",
+        "status": (
+            "queued"
+            if targets
+            else "deferred"
+            if queue_result["deferred"]
+            else "already_running"
+        ),
         "account_total": len(accounts),
         "account_queued": len(targets),
-        "account_already_running": len(accounts) - len(targets),
+        "account_already_running": queue_result["already_running"],
+        "account_deferred": queue_result["deferred"],
     }
