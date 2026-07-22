@@ -64,14 +64,16 @@ function Section({
 }) {
   return children ? (
     <section className="mt-8 first:mt-0">
-      <h3 className="text-base font-semibold text-slate-950 dark:text-white">
-        {title}
-      </h3>
-      {description ? (
-        <p className="mt-1 max-w-[72ch] text-sm leading-6 text-slate-600 dark:text-slate-300">
-          {description}
-        </p>
-      ) : null}
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <h3 className="text-base font-semibold text-slate-950 dark:text-white">
+          {title}
+        </h3>
+        {description ? (
+          <p className="max-w-[72ch] text-xs leading-5 text-slate-500 dark:text-slate-400">
+            {description}
+          </p>
+        ) : null}
+      </div>
       <div className="mt-2">{children}</div>
     </section>
   ) : null;
@@ -93,9 +95,9 @@ function Disclosure({
   return (
     <details open={defaultOpen || undefined} className="group border-y border-slate-200 dark:border-slate-800">
       <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500 [&::-webkit-details-marker]:hidden">
-        <span className="min-w-0">
-          <span className="block text-sm font-semibold text-slate-950 dark:text-white">{title}</span>
-          {description ? <span className="mt-0.5 block text-xs leading-5 text-slate-600 dark:text-slate-300">{description}</span> : null}
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="text-sm font-semibold text-slate-950 dark:text-white">{title}</span>
+          {description ? <span className="min-w-0 text-xs leading-5 text-slate-500 dark:text-slate-400">{description}</span> : null}
         </span>
         <span className="shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400">
           {meta || "查看详情"}
@@ -563,6 +565,48 @@ function ReplyPreview({
 
 const PROTECTED_CANDIDATE_PLACEHOLDER = "[候选回复包含受保护内部内容，正文未保存]";
 
+type ValidationCheck = NonNullable<DebugStepDetail["validation_checks"]>[number];
+
+function FailedRuleLinks({ checks }: { checks: ValidationCheck[] }) {
+  if (!checks.length) return null;
+  return (
+    <nav aria-label={`未通过规则，共 ${checks.length} 条`}>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm font-semibold text-rose-800 dark:text-rose-200">未通过规则</p>
+        <span className="text-xs font-medium text-rose-700 dark:text-rose-300">{checks.length} 条</span>
+      </div>
+      <ol className="mt-2 divide-y divide-rose-200 border-y border-rose-200 dark:divide-rose-900 dark:border-rose-900">
+        {checks.map((check, index) => (
+          <li key={`${check.code || check.name}-${index}`}>
+            {check.code ? (
+              <a
+                href={`/admin/agent/safety?rule=${encodeURIComponent(check.code)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="group flex min-h-11 items-center justify-between gap-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                aria-label={`查看规则详情：${check.name}`}
+              >
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold text-slate-950 group-hover:text-rose-800 dark:text-white dark:group-hover:text-rose-200">{check.name}</span>
+                  <code className="mt-0.5 block truncate text-[11px] text-rose-700 dark:text-rose-300">{check.code}</code>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  查看规则详情 <ExternalLink size={12} />
+                </span>
+              </a>
+            ) : (
+              <div className="flex min-h-11 items-center justify-between gap-3 py-2.5">
+                <span className="text-sm font-semibold text-slate-950 dark:text-white">{check.name}</span>
+                {check.error_code ? <code className="text-[11px] text-rose-700 dark:text-rose-300">{check.error_code}</code> : null}
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </nav>
+  );
+}
+
 function FailureOverview({
   step,
   detail,
@@ -621,19 +665,7 @@ function FailureOverview({
         ]} />
       </div>
 
-      {failedChecks.length ? (
-        <div className="mt-4 border-y border-rose-200 py-3 dark:border-rose-900">
-          <p className="text-sm font-semibold text-rose-800 dark:text-rose-200">命中的失败规则 · {failedChecks.length}</p>
-          <ol className="mt-2 space-y-2">
-            {failedChecks.map((check, index) => (
-              <li key={`${check.name}-${index}`} className="text-sm leading-6 text-slate-900 dark:text-slate-100">
-                <span className="font-semibold">{check.name}</span>
-                {check.error_code ? <span className="ml-2 font-mono text-xs text-rose-700 dark:text-rose-300">{check.error_code}</span> : null}
-              </li>
-            ))}
-          </ol>
-        </div>
-      ) : null}
+      {failedChecks.length ? <div className="mt-4"><FailedRuleLinks checks={failedChecks} /></div> : null}
     </section>
   );
 }
@@ -809,9 +841,9 @@ function ProviderDetail({ detail, phase }: { detail: DebugStepDetail; phase?: st
         </Section>
       ) : null}
       {safeHistory.length ? (
-        <Section title={`本次调用的消息链 · ${safeHistory.length} 条`} description="当前处理链直接展示，更早消息和安全工具 JSON 按需展开。">
+        <Disclosure title="本次调用的消息链" meta={`${safeHistory.length} 条 · 展开`}>
           <ConversationTranscript messages={safeHistory} />
-        </Section>
+        </Disclosure>
       ) : null}
       {hasInput ? (
         <Disclosure title="Prompt 注入和模型参数" meta={`${detail.prompt_composition?.length || legacyPromptItems.length} 层 Prompt`} description="消息链已在上方展示；这里保留 Prompt、工具 schema 和调用参数。">
@@ -894,7 +926,8 @@ function ToolDetail({ detail }: { detail: DebugStepDetail }) {
 
 function ValidationDetail({ detail, candidateAlreadyShown = false }: { detail: DebugStepDetail; candidateAlreadyShown?: boolean }) {
   const checks = detail.validation_checks || detail.validation_rules || [];
-  const failedCount = checks.filter((rule) => rule.status === "FAIL").length;
+  const failedChecks = checks.filter((rule) => rule.status === "FAIL");
+  const failedCount = failedChecks.length;
   const passedCount = checks.filter((rule) => rule.status === "PASS").length;
   const hasCandidate = Boolean(
     detail.candidate_answer ||
@@ -926,8 +959,9 @@ function ValidationDetail({ detail, candidateAlreadyShown = false }: { detail: D
           <p className={`rounded-lg px-3 py-2 text-sm font-medium ${failedCount ? "bg-rose-50 text-rose-900 dark:bg-rose-950/25 dark:text-rose-100" : "bg-emerald-50 text-emerald-900 dark:bg-emerald-950/25 dark:text-emerald-100"}`}>
             {failedCount ? `${failedCount} 条失败，${passedCount} 条通过` : `${passedCount} 条规则全部通过`}
           </p>
+          {failedChecks.length && !candidateAlreadyShown ? <div className="mt-3"><FailedRuleLinks checks={failedChecks} /></div> : null}
           <div className="mt-3">
-            <Disclosure title="查看全部校验规则" meta={`${checks.length} 条`} description="失败规则已在上方突出；这里保留逐条检查对象、证据和错误码。">
+            <Disclosure title="全部校验规则" meta={`${checks.length} 条 · 展开`}>
               <div className="space-y-2">
             {checks.map((rule, index) => (
               <div
@@ -1160,14 +1194,14 @@ export function AgentExecutionStepDrawer({
               {executionStepDuration(step) !== "—" ? <span>{executionStepDuration(step)}</span> : null}
               {Number(detail.attempt || 1) > 1 ? <span>Attempt {detail.attempt}</span> : null}
             </div>
-            <h2 id="agent-step-detail-title" className="mt-2 break-words text-xl font-semibold text-slate-950 dark:text-white">
-              {executionStepTitle(step)}
-            </h2>
-            {step.summary && step.status !== "failed" && (
-              <p className="mt-1 text-sm leading-6 text-slate-600 dark:text-slate-300">
-                {step.summary}
-              </p>
-            )}
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <h2 id="agent-step-detail-title" className="break-words text-xl font-semibold text-slate-950 dark:text-white">
+                {executionStepTitle(step)}
+              </h2>
+              {step.summary && step.status !== "failed" ? (
+                <p className="text-sm leading-5 text-slate-500 dark:text-slate-400">{step.summary}</p>
+              ) : null}
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {detail.correlation_id ? (
@@ -1196,7 +1230,7 @@ export function AgentExecutionStepDrawer({
             <div className="mt-7"><Disclosure title="运行指标" meta="耗时与 Token"><Rows values={[["耗时", executionStepDuration(step)], ["输入 tokens", detail.prompt_tokens], ["输出 tokens", detail.completion_tokens], ["缓存 tokens", detail.cached_prompt_tokens], ["总 tokens", detail.total_tokens], ["结果数", detail.result_count]]} /></Disclosure></div>
           ) : null}
           <div className="mt-7">
-            <Disclosure title="追踪信息" meta={detail.correlation_id || "审计字段"} description="用于回溯父操作、原始 Event 顺序和安全数据流。">
+            <Disclosure title="追踪信息" meta={detail.correlation_id || "审计字段"}>
               <Rows values={[["输入", detail.data_flow?.input], ["处理", detail.data_flow?.process], ["输出", detail.data_flow?.output || step.summary], ["开始时间", step.started_at ? new Date(step.started_at).toLocaleString() : null], ["Correlation ID", detail.correlation_id]]} />
               {hasTechnical ? <div className="mt-4"><SafeJsonViewer label="安全技术投影" value={technical} /></div> : null}
             </Disclosure>

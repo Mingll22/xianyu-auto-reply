@@ -851,6 +851,11 @@ const SAFETY_SCOPE_LABELS:Record<string,string>={
 
 function safetyRegistryRevision(value:string):string { return value.replace(/^agent-safety-v/,''); }
 
+export function safetyRuleCodeFromSearch(search:string):string|null {
+  const value=new URLSearchParams(search).get('rule')?.trim();
+  return value||null;
+}
+
 function safetyValueLabel(code:string,key:string):string {
   if(code==='reply_segment_length')return key==='min_value'?'最小可见行字符数':'最大可见行字符数';
   if(code==='reply_segment_count')return '最大片段数';
@@ -862,6 +867,8 @@ function safetyValueLabel(code:string,key:string):string {
 
 export function AgentSafetyPage() {
   const navigate=useNavigate();
+  const location=useLocation();
+  const requestedRuleCode=useMemo(()=>safetyRuleCodeFromSearch(location.search),[location.search]);
   const [policy,setPolicy]=useState<SafetyPolicy|null>(null);
   const [drafts,setDrafts]=useState<Record<string,SafetyPolicyRule>>({});
   const [selectedCode,setSelectedCode]=useState<string|null>(null);
@@ -899,7 +906,9 @@ export function AgentSafetyPage() {
     [policy?.rules],
   );
   const selectedDraftError=selectedDraft?safetyRuleDraftError(selectedDraft):null;
-  const openDrawer=(code:string)=>{setSelectedCode(code);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null)};
+  const openDrawer=(code:string)=>{setSelectedCode(code);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null);navigate(`/admin/agent/safety?rule=${encodeURIComponent(code)}`,{replace:true})};
+  const closeDrawer=()=>{setSelectedCode(null);if(requestedRuleCode)navigate('/admin/agent/safety',{replace:true})};
+  useEffect(()=>{if(!policy||!requestedRuleCode||!policy.rules.some((rule)=>rule.code===requestedRuleCode))return;setSelectedCode(requestedRuleCode);setDrawerTab('config');setObservationStatus('FAIL');setObservationPage(1);setObservability(null)},[policy,requestedRuleCode]);
   useEffect(()=>{if(!simulationOpen)return;const previousOverflow=document.body.style.overflow;document.body.style.overflow='hidden';const dialog=simulationDialogRef.current;const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')||[]);focusable()[0]?.focus();const handleKey=(event:KeyboardEvent)=>{if(event.key==='Escape'){setSimulationOpen(false);return}if(event.key!=='Tab')return;const items=focusable();if(!items.length)return;const first=items[0];const last=items[items.length-1];if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}};window.addEventListener('keydown',handleKey);return()=>{document.body.style.overflow=previousOverflow;window.removeEventListener('keydown',handleKey);simulationTriggerRef.current?.focus()}},[simulationOpen]);
   return <AgentPageShell workspace><div className="flex h-full min-h-0 flex-col gap-4">
     <AgentPageHeader eyebrow="配置" title="安全策略" actions={<div className="flex items-center gap-2"><SectionHelp label="安全策略说明">Runtime、输出校验、执行事件和 Debug 使用同一个版本化规则注册表。</SectionHelp><button ref={simulationTriggerRef} type="button" className={agentSecondaryButtonClass} onClick={()=>setSimulationOpen(true)}><Workflow size={16}/>规则模拟器</button></div>}/>
@@ -938,7 +947,7 @@ export function AgentSafetyPage() {
         </div>
       </section>
     </div>}
-    {selectedRule&&selectedDraft&&<div className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-start bg-[#102a2c]/45 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label={`${selectedRule.name}详情`} onMouseDown={(event)=>{if(event.target===event.currentTarget)setSelectedCode(null)}}>
+    {selectedRule&&selectedDraft&&<div className="agent-drawer-backdrop fixed inset-0 z-50 flex justify-start bg-[#102a2c]/45 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label={`${selectedRule.name}详情`} onMouseDown={(event)=>{if(event.target===event.currentTarget)closeDrawer()}}>
       <aside className="agent-drawer-panel-left flex h-full w-full max-w-[760px] flex-col overflow-hidden border-r border-teal-950/10 bg-[#f7f8f5] shadow-[24px_0_80px_rgba(15,45,48,0.24)] dark:border-slate-700 dark:bg-slate-900">
         <header className="relative shrink-0 overflow-hidden bg-white px-7 pt-6 dark:bg-slate-900">
           <div className="pointer-events-none absolute -right-20 -top-24 h-52 w-52 rounded-full bg-teal-100/70 blur-3xl"/>
@@ -953,7 +962,7 @@ export function AgentSafetyPage() {
                 <span className={selectedDraft.severity==='error'?'text-rose-600':'text-amber-600'}>{selectedDraft.severity==='error'?'阻断处理':'提醒处理'}</span>
               </div>
             </div>
-            <button type="button" className="relative rounded-full border border-slate-200 bg-white p-2.5 text-slate-400 shadow-sm transition hover:-rotate-3 hover:border-teal-200 hover:text-teal-700" aria-label="关闭规则详情" onClick={()=>setSelectedCode(null)}><X size={18}/></button>
+            <button type="button" className="relative rounded-full border border-slate-200 bg-white p-2.5 text-slate-400 shadow-sm transition hover:-rotate-3 hover:border-teal-200 hover:text-teal-700" aria-label="关闭规则详情" onClick={closeDrawer}><X size={18}/></button>
           </div>
           <div className="relative mt-6 flex gap-7 border-b border-slate-200" role="tablist">{([['config','规则配置'],['pipeline','检测管线'],['records','命中记录']] as const).map(([key,label])=><button key={key} type="button" role="tab" aria-selected={drawerTab===key} className={`relative flex items-center gap-2 pb-3 text-sm font-semibold transition ${drawerTab===key?'text-teal-800':'text-slate-400 hover:text-slate-700'}`} onClick={()=>setDrawerTab(key)}>{key==='config'?<SlidersHorizontal size={15}/>:key==='pipeline'?<Workflow size={15}/>:<BarChart3 size={15}/>} {label}{drawerTab===key&&<span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-teal-600"/>}</button>)}</div>
         </header>

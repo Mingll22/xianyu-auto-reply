@@ -88,7 +88,7 @@ describe('AgentExecutionStepDrawer safe fields', () => {
       summary: '商品声明缺少证据',
       detail: {
         validation_checks: [{
-          name: '商品事实是否有工具证据', status: 'FAIL', check_object: '候选回复',
+          code: 'grounded_product_claims', name: '商品事实是否有工具证据', status: 'FAIL', check_object: '候选回复',
           grounded_evidence: ['grounded_product_ids=[]'], failure_fragment: '适合进阶球友',
           error_code: 'CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM', allow_correction: true,
         }],
@@ -107,6 +107,9 @@ describe('AgentExecutionStepDrawer safe fields', () => {
     expect(validationMarkup).toContain('商品事实是否有工具证据')
     expect(validationMarkup).toContain('CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM')
     expect(validationMarkup).toContain('适合进阶球友')
+    expect(validationMarkup).toContain('未通过规则')
+    expect(validationMarkup).toContain('/admin/agent/safety?rule=grounded_product_claims')
+    expect(validationMarkup).toContain('查看规则详情')
     expect(validationMarkup).not.toContain('reasoning_content')
   })
 
@@ -242,7 +245,8 @@ describe('AgentExecutionStepDrawer safe fields', () => {
 
     const markup = renderToStaticMarkup(<AgentExecutionStepDrawer step={step} onClose={() => undefined}/>)
 
-    expect(markup).toContain('本次调用的消息链 · 2 条')
+    expect(markup).toContain('本次调用的消息链')
+    expect(markup).toContain('2 条 · 展开')
     expect(markup).toContain('Wilson 都有哪些？')
     expect(markup).toContain('调试模拟')
     expect(markup).toContain('目前有三款 Wilson 商品可以查看。')
@@ -291,7 +295,7 @@ describe('AgentExecutionStepDrawer safe fields', () => {
         failure_evidence: '买家明确询问的公开销售政策',
         allow_correction: true,
         validation_checks: [{
-          name: '服务承诺必须有策略依据', status: 'FAIL',
+          code: 'policy_grounded_service_claims', name: '服务承诺必须有策略依据', status: 'FAIL',
           error_code: 'CHAT_REPLY_MISSING_POLICY_FACT', allow_correction: true,
         }],
       },
@@ -305,7 +309,8 @@ describe('AgentExecutionStepDrawer safe fields', () => {
     expect(markup).toContain('候选回复没有完整回答买家明确询问的公开销售政策')
     expect(markup).toContain('买家明确询问的公开销售政策')
     expect(markup.indexOf('运费是12元，24小时内发货。')).toBeLessThan(markup.indexOf('校验规则结果'))
-    expect(markup).toContain('查看全部校验规则')
+    expect(markup).toContain('全部校验规则')
+    expect(markup).toContain('/admin/agent/safety?rule=policy_grounded_service_claims')
   })
 
   it('explains when a protected candidate body cannot be recovered', () => {

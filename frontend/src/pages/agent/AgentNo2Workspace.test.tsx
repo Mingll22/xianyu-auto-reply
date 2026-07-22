@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
-import { AgentPricingPage, AgentSafetyPage } from './AgentConfigurationPages'
+import { AgentPricingPage, AgentSafetyPage, safetyRuleCodeFromSearch } from './AgentConfigurationPages'
 import { formatCompactCount, successRateColor } from './AgentPages'
 
 describe('Agent NO2 production workspace', () => {
@@ -36,5 +36,10 @@ describe('Agent NO2 production workspace', () => {
     expect(markup).not.toContain('点击左侧按钮打开详情抽屉')
     expect(markup).not.toContain('启用的规则会自动渲染到回复策略页')
     expect(markup).not.toContain('保存安全策略')
+  })
+
+  it('accepts a direct safety-rule detail target from the URL', () => {
+    expect(safetyRuleCodeFromSearch('?rule=grounded_product_claims')).toBe('grounded_product_claims')
+    expect(safetyRuleCodeFromSearch('?rule=')).toBeNull()
   })
 })
