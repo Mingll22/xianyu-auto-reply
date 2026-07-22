@@ -8,7 +8,7 @@ import pytest
 
 from common.agent import runtime as runtime_module
 from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport
-from common.agent.runtime import AgentRunResult, AgentRuntime, _policy_safety_constraints, conversation_key, linked_item_search_grounding, required_product_tool_for_message, search_query_is_grounded
+from common.agent.runtime import AgentRunResult, AgentRuntime, _policy_safety_constraints, complete_product_search_query, conversation_key, deterministic_refinement_search_query, linked_item_search_grounding, required_product_tool_for_message, sanitize_product_search_query, search_grounding_from_user_history, search_query_covers_current_identifiers, search_query_is_grounded
 from common.models import AgentExecutionEvent, AgentProviderCallLog, AgentReplyDraft, AgentRun
 from common.schemas.product_intelligence import ProductOut
 from common.services.agent_global_service import utc_now
@@ -70,6 +70,21 @@ def test_explicit_catalog_questions_require_fresh_tool_evidence(question, expect
     assert required_product_tool_for_message(question) == expected
 
 
+def test_short_model_follow_up_requires_fresh_search_evidence():
+    assert required_product_tool_for_message(
+        "98s??",
+        search_grounding="Head Boom 有吗\n98s??",
+    ) == "product.search_products"
+    assert required_product_tool_for_message(
+        "V3",
+        search_grounding="Clash\nV3",
+    ) == "product.search_products"
+    assert required_product_tool_for_message(
+        "好的",
+        search_grounding="Clash\n好的",
+    ) is None
+
+
 def test_search_query_must_be_grounded_in_latest_user_message():
     assert search_query_is_grounded("Clash 100 网球拍", "商品库里有 Clash 100 型号的网球拍吗？")
     assert search_query_is_grounded("Wilson 网球拍", "商品库里有 Wilson 品牌的网球拍吗？")
@@ -81,6 +96,42 @@ def test_search_query_must_be_grounded_in_latest_user_message():
     linked_context = linked_item_search_grounding("这款适合谁？", {"title": "VGN V98 Pro 冰淇淋轴", "item_id": "1053784492565"})
     assert search_query_is_grounded("VGN V98 Pro", linked_context)
     assert not search_query_is_grounded("Wilson Clash", linked_context)
+
+
+def test_search_grounding_accepts_one_distinct_buyer_follow_up_and_excludes_assistant_guesses():
+    grounding = search_grounding_from_user_history(
+        "98s??",
+        ["Head Boom有哪些？", "Head Boom有哪些？", "98s??"],
+    )
+    assert search_query_is_grounded("Head Boom 98s", grounding)
+    assert not search_query_is_grounded("Head Boom 98", grounding)
+    assert not search_query_is_grounded("Wilson Head Boom 98s", grounding)
+
+    unrelated = search_grounding_from_user_history(
+        "V3呢",
+        ["Wilson Blade有哪些？", "Clash", "V3呢"],
+    )
+    assert search_query_is_grounded("Clash V3", unrelated)
+    assert not search_query_is_grounded("Wilson Clash V3", unrelated)
+    assert search_query_covers_current_identifiers("Head Boom 98s", "98s??")
+    assert not search_query_covers_current_identifiers("Head Boom", "98s??")
+    assert not search_query_covers_current_identifiers("Head Boom 98", "98s??")
+    assert complete_product_search_query("Head Boom", "98s??") == "Head Boom 98s"
+    assert complete_product_search_query("Clash V3", "V3") == "Clash V3"
+    assert deterministic_refinement_search_query(
+        "98s??",
+        ["Head Boom 有吗", "98s??"],
+    ) == "Head Boom 98s"
+
+
+def test_search_query_drops_unprovided_catalog_filler_before_dispatch():
+    grounding = search_grounding_from_user_history(
+        "Head Boom有哪些？",
+        ["Head Boom有哪些？"],
+    )
+    assert sanitize_product_search_query("Head Boom 网球拍 系列", grounding) == "Head Boom"
+    assert search_query_is_grounded("Head Boom 网球拍 系列", grounding)
+    assert sanitize_product_search_query("网球拍", "有哪些网球拍？") == "网球拍"
 
 
 def test_legacy_policy_constraints_json_string_is_not_split_into_characters():
@@ -501,10 +552,11 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     credential = SimpleNamespace(credential_version=1, credential_id=1, credential_name="active", api_key="secret")
     runtime = AgentRuntime(session)
     provider_responses = [
-        ({"tool_calls": [{"id": "a", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson"}'}}]}, {}, 200, None, utc_now(), 1),
+        ({"tool_calls": [{"id": "a", "function": {"name": "product.search_products", "arguments": '{"query":"Wilson 网球拍 系列"}'}}]}, {}, 200, None, utc_now(), 1),
         ({"content": "Wilson 这款我现在只查到商品名。"}, {}, 200, None, utc_now(), 1),
     ]
     tool_calls = 0
+    executed_arguments = []
 
     async def get_settings(_self): return settings
     async def resolve(_session, _settings): return credential, None
@@ -516,6 +568,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     async def tool(*_args):
         nonlocal tool_calls
         tool_calls += 1
+        executed_arguments.append(_args[3])
         return {"items": [{"product_id": "wilson-1", "title": "Wilson"}]}, True, None
 
     monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
@@ -528,6 +581,7 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
     assert result.status == "generated"
     assert result.provider_call_count == 2
     assert tool_calls == 1
+    assert executed_arguments == [{"query": "Wilson"}]
     assert provider_tools_enabled == [True, False]
 
 

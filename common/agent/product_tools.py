@@ -211,11 +211,17 @@ def product_tool_adapter_output_name(tool_name: str, platform_name: object) -> s
 
 
 def product_tool_platform_output_fields(tool_name: str, adapter_fields: Iterable[object]) -> frozenset[str]:
-    return frozenset(
+    resolved = {
         platform_name
         for adapter_name in adapter_fields
         if (platform_name := product_tool_platform_output_name(tool_name, adapter_name)) is not None
-    )
+    }
+    # ``model_or_sku`` was the original compatibility name for upstream
+    # ``usercode``.  SKU is the canonical public meaning now; exposing both
+    # names is a bounded semantic alias, not an expansion to a new source field.
+    if resolved.intersection({"sku", "model_or_sku"}):
+        resolved.update({"sku", "model_or_sku"})
+    return frozenset(resolved)
 
 
 def product_tool_field_contract(

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
 from common.agent.policies import default_safety_policy_rules, normalize_reply_group
 from common.agent.runtime import AgentRuntime
 from common.schemas.product_intelligence import ProductOut
@@ -563,7 +563,21 @@ def test_fullwidth_semicolon_segments_and_consecutive_question_marks_use_registe
         confirmed_user_messages=["型号不确定"],
         tool_summaries=[],
     )
-    assert any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in one_question.blocking_results)
+    assert not any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in one_question.blocking_results)
+
+    open_ended = evaluate_final_chat_reply(
+        "还有什么需要的吗？",
+        confirmed_user_messages=["型号不确定"],
+        tool_summaries=[{"result_count": 0, "products": []}],
+    )
+    assert any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in open_ended.blocking_results)
+
+    focused_zero_result = evaluate_final_chat_reply(
+        "这次没找到对得上的，你有商品链接或图片吗？",
+        confirmed_user_messages=["98s"],
+        tool_summaries=[{"result_count": 0, "products": []}],
+    )
+    assert not any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in focused_zero_result.blocking_results)
 
     implicit_followup = evaluate_final_chat_reply(
         "目前店里有四款现货。\n你对哪款感兴趣，可以看看具体参数。",
@@ -571,6 +585,77 @@ def test_fullwidth_semicolon_segments_and_consecutive_question_marks_use_registe
         tool_summaries=[],
     )
     assert any(item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS" for item in implicit_followup.blocking_results)
+
+
+def test_fuzzy_candidates_cannot_be_upgraded_to_storewide_model_absence():
+    report = evaluate_final_chat_reply(
+        "店里没有叫98s的型号哦",
+        confirmed_user_messages=["Head Boom", "98s??"],
+        tool_summaries=[{
+            "result_count": 8,
+            "products": [{"product_id": "p-1", "title": "HEAD BOOM-Pro 98/310g"}],
+        }],
+    )
+    assert any(
+        item.error_code == "CHAT_REPLY_UNSUPPORTED_AVAILABILITY"
+        for item in report.blocking_results
+    )
+
+    unsupported_positive = evaluate_final_chat_reply(
+        "有的，店里Head Boom是青少年系列。您找哪个尺寸？",
+        confirmed_user_messages=["Head Boom", "98s??"],
+        policy_question_messages=["98s??"],
+        tool_summaries=[{
+            "result_count": 8,
+            "products": [{
+                "product_id": "p-1",
+                "title": "Head Boom JR.26薄荷绿-100/245g",
+                "availability_state": "in_stock",
+            }],
+        }],
+    )
+    assert any(
+        item.error_code == "CHAT_REPLY_UNSUPPORTED_AVAILABILITY"
+        for item in unsupported_positive.blocking_results
+    )
+    unfocused = evaluate_final_chat_reply(
+        "这次没找到能直接对上98s的，你是自己用还是给孩子买？",
+        confirmed_user_messages=["Head Boom", "98s??"],
+        policy_question_messages=["98s??"],
+        tool_summaries=[{
+            "result_count": 8,
+            "products": [{"product_id": "p-1", "title": "HEAD BOOM-MP 100/295g"}],
+        }],
+    )
+    assert any(
+        item.error_code == "CHAT_REPLY_TOO_MANY_QUESTIONS"
+        for item in unfocused.blocking_results
+    )
+
+    assert unmatched_product_identifier_fallback(
+        "98s??",
+        [{"products": [{"title": "HEAD BOOM-MP 100/295g", "sku": "232406-MP"}]}],
+    ) == "这次没找到能直接对上98s的，你有完整型号、商品链接或图片吗？"
+    assert unmatched_product_identifier_fallback(
+        "100??",
+        [{"products": [{"title": "HEAD BOOM-MP 100/295g"}]}],
+    ) is None
+
+    bounded = evaluate_final_chat_reply(
+        "这次没找到能直接对上98s的，你有商品链接或图片吗？",
+        confirmed_user_messages=["Head Boom", "98s??"],
+        tool_summaries=[{
+            "result_count": 8,
+            "products": [
+                {"product_id": "p-1", "title": "HEAD BOOM-Pro 98/310g"},
+                {"product_id": "p-2", "title": "HEAD BOOM-MP 100/295g"},
+            ],
+        }],
+    )
+    assert not any(
+        item.error_code in {"CHAT_REPLY_UNSUPPORTED_AVAILABILITY", "CHAT_REPLY_TOO_MANY_QUESTIONS"}
+        for item in bounded.blocking_results
+    )
 
 
 def test_multiple_products_occupy_one_dedicated_semicolon_fragment_with_one_row_each():

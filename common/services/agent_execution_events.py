@@ -17,7 +17,7 @@ _SAFE_KEYS = frozenset({
     "correlation_id", "retryable",
     # Debug-only observability projections. These fields are intentionally
     # allowlisted by name and populated from already parsed values only.
-    "user_message", "safe_history", "tool_names", "tool_schema_summary",
+    "user_message", "search_grounding", "safe_history", "tool_names", "tool_schema_summary",
     "system_prompt_hash", "temperature", "max_tokens", "tool_choice", "timeout_seconds",
     "assistant_content", "tool_calls", "finish_reason", "validation_rules",
     "correction_reason", "previous_candidate", "corrected_candidate", "candidate_answer", "debug_mode",

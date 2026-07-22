@@ -469,7 +469,7 @@ async def test_live_inventory_mapping_exposes_stock_to_model_but_keeps_wholesale
 
 
 @pytest.mark.asyncio
-async def test_stable_product_tool_does_not_copy_model_or_sku_into_unmapped_sku(monkeypatch):
+async def test_stable_product_tool_projects_model_or_sku_as_canonical_sku_alias(monkeypatch):
     router = ProductSourceRouter(SimpleNamespace(), 7)
     source = _live_source()
     source.response_mapping_json["search"]["fields"] = {
@@ -505,7 +505,7 @@ async def test_stable_product_tool_does_not_copy_model_or_sku_into_unmapped_sku(
     assert outcome.success is True
     item = outcome.payload["items"][0]
     assert item["model_or_sku"] == "W211211U1"
-    assert "sku" not in item
+    assert item["sku"] == "W211211U1"
     assert "category_path" not in item
     assert "primary_category" not in item
     assert "secondary_category" not in item

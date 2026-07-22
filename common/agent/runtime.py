@@ -11,7 +11,7 @@ from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
-from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
 from common.agent.prompts import PLATFORM_PROMPT_VERSION, safe_prompt_composition_projection
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts, public_quote_reply, requested_quantity
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
@@ -72,7 +72,11 @@ def stable_source_message_id(*, cookie_id: str, chat_id: str, item_id: str | Non
     return f"fallback:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:48]}"
 
 
-def required_product_tool_for_message(content: str) -> str | None:
+def required_product_tool_for_message(
+    content: str,
+    *,
+    search_grounding: str | None = None,
+) -> str | None:
     """Return the fresh evidence source required by an explicit catalog ask."""
     text = str(content or "").strip().casefold()
     if not text:
@@ -87,27 +91,90 @@ def required_product_tool_for_message(content: str) -> str | None:
         return "product.list_categories"
     if any(word in text for word in (
         "有哪些", "有库存", "现货", "在售", "推荐", "比较", "对比",
-        "搜索", "查找", "商品库里有", "商品库中有", "有没有",
+        "搜索", "查找", "商品库里有", "商品库中有", "有没有", "有吗",
     )):
         return "product.search_products"
+    # A buyer commonly supplies a model/specification as a separate message,
+    # for example ``Head Boom`` followed by ``98s`` or ``Clash`` followed by
+    # ``V3``.  Historical search results cannot prove that refinement, so this
+    # short alphanumeric turn must obtain fresh catalog evidence.
+    if search_grounding and len(text) <= 40:
+        current_tokens = {
+            token for token in re.findall(r"[a-z0-9]+", text) if len(token) >= 2
+        }
+        grounding_tokens = {
+            token
+            for token in re.findall(r"[a-z0-9]+", search_grounding.casefold())
+            if len(token) >= 2
+        }
+        if current_tokens and grounding_tokens - current_tokens:
+            return "product.search_products"
     return None
+
+
+_GENERIC_CATALOG_TERM_RE = re.compile(
+    r"网球拍|网球排|球拍|球排|拍子|系列|商品|产品|款式|款|型号|现货|库存"
+)
+
+
+def search_grounding_from_user_history(
+    current_user_message: str,
+    confirmed_user_messages: list[str] | tuple[str, ...],
+    linked_item: dict[str, Any] | None = None,
+) -> str:
+    """Use the current and one preceding distinct buyer turn as search facts.
+
+    This supports short follow-ups such as ``Head Boom`` -> ``98s`` without
+    promoting an assistant answer or an old unrelated catalog topic into a
+    trusted search argument. Re-run copies of the same buyer text collapse to
+    one logical turn.
+    """
+    selected: list[str] = []
+    seen: set[str] = set()
+    for raw in reversed([*confirmed_user_messages, current_user_message]):
+        text = re.sub(r"\s+", " ", str(raw or "")).strip()
+        key = text.casefold()
+        if not text or key in seen:
+            continue
+        selected.append(text)
+        seen.add(key)
+        if len(selected) == 2:
+            break
+    return linked_item_search_grounding("\n".join(reversed(selected)), linked_item)
+
+
+def sanitize_product_search_query(query: object, grounding: str) -> str:
+    """Drop unprovided catalog filler while preserving buyer identity terms."""
+    if not isinstance(query, str):
+        return ""
+    grounded = str(grounding or "").casefold()
+
+    def replace(match: re.Match[str]) -> str:
+        return match.group(0) if match.group(0).casefold() in grounded else " "
+
+    return re.sub(r"\s+", " ", _GENERIC_CATALOG_TERM_RE.sub(replace, query)).strip()
 
 
 def search_query_is_grounded(query: object, current_user_message: str) -> bool:
     """Allow bounded catalog aliases while rejecting invented brands/models."""
-    if not isinstance(query, str) or not query.strip():
+    query = sanitize_product_search_query(query, current_user_message)
+    if not query:
         return False
     message = str(current_user_message or "").casefold()
     normalized_query = query.casefold()
-    latin_or_number_tokens = re.findall(r"[a-z][a-z0-9-]{1,}|\d{2,}", normalized_query)
-    if any(token not in message for token in latin_or_number_tokens):
+    latin_or_number_tokens = [
+        token for token in re.findall(r"[a-z0-9]+", normalized_query) if len(token) >= 2
+    ]
+    grounded_latin_or_number_tokens = {
+        token for token in re.findall(r"[a-z0-9]+", message) if len(token) >= 2
+    }
+    if any(token not in grounded_latin_or_number_tokens for token in latin_or_number_tokens):
         return False
     chinese_tokens = re.findall(r"[\u4e00-\u9fff]{2,}", normalized_query)
-    generic_catalog_terms = re.compile(r"网球拍|球拍|拍子|系列|商品|产品|款式|款|型号|现货|库存")
     meaningful_chinese = [
         part
         for token in chinese_tokens
-        for part in generic_catalog_terms.split(token)
+        for part in _GENERIC_CATALOG_TERM_RE.split(token)
         if len(part) >= 2
     ]
     if any(token not in message for token in meaningful_chinese):
@@ -117,6 +184,59 @@ def search_query_is_grounded(query: object, current_user_message: str) -> bool:
     if not latin_or_number_tokens and not chinese_tokens:
         return False
     return True
+
+
+def search_query_covers_current_identifiers(query: object, current_user_message: str) -> bool:
+    """Require the query to retain exact model tokens from the current turn."""
+    if not isinstance(query, str):
+        return False
+    query_tokens = {
+        token for token in re.findall(r"[a-z0-9]+", query.casefold()) if len(token) >= 2
+    }
+    current_tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(current_user_message or "").casefold())
+        if len(token) >= 2
+    }
+    return current_tokens.issubset(query_tokens)
+
+
+def complete_product_search_query(query: object, current_user_message: str) -> str:
+    """Append only exact buyer-supplied identifiers omitted by the Provider."""
+    if not isinstance(query, str):
+        return ""
+    completed = query.strip()
+    present = {
+        token for token in re.findall(r"[a-z0-9]+", completed.casefold()) if len(token) >= 2
+    }
+    for token in re.findall(r"[A-Za-z0-9]+", str(current_user_message or "")):
+        normalized = token.casefold()
+        if len(normalized) < 2 or normalized in present:
+            continue
+        completed = f"{completed} {token}".strip()
+        present.add(normalized)
+    return completed
+
+
+def deterministic_refinement_search_query(
+    current_user_message: str,
+    confirmed_user_messages: list[str] | tuple[str, ...],
+) -> str:
+    """Build a bounded query from the two adjacent buyer turns only."""
+    grounding = search_grounding_from_user_history(
+        current_user_message,
+        confirmed_user_messages,
+        None,
+    )
+    ordered_tokens: list[str] = []
+    seen: set[str] = set()
+    for token in re.findall(r"[A-Za-z0-9]+", grounding):
+        normalized = token.casefold()
+        if len(normalized) < 2 or normalized in seen:
+            continue
+        seen.add(normalized)
+        ordered_tokens.append(token)
+    return " ".join(ordered_tokens)[:200]
 
 
 def linked_item_search_grounding(message: str, linked_item: dict[str, Any] | None) -> str:
@@ -903,7 +1023,7 @@ class AgentRuntime:
                         + "。其中 item_id 是闲鱼商品标识，不是库存数据源的 Product ID，"
                         "绝不能直接传给 product.get_product_detail。需要库存商品事实时，"
                         "先用安全标题调用 product.search_products，只能使用搜索结果返回的 product_id 查询详情；"
-                        "搜索无结果时用卖家口吻直接说这次没找到能对上的，不得追加问题。"
+                        "搜索无结果时用卖家口吻直接说这次没找到能对上的；若必须定位具体商品，最多追加一个聚焦品牌、型号、图片或链接的问题。"
                     ),
                 })
             if canonical_history.summary_text:
@@ -948,9 +1068,15 @@ class AgentRuntime:
             confirmed_user_messages = [
                 x.content for x in merged_history.messages if x.role == "user"
             ] + [content[:2000]]
+            search_grounding = search_grounding_from_user_history(
+                content[:2000], confirmed_user_messages, linked_item
+            )
             pending_user_messages = [content[:2000]]
             price_intent = PriceIntentDetector.detect(content)
-            required_product_tool = required_product_tool_for_message(content)
+            required_product_tool = required_product_tool_for_message(
+                content,
+                search_grounding=search_grounding,
+            )
             intent_details = {"product_intent": bool(required_product_tool or linked_item), "requested_capability": required_product_tool, "ambiguous_model": bool(re.search(r"(?i)(?:^|\s)(?:v\d+|pro|\d{2,3})(?:\s|$)", content.strip())), "price_intent": bool(price_intent), "quote_required": bool(price_intent), "next_action": required_product_tool or "generate_answer"}
             policy_intent = infer_policy_intent(content)
             selected_policies = await select_runtime_policies(
@@ -1079,7 +1205,7 @@ class AgentRuntime:
             forced_argument_decision = False
             forced_quote_decision = False
             async def absorb_inflight_buyer_turn() -> bool:
-                nonlocal content, price_intent, required_product_tool, intent_details
+                nonlocal content, price_intent, required_product_tool, intent_details, search_grounding
                 nonlocal forced_tool_decision, forced_argument_decision, forced_quote_decision
                 nonlocal force_final_generation, final_instruction_added
                 nonlocal last_claimed_message_id
@@ -1101,8 +1227,14 @@ class AgentRuntime:
                 messages.append({"role": "user", "content": extra})
                 confirmed_user_messages.append(extra)
                 pending_user_messages.append(extra)
+                search_grounding = search_grounding_from_user_history(
+                    content, confirmed_user_messages, linked_item
+                )
                 price_intent = PriceIntentDetector.detect(content)
-                required_product_tool = required_product_tool_for_message(content)
+                required_product_tool = required_product_tool_for_message(
+                    content,
+                    search_grounding=search_grounding,
+                )
                 intent_details = {
                     **intent_details,
                     "requested_capability": required_product_tool,
@@ -1151,7 +1283,7 @@ class AgentRuntime:
                 completed_event = "provider_decision_completed" if phase == "decision" else "provider_final_completed"
                 failed_event = "provider_decision_failed" if phase == "decision" else "provider_final_failed"
                 for provider_attempt in range(1, 3):
-                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
+                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "search_grounding": search_grounding, "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
                     provider_attempt_timer = time.monotonic()
                     remaining_seconds = deadline - provider_attempt_timer
                     if remaining_seconds <= 0:
@@ -1184,7 +1316,17 @@ class AgentRuntime:
                     await self._event_writer.emit(completed_event if not error else failed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "operation_index": run.provider_call_count, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "assistant_content": safe_assistant_content, "corrected_candidate": safe_assistant_content if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "tool_calls": safe_tool_calls, "decision_type": decision_type, "finish_reason": message.get("finish_reason"), "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "cached_prompt_tokens": cached_prompt_tokens, "total_tokens": total_tokens, "retryable": self._provider_error_retryable(error), "parent_span_id": context_span_id}, started_at=started, latency_ms=latency, error_code=error)
                     if not self._provider_error_retryable(error) or provider_attempt == 2 or time.monotonic() > deadline:
                         break
-                if error: run.status="provider_failed";run.error_code=error;break
+                if error:
+                    deterministic_reply = unmatched_product_identifier_fallback(
+                        content,
+                        current_tool_summaries,
+                    )
+                    if deterministic_reply:
+                        message = {"content": deterministic_reply, "tool_calls": []}
+                        calls = []
+                        error = None
+                    else:
+                        run.status="provider_failed";run.error_code=error;break
                 calls=message.get("tool_calls") or []
                 called_stable_tools = {
                     _stable_tool_name(self.tool_registry, (call.get("function") or {}).get("name", ""))
@@ -1239,9 +1381,29 @@ class AgentRuntime:
                         parsed_arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
                     except (TypeError, ValueError):
                         parsed_arguments = {}
-                    if not isinstance(parsed_arguments, dict) or not search_query_is_grounded(
-                        parsed_arguments.get("query"),
-                        linked_item_search_grounding(content, linked_item),
+                    if isinstance(parsed_arguments, dict):
+                        sanitized_query = sanitize_product_search_query(
+                            parsed_arguments.get("query"), search_grounding
+                        )
+                        sanitized_query = complete_product_search_query(
+                            sanitized_query,
+                            content,
+                        )
+                        if sanitized_query:
+                            parsed_arguments["query"] = sanitized_query
+                            function["arguments"] = json.dumps(
+                                parsed_arguments, ensure_ascii=False, separators=(",", ":")
+                            )
+                    if (
+                        not isinstance(parsed_arguments, dict)
+                        or not search_query_is_grounded(
+                            parsed_arguments.get("query"),
+                            search_grounding,
+                        )
+                        or not search_query_covers_current_identifiers(
+                            parsed_arguments.get("query"),
+                            content,
+                        )
                     ):
                         ungrounded_search = True
                         break
@@ -1251,8 +1413,9 @@ class AgentRuntime:
                         messages.append({
                             "role": "system",
                             "content": (
-                                "搜索参数包含当前最后一条 user 消息没有提供的品牌、型号或关键词。"
-                                "不要补答历史问题；请只用当前最后一条 user 消息中的核心商品词重新调用 product.search_products。"
+                                "搜索参数包含当前买家消息、紧邻上一条买家商品上下文和关联商品标题都没有提供的品牌、型号或关键词。"
+                                "不要使用 assistant 曾经猜测的实体，也不要添加买家未提供的‘网球拍’‘系列’等泛词；"
+                                "请保留当前买家消息里的完整型号 token，并只用已确认的核心商品词重新调用 product.search_products。"
                             ),
                         })
                         continue
@@ -1295,10 +1458,38 @@ class AgentRuntime:
                         "content": (
                             "详情查询参数不是当前会话中商品搜索返回的 Product ID。"
                             "闲鱼 item_id 不能作为库存 Product ID；先按关联商品标题搜索，"
-                            "只可查询搜索结果中的 product_id。若搜索无结果，只用卖家口吻说明这次没找到，不得追加问题。"
+                            "只可查询搜索结果中的 product_id。若搜索无结果，只用卖家口吻说明这次没找到；"
+                            "若必须定位具体商品，最多追加一个聚焦品牌、型号、图片或链接的问题。"
                         ),
                     })
                     continue
+                if (
+                    not calls
+                    and request_tools
+                    and required_product_tool == "product.search_products"
+                    and forced_tool_decision
+                    and bool(re.search(r"[A-Za-z0-9]{2,}", content))
+                ):
+                    deterministic_query = deterministic_refinement_search_query(
+                        content,
+                        confirmed_user_messages,
+                    )
+                    if deterministic_query and search_query_covers_current_identifiers(
+                        deterministic_query,
+                        content,
+                    ):
+                        calls = [{
+                            "id": f"server-search-{run.id}-{round_no}",
+                            "function": {
+                                "name": "product.search_products",
+                                "arguments": json.dumps(
+                                    {"query": deterministic_query, "limit": 8},
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ),
+                            },
+                        }]
+                        message["tool_calls"] = calls
                 if not calls:
                     if await absorb_inflight_buyer_turn():
                         continue
@@ -1489,6 +1680,9 @@ class AgentRuntime:
                                 )
                                 if price_intent
                                 else public_sales_policy_fallback(content, public_sales)
+                                or unmatched_product_identifier_fallback(
+                                    content, current_tool_summaries
+                                )
                                 or linked_item_fact_fallback(linked_item, content)
                                 or grounded_comparison_fallback(content, current_tool_summaries)
                                 or grounded_product_list_fallback(content, current_tool_summaries)
@@ -1599,6 +1793,9 @@ class AgentRuntime:
                             )
                             if price_intent
                             else public_sales_policy_fallback(content, public_sales)
+                            or unmatched_product_identifier_fallback(
+                                content, current_tool_summaries
+                            )
                             or grounded_comparison_fallback(
                                 content, current_tool_summaries
                             )

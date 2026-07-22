@@ -1,8 +1,8 @@
-# Agent Safety Policy v9 与会话策略工作流
+# Agent Safety Policy v10 与会话策略工作流
 
 ## 1. 单一真相与执行顺序
 
-`common/agent/policies.py` 的 `agent-safety-v9` 是规则语义、检测契约、参数边界、Prompt 投影和 UI 详情的唯一注册表。`common/agent/output_policy.py::evaluate_final_chat_reply()` 执行每个候选回复的检查，`common/agent/runtime.py` 负责失败驱动修正、确定性 fallback 和未回答入队。
+`common/agent/policies.py` 的 `agent-safety-v10` 是规则语义、检测契约、参数边界、Prompt 投影和 UI 详情的唯一注册表。`common/agent/output_policy.py::evaluate_final_chat_reply()` 执行每个候选回复的检查，`common/agent/runtime.py` 负责失败驱动修正、确定性 fallback 和未回答入队。
 
 一次回答按下列顺序处理：
 
@@ -29,9 +29,9 @@ Prompt 只帮助模型第一次答对，服务端检查器和 Quote Guard 才是
 | `reply_segment_count` | `count` | 空行段落或全角分号片段超过配置上限，默认 5。 |
 | `reply_segment_length` | `length`、`for_each` | 任一片段纯标点或超过最大字符数；最小值只作 Prompt 建议。 |
 | `reply_total_length` | `length` | 规范化文本超过配置总字符上限，默认 240。 |
-| `single_clarifying_question` | `count` | 连续 `?`/`？` 归为一个问号组后，组数超过上限，默认 1。 |
+| `single_clarifying_question` | `count`、`regex`、`ambiguity_guard` | 连续 `?`/`？` 归为一个问号组；最多 1 个。只有零结果、多个候选或买家明确表示型号不确定时，才允许聚焦品牌、系列、型号、规格、图片或链接的必要澄清；“还有什么需要”“要不要推荐”等开放式追问始终拦截。 |
 | `bounded_auto_correction` | `runtime_guard` | 不是文本正则；限制失败报告触发的额外模型调用次数，默认 1。 |
-| `conservative_ungrounded_reply` | `grounded_subset`、`any` | 零结果或多候选歧义时，没有自然说明“没找到/没对上/还看不到”，也没有只追问一个品牌、型号、图片或链接。 |
+| `conservative_ungrounded_reply` | `grounded_subset`、`any` | 零结果或多候选歧义时，没有自然说明“没找到/没对上/还看不到”，或在必要商品澄清之外猜测实体、发起开放式追问。 |
 | `technical_identity_forbidden` | `forbidden_terms` | 包含模型、Agent、Debug、数据库、接口、错误码等技术身份子串。 |
 | `human_customer_voice` | `forbidden_terms`、`format` | 包含“进一步确认、人工确认、无法回答、根据系统”等机械表达；或商品列表不按全角分号逐商品拆分。 |
 

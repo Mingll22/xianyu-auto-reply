@@ -167,7 +167,8 @@ class ProductIntelligenceService:
         product_id = _safe_text(raw.get("id") or raw.get("product_id") or raw.get("pid"), 64)
         title = _safe_text(raw.get("fullname") or raw.get("pname") or raw.get("name"), 500)
         if not product_id or not title: raise ProductIntelligenceError("product_schema_invalid")
-        return InternalProductFacts(product_id=product_id, title=title, brand=_safe_text(raw.get("brandname"), 200), model_or_sku=_safe_text(raw.get("usercode") or raw.get("sku"), 200), category_id=_safe_text(raw.get("typeid"), 64), category_path=_safe_text(raw.get("matched_category_path") or raw.get("category_path"), 500), specification=_safe_text(raw.get("standard") or raw.get("specification"), 500), image_available=bool(_safe_text(raw.get("pic_url") or raw.get("image_url") or raw.get("image"), 2048)), availability_state="recorded" if raw.get("qty") is not None else "unknown", updated_at=_safe_text(raw.get("updated_at") or raw.get("collected_at"), 100))
+        sku = _safe_text(raw.get("usercode") or raw.get("sku") or raw.get("model_or_sku"), 200)
+        return InternalProductFacts(product_id=product_id, title=title, brand=_safe_text(raw.get("brandname"), 200), sku=sku, model_or_sku=sku, category_id=_safe_text(raw.get("typeid"), 64), category_path=_safe_text(raw.get("matched_category_path") or raw.get("category_path"), 500), specification=_safe_text(raw.get("standard") or raw.get("specification"), 500), image_available=bool(_safe_text(raw.get("pic_url") or raw.get("image_url") or raw.get("image"), 2048)), availability_state="recorded" if raw.get("qty") is not None else "unknown", updated_at=_safe_text(raw.get("updated_at") or raw.get("collected_at"), 100))
 
     @classmethod
     def _category(cls, raw: dict[str, Any]) -> CategoryOut:

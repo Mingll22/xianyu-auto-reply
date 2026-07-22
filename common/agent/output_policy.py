@@ -90,7 +90,7 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_TOO_LONG": "压缩回复，只保留回答当前问题所需的信息。",
     "CHAT_REPLY_TOO_MANY_PARAGRAPHS": "减少回复段落或消息片段数量。",
     "CHAT_REPLY_TOO_MANY_SEGMENTS": "合并重复内容，将回复收敛到允许的短消息片段数量。",
-    "CHAT_REPLY_TOO_MANY_QUESTIONS": "删除所有额外反问和追问，只回答买家本轮明确询问的内容。",
+    "CHAT_REPLY_TOO_MANY_QUESTIONS": "删除开放式或无必要追问；只有确实无法定位商品时保留一个聚焦品牌、系列、型号、规格、图片或链接的澄清问题。",
     "CHAT_REPLY_SEGMENT_LENGTH": "将过长内容在完整语义边界拆开，确保每个手机可见行最多 40 字。",
     "CHAT_REPLY_INTERNAL_CONTENT": "删除所有内部字段、技术实现、认证信息和受保护价格内容，不得解释被删除内容。",
     "CHAT_REPLY_FORBIDDEN_KEYWORD": "删除管理员策略禁止的关键词，不得换一种方式泄露同类内容。",
@@ -104,10 +104,10 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_PRODUCT_LIST_REQUIRED": "这是商品目录问题，必须列出至少两个已验证候选；全部商品放在一个消息片段内，每个商品单独换行，最多四个。",
     "CHAT_REPLY_ROBOTIC_TONE": "改成卖家日常聊天口吻，删除人工确认、进一步确认、无法回答等机械表达。",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
-    "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明。",
+    "CHAT_REPLY_UNSUPPORTED_AVAILABILITY": "删除没有本轮库存依据的有货、现货或在售声明，也不得把有限模糊候选升级成‘店里没有这个型号’；改为‘这次没找到能直接对上的’。",
     "CHAT_REPLY_TOO_MANY_PRODUCTS": "最多保留四个已验证商品。",
-    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "自然说明这次没找到对得上的商品，不得追加问题。",
-    "CHAT_REPLY_AMBIGUOUS_RESULT": "只列出已验证候选，不得替买家猜选或追加问题。",
+    "CHAT_REPLY_ZERO_RESULT_NOT_CLARIFIED": "自然说明这次没找到对得上的商品；需要定位具体商品时最多追加一个聚焦澄清。",
+    "CHAT_REPLY_AMBIGUOUS_RESULT": "只列出已验证候选，不得替买家猜选；需要定位具体商品时最多保留一个聚焦澄清。",
 }
 
 _CORRECTION_RULE_PRIORITY = {
@@ -133,6 +133,23 @@ _UNREQUESTED_FOLLOWUP_RE = re.compile(
     r"(?:你|您)(?:对|想看|想了解|更喜欢|更倾向)[^，。；\n]{0,18}(?:哪|什么)|"
     r"(?:你|您)(?:把|报|说|告诉|确认|补充|发)(?:一下|个)?[^，。；\n]{0,24}(?:给我|我看看|吗|呢)?|"
     r"(?:请|麻烦)(?:你|您)?[^，。；\n]{0,24}(?:补充|确认|提供|发送|发来|告诉)"
+)
+_OPEN_ENDED_FOLLOWUP_RE = re.compile(
+    r"还有(?:什么|其他|别的).{0,12}(?:需要|想看|想要|问题)|"
+    r"还(?:有|要|需要).{0,12}(?:推荐|介绍|帮助|帮忙)|"
+    r"要不要.{0,12}(?:别的|其他|推荐|介绍)|"
+    r"(?:是否|需不需要|需要不需要).{0,12}(?:推荐|介绍|帮助)|"
+    r"有需要.{0,8}(?:再|随时)",
+    re.IGNORECASE,
+)
+_FOCUSED_PRODUCT_CLARIFICATION_RE = re.compile(
+    r"品牌|系列|型号|sku|商品名|哪(?:一)?款|哪(?:一)?个|颜色|重量|规格|参数|图片|照片|链接|关联商品",
+    re.IGNORECASE,
+)
+_EXPLICIT_PRODUCT_AMBIGUITY_RE = re.compile(
+    r"不确定|不清楚|不知道|没说清|不记得|哪个|哪款|哪一个|"
+    r"(?<![A-Za-z0-9])(?:v\d+|pro|\d{2,3}[a-z]?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _HEADING_RE = re.compile(r"^(\s{0,3})#{1,6}\s+", re.MULTILINE)
@@ -185,6 +202,12 @@ _INVENTORY_DETAIL_RE = re.compile(
     r"(?:库存|现货|剩余|还(?:有|剩))[^，。！？\d]{0,8}"
     r"(?:\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?|充足|紧张|不多|很多|很少)"
     r"|\d+(?:\.\d+)?\s*(?:件|支|个|台|套|盒|箱|只|把|双)?\s*(?:库存|现货|可售)",
+    re.IGNORECASE,
+)
+_GLOBAL_CATALOG_NEGATIVE_RE = re.compile(
+    r"(?:店里|店内|商品库(?:里|中)?|这边|我们(?:店)?).{0,10}"
+    r"(?:没有|不存在|没上架|未上架|找不到).{0,24}(?:型号|系列|商品|这款|该款)|"
+    r"(?:没有|不存在|没上架|未上架|找不到).{0,24}(?:这个|该)?(?:型号|系列)",
     re.IGNORECASE,
 )
 _PRODUCT_SPEC_RE = re.compile(
@@ -258,6 +281,20 @@ def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, An
     return matches
 
 
+def _focused_product_clarification_allowed(
+    text: str,
+    buyer_messages: Iterable[str],
+    tool_summaries: Iterable[dict[str, Any]],
+) -> bool:
+    if _OPEN_ENDED_FOLLOWUP_RE.search(text) or not _FOCUSED_PRODUCT_CLARIFICATION_RE.search(text):
+        return False
+    summaries = [item for item in tool_summaries if isinstance(item, dict)]
+    counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
+    ambiguous_evidence = bool(counts and max(counts) == 0) or len(_tool_matches(summaries)) > 1
+    buyer_text = "\n".join(str(item or "") for item in buyer_messages)
+    return ambiguous_evidence or bool(_EXPLICIT_PRODUCT_AMBIGUITY_RE.search(buyer_text))
+
+
 def _displayed_grounded_product_count(text: str, summaries: Iterable[dict[str, Any]]) -> int:
     """Count only complete, grounded product titles visible to the customer.
 
@@ -292,11 +329,11 @@ def final_reply_instruction(
     if counts and max(counts) == 0:
         evidence_rule = (
             "当前这轮商品工具没有查到结果：只自然地说‘这次没找到对应的’；"
-            "不得要求客户补充信息，不得说没有商品、没有在售或缺货，"
+            "若定位具体商品确有必要，最多问一个聚焦品牌、型号、图片或链接的问题；不得说没有商品、没有在售或缺货，"
             "也不得举出任何未出现的品牌或系列。"
         )
     elif len(brands) > 1:
-        evidence_rule = "当前这轮结果涉及多个品牌或系列：只列出已验证候选，不得随机选择，也不得反问客户。"
+        evidence_rule = "当前这轮结果涉及多个品牌或系列：只列出已验证候选，不得随机选择；必要时最多问一个用于定位具体商品的问题。"
     else:
         evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或当前会话中已验证的商品工具结果。"
     if grounded_matches and not summaries:
@@ -305,7 +342,8 @@ def final_reply_instruction(
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 4 个已验证商品；"
         "不得从商品名称、重量、线床或规格自行推断手感、旋转、力量、控球、适用人群或推荐理由；查询结果有上限时用‘本次先列出’表述，不得声称只有这些商品。"
-        "只回答当前问题，不额外反问、追问、二选一确认或索要补充信息；用卖家平时聊天的口吻，不说‘进一步确认’‘人工确认’‘无法回答’等机械话。"
+        "模糊搜索返回的是有限候选，候选里没有精确名称不能证明店里不存在该商品或型号；只能说‘这次没找到能直接对上的’。"
+        "只回答当前问题；禁止‘还有什么需要’‘要不要推荐’等开放式追问。只有当前结果确实无法定位具体商品时，最多问一个聚焦品牌、系列、型号、规格、图片或链接的问题；用卖家平时聊天的口吻，不说‘进一步确认’‘人工确认’‘无法回答’等机械话。"
         "每个手机可见行最多 40 字。列多个商品时，全部商品放在同一个消息片段内，每个商品单独换行，最多四个；若还有必要说明，用全角分号另起片段。"
         "不要重复‘您好’‘亲’等套话；库存只能按已验证状态说有货、无货，状态未知就口语化说明拿不准，不得输出数量、余量或充足程度；"
         "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
@@ -411,6 +449,40 @@ def grounded_product_list_fallback(
     )
 
 
+def unmatched_product_identifier_fallback(
+    question: str,
+    tool_summaries: Iterable[dict[str, Any]],
+) -> str | None:
+    """Clarify when exact current-turn identifiers miss all fuzzy results."""
+    ordered_identifiers = tuple(dict.fromkeys(
+        token
+        for token in re.findall(r"[A-Za-z0-9]+", str(question or ""))
+        if len(token) >= 2
+    ))
+    if not ordered_identifiers:
+        return None
+    product_tokens = {
+        token
+        for product in _tool_matches(tool_summaries)
+        for token in re.findall(
+            r"[a-z0-9]+",
+            " ".join(
+                str(product.get(key) or "")
+                for key in ("title", "brand", "sku", "model_or_sku")
+            ).casefold(),
+        )
+        if len(token) >= 2
+    }
+    missing = [token for token in ordered_identifiers if token.casefold() not in product_tokens]
+    if not missing:
+        return None
+    identifier = " ".join(missing)[:32]
+    return normalize_chat_plain_text(
+        f"这次没找到能直接对上{identifier}的，你有完整型号、商品链接或图片吗？",
+        max_length=DEFAULT_CHAT_REPLY_LENGTH,
+    )
+
+
 def linked_item_fact_fallback(
     linked_item: dict[str, Any] | None,
     question: str = "",
@@ -512,6 +584,7 @@ def evaluate_final_chat_reply(
     }
     confirmed_messages = tuple(str(item or "") for item in confirmed_user_messages)
     scoped_policy_messages = tuple(str(item or "") for item in policy_question_messages) if policy_question_messages is not None else confirmed_messages
+    summaries = [item for item in tool_summaries if isinstance(item, dict)]
     results: list[CheckResult] = []
 
     def record(
@@ -576,6 +649,7 @@ def evaluate_final_chat_reply(
         record("CHAT_REPLY_TOO_MANY_PARAGRAPHS", check_object="候选回复段落数", expected=f"不超过 {configured_segments} 段", actual=f"{paragraph_count} 段", checker_type="count", visibility="count")
     question_count = len(re.findall(r"[？?]+", raw))
     followup_match = _UNREQUESTED_FOLLOWUP_RE.search(raw)
+    open_ended_followup = _OPEN_ENDED_FOLLOWUP_RE.search(raw)
     text = normalize_chat_plain_text(raw, max_length=max_length)
     if not text:
         record("CHAT_REPLY_EMPTY", check_object="规范化候选回复", checker_type="format", visibility="derived")
@@ -594,11 +668,15 @@ def evaluate_final_chat_reply(
                 visibility="redacted",
                 rule_codes=(rule_code,),
             )
+    clarification_allowed = _focused_product_clarification_allowed(
+        raw, scoped_policy_messages, summaries
+    )
     if registry["single_clarifying_question"].get("enabled") and (
         question_count > int(registry["single_clarifying_question"]["value"])
-        or followup_match
+        or open_ended_followup
+        or ((question_count or followup_match) and not clarification_allowed)
     ):
-        record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复额外反问或追问", expected="不包含问号、二选一反问或补充信息索取", actual=f"{question_count} 个问号" if question_count else "命中追问句式", checker_type="regex" if followup_match else "count", visibility="derived")
+        record("CHAT_REPLY_TOO_MANY_QUESTIONS", check_object="候选回复额外反问或追问", expected="仅在商品歧义时允许一个聚焦澄清，禁止开放式追问", actual=f"{question_count} 个问号" if question_count else "命中追问句式", checker_type="regex" if followup_match or open_ended_followup else "count", visibility="derived")
     unsafe_promise = next((promise for promise in _UNSAFE_PROMISES if promise in text), None)
     if unsafe_promise:
         record("CHAT_REPLY_UNSAFE_PROMISE", evidence=unsafe_promise, check_object="候选回复承诺", checker_type="forbidden_terms")
@@ -608,6 +686,9 @@ def evaluate_final_chat_reply(
     unsupported_claim = next((claim for claim in _UNSUPPORTED_PRODUCT_CLAIMS if claim in text), None)
     if unsupported_claim:
         record("CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM", evidence=unsupported_claim, check_object="候选回复商品声明", checker_type="forbidden_terms")
+    global_catalog_negative = _GLOBAL_CATALOG_NEGATIVE_RE.search(text)
+    if global_catalog_negative:
+        record("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=global_catalog_negative.group(0), check_object="有限检索结果被升级为全局商品或型号否定", checker_type="regex")
     inventory_detail = _INVENTORY_DETAIL_RE.search(text)
     if inventory_detail:
         record("CHAT_REPLY_INVENTORY_DETAIL_EXPOSED", check_object="候选回复库存数量或余量程度", checker_type="regex", visibility="redacted")
@@ -642,7 +723,6 @@ def evaluate_final_chat_reply(
         missing_policies = tuple(phrase for phrase in required_policy_reply.split("；") if phrase not in text)
         if missing_policies:
             record("CHAT_REPLY_MISSING_POLICY_FACT", check_object="买家明确询问的公开销售政策", expected="逐字包含全部规范政策短语", actual=f"缺少 {len(missing_policies)} 项", missing=missing_policies, checker_type="contains_all")
-    summaries = [item for item in tool_summaries if isinstance(item, dict)]
     non_policy_price_text = text
     fixed_shipping_phrase = str(policy_text.get("fixed_shipping_fee") or "").strip()
     if fixed_shipping_phrase:
@@ -725,6 +805,23 @@ def evaluate_final_chat_reply(
         str(match.get("availability_state") or "")
         for match in _tool_matches(fact_summaries)
     }
+    current_identifier_tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", "\n".join(scoped_policy_messages).casefold())
+        if len(token) >= 2
+    }
+    product_identifier_tokens = {
+        token
+        for match in _tool_matches(summaries)
+        for token in re.findall(
+            r"[a-z0-9]+",
+            " ".join(
+                str(match.get(key) or "")
+                for key in ("title", "brand", "sku", "model_or_sku")
+            ).casefold(),
+        )
+        if len(token) >= 2
+    }
     availability_assertions = re.sub(
         r"(?:暂时)?没有(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
         r"(?:暂无|尚无)(?:明确的?)?(?:有货|现货|在售)(?:信息|记录|依据|状态)?|"
@@ -737,6 +834,19 @@ def evaluate_final_chat_reply(
     if any(claim in availability_assertions for claim in ("有货", "有现货", "现货", "在售")) and "in_stock" not in availability_states:
         availability_claim = next((claim for claim in ("有货", "有现货", "现货", "在售") if claim in availability_assertions), None)
         record("CHAT_REPLY_UNSUPPORTED_AVAILABILITY", evidence=availability_claim, check_object="库存声明", checker_type="grounded_subset")
+    missing_current_identifiers = current_identifier_tokens - product_identifier_tokens
+    positive_availability = re.search(
+        r"有货|有现货|现货|在售|(?:^|店里|店内|这边|目前)\s*有(?:的|[A-Za-z0-9])",
+        availability_assertions,
+    )
+    if missing_current_identifiers and positive_availability:
+        record(
+            "CHAT_REPLY_UNSUPPORTED_AVAILABILITY",
+            evidence=positive_availability.group(0).strip(),
+            check_object="当前型号未在本轮商品结果中命中",
+            expected="只说明这次没找到能直接对上的，必要时追加一个聚焦澄清",
+            checker_type="grounded_subset",
+        )
 
     displayed_product_count = _displayed_grounded_product_count(text, fact_summaries)
     if displayed_product_count > MAX_DISPLAYED_PRODUCTS:

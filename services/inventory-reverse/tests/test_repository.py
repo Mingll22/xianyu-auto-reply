@@ -1,7 +1,13 @@
 from pathlib import Path
 import time
 
-from inventory_reverse.repository import DatabaseRepository, normalize_category_path, utc_now_iso
+from inventory_reverse.repository import (
+    DatabaseRepository,
+    normalize_category_path,
+    normalize_product_search_text,
+    product_search_score,
+    utc_now_iso,
+)
 from inventory_reverse.schemas import CategoryNode
 
 
@@ -101,6 +107,68 @@ def test_upsert_products_and_query(tmp_path: Path) -> None:
     items, total = repository.list_products(q="网球拍  A", limit=10, offset=0)
     assert total == 1
     assert items[0]["fullname"] == "网球拍 A"
+
+
+def test_product_search_normalizes_punctuation_and_ranks_token_votes(tmp_path: Path) -> None:
+    repository = create_repository(tmp_path)
+    now = utc_now_iso()
+    repository.upsert_products([
+        sample_product(
+            now,
+            product_key="yonex-1",
+            id="yonex-1",
+            fullname="YONEX 08 VCORE 100 260g-16*19宝石红",
+            name="VCORE 100",
+            usercode="08VCACR_338_G2",
+        ),
+        sample_product(
+            now,
+            product_key="boom-1",
+            id="boom-1",
+            fullname="HEAD 26款BOOM-MP 100/295g-16*19",
+            name="BOOM MP",
+            usercode="232406-2#-MP",
+        ),
+        sample_product(
+            now,
+            product_key="blade-98s",
+            id="blade-98s",
+            fullname="Wilson V10 BLADE 98S 295g 18*16",
+            name="BLADE 98S",
+            usercode="WR208011U2",
+        ),
+    ])
+
+    punctuated, total = repository.list_products(
+        q="YONEX,08.VCORE 100 260g 16*19宝石红",
+        limit=10,
+    )
+    assert total >= 1
+    assert punctuated[0]["id"] == "yonex-1"
+
+    partial, total = repository.list_products(q="Head Boom 98s", limit=10)
+    assert total == 1
+    assert [item["id"] for item in partial] == ["boom-1"]
+
+
+def test_product_search_score_prefers_complete_and_sku_matches() -> None:
+    exact = product_search_score(
+        "YONEX 08 VCORE 100 260g-16*19宝石红",
+        "VCORE 100",
+        "08VCACR_338_G2",
+        "VCORE 100 08 YONEX 260g 16*19 宝石红",
+    )
+    partial = product_search_score(
+        "YONEX VCORE 100 260g",
+        "VCORE 100",
+        "OTHER-SKU",
+        "VCORE 100 08 YONEX 260g 16*19 宝石红",
+    )
+    sku = product_search_score("普通商品", "普通商品", "231015-2#", "231015-2#")
+
+    assert normalize_product_search_text("ＹＯＮＥＸ，08.VCORE") == "yonex 08 vcore"
+    assert exact > partial > 0
+    assert sku > 0
 
 
 def test_upsert_products_deduplicates_and_updates(tmp_path: Path) -> None:

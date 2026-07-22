@@ -70,6 +70,8 @@
 - `QuoteBoundOutputValidator` 与 Draft 生成/编辑/确认边界必须 fail-closed；Prompt 只提供行为辅助，不能替代服务端底价与金额校验。
 - 测试与验收默认不执行真实闲鱼发送、不启用草稿或自动发送、不自动 Claim Legacy Credential；仅在当前任务明确授权具体目标和范围时才可使用发送路径，且必须复用现有 Quote Guard。
 - 商品事实必须由当前 Run 的商品工具证据 grounding；`V3`、`Pro`、`98` 等模糊型号不得无依据绑定品牌或系列，应优先澄清，或仅列出真实搜索候选并说明差异。
+- 买家将商品名和型号拆成相邻多轮表达时，短型号补充必须触发当前 Run 的新搜索；不得把上一轮候选或 assistant 文本当作本轮型号证据。
+- “不能反问”仅指“还有什么需要”“要不要别的推荐”等开放式无效追问；当零结果、多候选或买家明确表示型号不确定而无法定位具体商品时，允许最多一个聚焦品牌、系列、型号、规格、图片或链接的必要澄清问题。
 - 自动报价只有在公开销售价语义和业务利润参数均已确认、Pricing Policy 启用并授权 `pricing.propose_quote` 后才可启用；否则只能用卖家口吻回复“这个价格我现在还拿不准”，不得给出金额。
 - `cost_markup_v1` 只允许管理员选择 `recprice`、`costprice`、`dprecprice`、`preprice`，多个正值以 `max_positive` 聚合；旧 gross-margin 配置不得静默解释为成本加成。
 - `required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`；`minimum_sale_price_fen = cost_basis_fen + required_profit_fen + seller_borne_shipping_cost_fen`。金额和百分比只能以整数 fen/bps 或 Decimal 计算，所有目标报价不得低于硬底价。

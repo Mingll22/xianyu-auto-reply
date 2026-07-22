@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,6 +48,84 @@ SETTINGS_KEYS = {
     "price_field_note",
 }
 
+_SEARCH_TOKEN_RE = re.compile(r"[0-9a-z\u4e00-\u9fff]+")
+
+
+def normalize_product_search_text(value: object) -> str:
+    """Build one punctuation-insensitive catalog identity string."""
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return " ".join(_SEARCH_TOKEN_RE.findall(normalized))
+
+
+def product_search_tokens(value: object) -> tuple[str, ...]:
+    """Return bounded, stable tokens while preserving the buyer's order."""
+    tokens = tuple(dict.fromkeys(normalize_product_search_text(value).split()))[:12]
+    if len(tokens) > 1:
+        tokens = tuple(token for token in tokens if len(token) > 1)
+    return tokens
+
+
+def product_search_score(fullname: object, name: object, usercode: object, query: object) -> int:
+    """Rank exact/complete matches first, then vote once per matched token.
+
+    Punctuation and whitespace are ignored for identity matching.  A query does
+    not require every token to exist: partial candidates stay visible but sort
+    below complete matches, which is important for short multi-turn buyer input.
+    """
+    normalized_query = normalize_product_search_text(query)
+    tokens = product_search_tokens(query)
+    if not normalized_query or not tokens:
+        return 0
+
+    title = normalize_product_search_text(fullname)
+    short_name = normalize_product_search_text(name)
+    sku = normalize_product_search_text(usercode)
+    query_compact = normalized_query.replace(" ", "")
+    title_compact = title.replace(" ", "")
+    name_compact = short_name.replace(" ", "")
+    sku_compact = sku.replace(" ", "")
+
+    score = 0
+    if query_compact and query_compact == sku_compact:
+        score += 3000
+    if normalized_query and normalized_query in title:
+        score += 2400
+    elif len(query_compact) >= 3 and query_compact in title_compact:
+        score += 2100
+    if normalized_query and normalized_query in short_name:
+        score += 1600
+    elif len(query_compact) >= 3 and query_compact in name_compact:
+        score += 1400
+    if normalized_query and normalized_query in sku:
+        score += 1800
+    elif len(query_compact) >= 3 and query_compact in sku_compact:
+        score += 1600
+
+    matched_tokens = 0
+    for token in tokens:
+        token_score = 0
+        if token in title or token in title_compact:
+            token_score = max(token_score, 120)
+        if token in short_name or token in name_compact:
+            token_score = max(token_score, 90)
+        if token in sku or token in sku_compact:
+            token_score = max(token_score, 150)
+        if token_score:
+            matched_tokens += 1
+            score += token_score
+
+    minimum_token_matches = max(1, (len(tokens) + 1) // 2)
+    if matched_tokens < minimum_token_matches:
+        return 0
+
+    # Coverage is deliberately stronger than one isolated token vote, so
+    # ``Head Boom 98s`` ranks Head Boom rows ahead of unrelated 98s rows even
+    # when no catalog title contains all three terms.
+    score += round(900 * matched_tokens / len(tokens)) if matched_tokens else 0
+    if matched_tokens == len(tokens):
+        score += 1200
+    return score
+
 
 def utc_now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
@@ -60,6 +139,7 @@ class DatabaseRepository:
     def connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
+        connection.create_function("product_search_score", 4, product_search_score, deterministic=True)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         yield connection
@@ -1014,17 +1094,8 @@ class DatabaseRepository:
         normalized_category_typeid = str(category_typeid or "").strip()
 
         if q:
-            # Buyer and model queries often insert spaces around punctuation
-            # that is stored without spaces (for example ``1# 网球拍`` vs
-            # ``1#网球拍``). Match each bounded token across the searchable
-            # identity fields while retaining AND semantics between tokens.
-            query_terms = [term for term in str(q).split() if term][:12]
-            if not query_terms:
-                query_terms = [str(q)]
-            for term in query_terms:
-                where_clauses.append("(fullname LIKE ? OR name LIKE ? OR usercode LIKE ?)")
-                like = f"%{term}%"
-                params.extend([like, like, like])
+            where_clauses.append("product_search_score(fullname, name, usercode, ?) > 0")
+            params.append(str(q))
         if category_re:
             like = f"%{category_re}%"
             where_clauses.append("(matched_category_text LIKE ? OR matched_category_path LIKE ?)")
@@ -1066,6 +1137,11 @@ class DatabaseRepository:
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         order_sql = self._build_sort_sql(sort)
+        ranked_order_sql = (
+            f"product_search_score(fullname, name, usercode, ?) DESC, {order_sql}"
+            if q
+            else order_sql
+        )
 
         with self.connect() as connection:
             total = int(
@@ -1078,10 +1154,10 @@ class DatabaseRepository:
                 f"""
                 SELECT * FROM products
                 {where_sql}
-                ORDER BY {order_sql}
+                ORDER BY {ranked_order_sql}
                 LIMIT ? OFFSET ?
                 """,
-                [*params, limit, offset],
+                [*params, *([str(q)] if q else []), limit, offset],
             ).fetchall()
 
         products = [self._row_to_product(row) for row in rows]

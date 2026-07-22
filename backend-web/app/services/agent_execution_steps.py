@@ -10,7 +10,11 @@ from common.agent.product_tools import (
     safe_historical_product_projection,
 )
 from common.agent.policies import reconcile_safety_validation_checks, safety_validation_reason
-from common.agent.runtime import linked_item_search_grounding, search_query_is_grounded
+from common.agent.runtime import (
+    linked_item_search_grounding,
+    sanitize_product_search_query,
+    search_query_is_grounded,
+)
 
 
 _PHASE_TITLES = {
@@ -160,12 +164,13 @@ class AgentExecutionTraceProjector:
     def _provider_argument_guard(summary: dict[str, Any]) -> str | None:
         user_message = str(summary.get("user_message") or "")
         linked_item = summary.get("linked_item") if isinstance(summary.get("linked_item"), dict) else None
-        grounding = linked_item_search_grounding(user_message, linked_item)
+        grounding = str(summary.get("search_grounding") or "") or linked_item_search_grounding(user_message, linked_item)
         for call in summary.get("tool_calls") or []:
             if not isinstance(call, dict) or call.get("name") != "product.search_products":
                 continue
             arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
-            if not search_query_is_grounded(arguments.get("query"), grounding):
+            query = sanitize_product_search_query(arguments.get("query"), grounding)
+            if not search_query_is_grounded(query, grounding):
                 return "search_query_not_grounded"
         return None
 

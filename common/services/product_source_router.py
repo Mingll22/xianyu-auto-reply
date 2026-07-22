@@ -884,6 +884,9 @@ class ProductSourceRouter:
             data["display_name"] = semantics.display_name
             for key, size in (("brand", 200), ("model", 200), ("sku", 200), ("model_or_sku", 200), ("category_id", 64), ("category_name", 200), ("category_path", 500), ("specification", 500), ("description", 1000), ("unit", 40), ("updated_at", 100)):
                 data[key] = _safe_text(data.get(key), limit=size)
+            sku = data.get("sku") or data.get("model_or_sku")
+            data["sku"] = sku
+            data["model_or_sku"] = data.get("model_or_sku") or sku
             if not data.get("category_name") and data.get("category_path"):
                 data["category_name"] = str(data["category_path"]).split(" / ")[-1]
             if semantics.category_path:
