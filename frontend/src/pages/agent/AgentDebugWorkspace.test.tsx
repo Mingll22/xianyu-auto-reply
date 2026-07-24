@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { DebugTraceEvent } from '@/api/agent'
@@ -8,6 +9,14 @@ import { presentAgentError } from './agentErrorPresentation'
 import { blockedCandidateFromTrace } from './AgentDebugPage'
 
 describe('Agent debug workspace contracts', () => {
+  it('keeps the three-column workspace inside one constrained grid row', () => {
+    const styles = readFileSync(new URL('./agentDesignTokens.css', import.meta.url), 'utf8')
+
+    expect(styles).toMatch(
+      /\.agent-workspace-grid\s*\{[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\)/s,
+    )
+  })
+
   it('uses a full-width shared shell for ordinary and workspace pages', () => {
     const ordinary = renderToStaticMarkup(<AgentPageShell><div>content</div></AgentPageShell>)
     const workspace = renderToStaticMarkup(<AgentPageShell workspace><div>content</div></AgentPageShell>)
