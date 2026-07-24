@@ -685,6 +685,43 @@ def test_multiple_products_occupy_one_dedicated_semicolon_fragment_with_one_row_
     assert any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_REQUIRED" for item in incomplete.blocking_results)
 
 
+def test_catalog_final_instruction_and_validator_share_exact_display_titles():
+    long_title = "晨光三号超长商品名称用于验证手机端四十字展示标题不会被模型拆开或自行改写并继续附加冗长规格"
+    summary = _summary(
+        {"product_id": "p1", "title": "晨光一号标准款"},
+        {"product_id": "p2", "title": "晨光二号进阶款"},
+        {"product_id": "p3", "title": long_title},
+    )
+    instruction = final_reply_instruction(
+        [summary],
+        buyer_message="店里有哪些晨光系列？",
+    )
+    display_titles = (
+        "晨光一号标准款",
+        "晨光二号进阶款",
+        long_title[:40],
+    )
+
+    assert "本轮是商品目录查询" in instruction
+    assert "逐字复制 2 至 3 个" in instruction
+    assert all(title in instruction for title in display_titles)
+    assert long_title not in instruction
+    assert "本轮是商品目录查询" not in final_reply_instruction(
+        [summary],
+        buyer_message="晨光一号是什么规格？",
+    )
+
+    report = evaluate_final_chat_reply(
+        "本次先列出；" + "\n".join(display_titles[:2]),
+        confirmed_user_messages=["店里有哪些晨光系列？"],
+        tool_summaries=[summary],
+    )
+    assert not any(
+        item.error_code in {"CHAT_REPLY_PRODUCT_LIST_REQUIRED", "CHAT_REPLY_PRODUCT_LIST_FORMAT"}
+        for item in report.blocking_results
+    )
+
+
 def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_scopes_isolated():
     policy = {"policy_text": {
         "shipping_policy": "运费由买家承担",

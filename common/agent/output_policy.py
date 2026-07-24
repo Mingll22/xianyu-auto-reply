@@ -281,6 +281,19 @@ def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, An
     return matches
 
 
+def _grounded_display_titles(tool_summaries: Iterable[dict[str, Any]]) -> tuple[str, ...]:
+    """Return the exact bounded product titles shared by Prompt and validator."""
+    return tuple(dict.fromkeys(
+        display_title
+        for match in _tool_matches(tool_summaries)
+        if (display_title := re.sub(r"\s+", " ", str(match.get("title") or "")).strip()[:40])
+    ))
+
+
+def _catalog_list_requested(value: str) -> bool:
+    return any(word in str(value or "") for word in ("有哪些", "推荐", "列出", "看看", "比较", "对比"))
+
+
 def _focused_product_clarification_allowed(
     text: str,
     buyer_messages: Iterable[str],
@@ -303,21 +316,18 @@ def _displayed_grounded_product_count(text: str, summaries: Iterable[dict[str, A
     remains coherent.  We only use persisted safe tool summaries, never model
     guesses or title-derived IDs.
     """
-    visible_titles: set[str] = set()
     folded = text.casefold()
-    for match in _tool_matches(summaries):
-        title = str(match.get("title") or "").strip()
-        tokens = tuple(dict.fromkeys((title, title[:40]))) if title else ()
-        visible_token = next((token.casefold() for token in tokens if token and token.casefold() in folded), None)
-        if visible_token:
-            visible_titles.add(visible_token)
-    return len(visible_titles)
+    return sum(
+        display_title.casefold() in folded
+        for display_title in _grounded_display_titles(summaries)
+    )
 
 
 def final_reply_instruction(
     tool_summaries: Iterable[dict[str, Any]],
     *,
     grounded_tool_summaries: Iterable[dict[str, Any]] | None = None,
+    buyer_message: str = "",
 ) -> str:
     """最终无工具 Provider Turn 的明确输出契约，不包含原始上游响应。"""
     summaries = [item for item in tool_summaries if isinstance(item, dict)]
@@ -325,6 +335,7 @@ def final_reply_instruction(
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     matches = _tool_matches(summaries)
     grounded_matches = _tool_matches(grounded)
+    display_titles = _grounded_display_titles(summaries)
     brands = {str(item.get("brand")).strip() for item in matches if item.get("brand")}
     if counts and max(counts) == 0:
         evidence_rule = (
@@ -338,6 +349,15 @@ def final_reply_instruction(
         evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或当前会话中已验证的商品工具结果。"
     if grounded_matches and not summaries:
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
+    catalog_contract = ""
+    if _catalog_list_requested(buyer_message) and len(display_titles) > 1:
+        minimum = min(2, len(display_titles))
+        maximum = min(MAX_DISPLAYED_PRODUCTS, len(display_titles))
+        catalog_contract = (
+            f" 本轮是商品目录查询，必须从以下可展示标题中逐字复制 {minimum} 至 {maximum} 个，"
+            "不要改写、拆行或补充标题中没有的卖点；全部商品放在同一个消息片段内，每个标题单独换行：\n"
+            + "\n".join(display_titles[:8])
+        )
     return (
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 4 个已验证商品；"
@@ -349,6 +369,7 @@ def final_reply_instruction(
         "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
         "包邮、退货、售后和发货只按已注入的公开销售策略回答。"
         + evidence_rule
+        + catalog_contract
     )
 
 
@@ -851,14 +872,10 @@ def evaluate_final_chat_reply(
     displayed_product_count = _displayed_grounded_product_count(text, fact_summaries)
     if displayed_product_count > MAX_DISPLAYED_PRODUCTS:
         record("CHAT_REPLY_TOO_MANY_PRODUCTS", check_object="候选回复展示商品数", expected=f"不超过 {MAX_DISPLAYED_PRODUCTS} 个", checker_type="count", visibility="count")
-    product_titles = tuple(dict.fromkeys(
-        str(match.get("title") or "").strip()
-        for match in _tool_matches(fact_summaries)
-        if str(match.get("title") or "").strip()
-    ))
+    product_titles = _grounded_display_titles(fact_summaries)
     product_segments = tuple(part.strip() for part in text.split("；") if part.strip())
     def visible_product_token(title: str, haystack: str) -> str | None:
-        return next((token for token in dict.fromkeys((title, title[:40])) if token and token in haystack), None)
+        return title if title and title in haystack else None
 
     def segment_product_count(segment: str) -> int:
         matched: list[str] = []
@@ -878,10 +895,7 @@ def evaluate_final_chat_reply(
         for title in product_titles
         if (token := visible_product_token(title, text)) is not None
     ))
-    catalog_list_requested = any(
-        word in questions
-        for word in ("有哪些", "推荐", "列出", "看看", "比较", "对比")
-    )
+    catalog_list_requested = _catalog_list_requested(questions)
     if catalog_list_requested and len(product_titles) > 1 and displayed_product_count < min(2, len(product_titles)):
         record(
             "CHAT_REPLY_PRODUCT_LIST_REQUIRED",

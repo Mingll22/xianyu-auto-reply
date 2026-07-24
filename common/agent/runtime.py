@@ -1273,7 +1273,14 @@ class AgentRuntime:
                     and not policy_only_question
                 )
                 if not request_tools and not final_reply_retry and not final_instruction_added:
-                    messages.append({"role": "system", "content": final_reply_instruction(current_tool_summaries, grounded_tool_summaries=grounded_tool_summaries)})
+                    messages.append({
+                        "role": "system",
+                        "content": final_reply_instruction(
+                            current_tool_summaries,
+                            grounded_tool_summaries=grounded_tool_summaries,
+                            buyer_message=content,
+                        ),
+                    })
                     final_instruction_added = True
                 # Phase is determined before the request.  A failed decision
                 # must never be projected as a final generation just because

@@ -161,7 +161,7 @@ def test_cost_basis_rejects_missing_zero_and_negative_values(values: dict[str, o
 
 def test_safety_registry_locks_system_rules_and_versions_defaults() -> None:
     rules = default_safety_policy_rules()
-    assert SAFETY_REGISTRY_VERSION == "agent-safety-v10"
+    assert SAFETY_REGISTRY_VERSION == "agent-safety-v11"
     assert len([rule for rule in rules if rule["hard_rule"]]) == 9
     hard_rule_count = len([rule for rule in rules if rule["hard_rule"]])
     assert all(rule["hard_rule"] for rule in rules[:hard_rule_count])
@@ -198,6 +198,9 @@ def test_prompt_composition_renders_business_safety_and_sales_in_four_blocks() -
     })
     assert "猜测品牌" in dynamic
     assert "不得使用 Markdown" not in dynamic
+    assert "bounded_auto_correction" not in dynamic
+    assert "host.docker.internal" not in dynamic
+    assert len(dynamic) < 900
     assert effective.index(PLATFORM_BASE_PROMPT) < effective.index("使用简洁语气") < effective.index(dynamic) < effective.index("【销售策略动态注入】")
     assert "包邮" in effective
     assert "24小时内发货" in effective

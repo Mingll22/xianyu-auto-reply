@@ -76,5 +76,5 @@
 - `cost_markup_v1` 只允许管理员选择 `recprice`、`costprice`、`dprecprice`、`preprice`，多个正值以 `max_positive` 聚合；旧 gross-margin 配置不得静默解释为成本加成。
 - `required_profit_fen = max(ceil(cost_basis_fen * stage_markup_bps / 10000), minimum_absolute_profit_fen)`；`minimum_sale_price_fen = cost_basis_fen + required_profit_fen + seller_borne_shipping_cost_fen`。金额和百分比只能以整数 fen/bps 或 Decimal 计算，所有目标报价不得低于硬底价。
 - Safety Policy 是 owner-scoped、versioned 的唯一运行规则来源；硬规则不可关闭，Run 保存 policy version/hash，Runtime、Validator、Execution Event 与 Debug Drawer 使用同一注册表。
-- 一次模型输出只保存一个 canonical assistant message；`AgentReplyGroup` 可按全角分号保存 1～5 个安全片段供手机聊天 UI 展示，Timeline 与后续上下文仍合并为一个 assistant turn，且不得因此创建 Draft 或发送。商品搜索最多 8 个安全候选进入上下文，无法精确定位时最多展示 4 个商品且每个商品独占一个片段，其他说明另起片段。
+- 一次模型输出只保存一个 canonical assistant message；`AgentReplyGroup` 可按全角分号保存 1～5 个安全片段供手机聊天 UI 展示，Timeline 与后续上下文仍合并为一个 assistant turn，且不得因此创建 Draft 或发送。商品搜索最多 8 个安全候选进入上下文；目录查询最多展示 4 个商品，全部商品放在同一个商品片段内并逐行展示，其他说明另起片段。
 - 无法安全回答或只能诚实降级的 Run 必须保存 owner-scoped 回答盲区记录，保留买家原始消息、有限历史上下文和安全商品证据供人工审核；不得保存完整 Prompt、reasoning、raw response、凭据、成本或库存数量。人工补充答案必须先形成候选并审核发布，不能直接进入 Runtime。
