@@ -278,6 +278,8 @@ def render_safety_policy_prompt(rules: Iterable[dict[str, Any]]) -> str:
         output.append(f"每个手机可见行最多 {active['reply_segment_length']['max_value']} 字")
     if "reply_total_length" in active:
         output.append(f"总计不超过 {active['reply_total_length']['value']} 字")
+    if "grounded_product_claims" in active and "human_customer_voice" in active:
+        output.append("目录或多候选查询必须服从本轮末尾的精确标题模板，说明与纯标题列表用全角分号分开")
     if output:
         sections.append("输出格式：" + "；".join(output) + "。")
 
@@ -428,7 +430,7 @@ _VALIDATION_REASON_LABELS: dict[str, str] = {
     "CHAT_REPLY_UNREQUESTED_PRICE": "候选回复在买家未询价时主动输出了金额",
     "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "候选回复包含没有商品事实依据的声明",
     "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "候选回复泄露了库存数量、余量或充足程度",
-    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "候选回复没有把多个商品放进同一片段并逐行展示",
+    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "候选回复没有把多个商品放进同一片段并以纯标题逐行展示",
     "CHAT_REPLY_PRODUCT_LIST_REQUIRED": "候选回复没有列出目录问题已查到的商品候选",
     "CHAT_REPLY_ROBOTIC_TONE": "候选回复使用了机械或 AI 客服口吻",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "候选回复包含没有事实依据的品牌、型号或 SKU",

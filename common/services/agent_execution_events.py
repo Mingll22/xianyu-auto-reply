@@ -29,6 +29,8 @@ _SAFE_KEYS = frozenset({
     # never from raw Provider or inventory response objects.
     "linked_item", "linked_item_snapshot_hash", "session_id", "request_id",
     "business_prompt", "prompt_version", "platform_prompt_version",
+    "reply_contract_kind", "reply_contract_version", "reply_contract_hash",
+    "reply_contract_title_count",
     "sales_policy_public", "selected_reply_policies",
     "prompt_composition", "safety_policy_version", "safety_policy_hash",
     "sales_policy_version", "sales_policy_hash",

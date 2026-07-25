@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.agent.output_policy import ChatReplyValidationError, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
+from common.agent.output_policy import ChatReplyValidationError, build_catalog_reply_contract, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, normalize_chat_plain_text, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
 from common.agent.policies import default_safety_policy_rules, normalize_reply_group
-from common.agent.runtime import AgentRuntime
+from common.agent.runtime import AgentRuntime, required_product_tool_for_message
 from common.schemas.product_intelligence import ProductOut
 from common.services import product_intelligence_service as product_module
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, product_intelligence_error_summary
@@ -80,7 +80,7 @@ def test_multiple_brands_require_narrowing_and_explicit_user_context_is_grounded
         {"product_id": "b", "title": "Babolat V3", "brand": "Babolat"},
     )
     assert validate_final_chat_reply("Wilson V3\nBabolat V3", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi]) == "Wilson V3\nBabolat V3"
-    with pytest.raises(ChatReplyValidationError, match="AMBIGUOUS"):
+    with pytest.raises(ChatReplyValidationError, match="PRODUCT_LIST_REQUIRED"):
         validate_final_chat_reply("我给你看 Wilson V3。", confirmed_user_messages=["有 V3 的拍子吗？"], tool_summaries=[multi])
     reply = "这次没找到能和 Wilson Clash V3 对上的"
     assert validate_final_chat_reply(reply, confirmed_user_messages=["Wilson Clash", "V3 呢"], tool_summaries=[_summary(query="Wilson Clash V3")]) == reply
@@ -677,6 +677,13 @@ def test_multiple_products_occupy_one_dedicated_semicolon_fragment_with_one_row_
     )
     assert not any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_FORMAT" for item in dedicated_fragment.blocking_results)
 
+    decorated_fragment = evaluate_final_chat_reply(
+        "这几款有记录；1. 晨光一号\n晨光二号（推荐）",
+        confirmed_user_messages=["有哪些商品"],
+        tool_summaries=[summary],
+    )
+    assert any(item.error_code == "CHAT_REPLY_PRODUCT_LIST_FORMAT" for item in decorated_fragment.blocking_results)
+
     incomplete = evaluate_final_chat_reply(
         "目前店里有晨光系列",
         confirmed_user_messages=["有哪些商品"],
@@ -702,11 +709,12 @@ def test_catalog_final_instruction_and_validator_share_exact_display_titles():
         long_title[:40],
     )
 
-    assert "本轮是商品目录查询" in instruction
+    assert "本轮是商品目录或多候选查询" in instruction
     assert "逐字复制 2 至 3 个" in instruction
+    assert "商品列表片段只能包含标题行" in instruction
     assert all(title in instruction for title in display_titles)
     assert long_title not in instruction
-    assert "本轮是商品目录查询" not in final_reply_instruction(
+    assert "本轮是商品目录或多候选查询" not in final_reply_instruction(
         [summary],
         buyer_message="晨光一号是什么规格？",
     )
@@ -720,6 +728,48 @@ def test_catalog_final_instruction_and_validator_share_exact_display_titles():
         item.error_code in {"CHAT_REPLY_PRODUCT_LIST_REQUIRED", "CHAT_REPLY_PRODUCT_LIST_FORMAT"}
         for item in report.blocking_results
     )
+
+
+def test_run_489_catalog_contract_normalizes_titles_and_ignores_linked_item_shape():
+    summaries = [_summary(
+        {"product_id": "v3-child-26", "title": "wilson Clah V3  26寸全碳素儿童拍"},
+        {"product_id": "v3-noir", "title": "Wilson V3 NOIR CLASH 100L 280g 16*19"},
+        {"product_id": "v3-girl", "title": "Wilson ACE GIRL V3 CLASH 100L 280g 彩虹白"},
+        {"product_id": "v3-cream", "title": "V3 Clash 100L 280g 2号柄 26法网限定奶油白"},
+        {"product_id": "v3-100", "title": "Wilson V3 CLASH 100 295g 2026法网"},
+    )]
+
+    contract = build_catalog_reply_contract("v3的商品有哪些", summaries)
+    fallback = grounded_product_list_fallback("v3的商品有哪些", summaries)
+
+    assert contract.required is True
+    assert contract.minimum_titles == 2
+    assert contract.maximum_titles == 4
+    assert contract.output_titles[0] == "wilson Clah V3 26寸全碳素儿童拍"
+    assert fallback == "本次先列出；\n" + "\n".join(contract.output_titles)
+    report = evaluate_final_chat_reply(
+        fallback,
+        confirmed_user_messages=["v3的商品有哪些"],
+        grounded_context_texts=["与本轮目录问题无关的关联商品标题"],
+        tool_summaries=summaries,
+    )
+    assert report.blocking_results == ()
+
+
+def test_multi_candidate_availability_question_uses_catalog_contract():
+    summaries = [_summary(
+        {"product_id": "v3-100", "title": "Wilson V3 CLASH 100 295g"},
+        {"product_id": "v3-100l", "title": "Wilson V3 CLASH 100L 280g"},
+    )]
+
+    contract = build_catalog_reply_contract("有V3 的吗", summaries)
+
+    assert contract.required is True
+    assert contract.output_titles == (
+        "Wilson V3 CLASH 100 295g",
+        "Wilson V3 CLASH 100L 280g",
+    )
+    assert required_product_tool_for_message("有V3的商品吗") == "product.search_products"
 
 
 def test_three_consecutive_sessions_keep_multi_turn_policy_grounding_and_format_scopes_isolated():

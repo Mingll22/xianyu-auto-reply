@@ -586,6 +586,230 @@ async def test_tool_round_cap_reserves_last_provider_call_for_final_reply(monkey
 
 
 @pytest.mark.asyncio
+async def test_catalog_search_switches_to_exact_title_final_contract(monkeypatch):
+    session = _Session()
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=12,
+        system_prompt="",
+        allowed_tools_json=["product.search_products"],
+        max_tool_rounds=3,
+    )
+    runtime = AgentRuntime(session)
+    products = [
+        {
+            "product_id": "v3-child-26",
+            "title": "wilson Clah V3  26寸全碳素儿童拍",
+            "availability_state": "in_stock",
+        },
+        {
+            "product_id": "v3-noir",
+            "title": "Wilson V3 NOIR CLASH 100L 280g 16*19",
+            "availability_state": "in_stock",
+        },
+        {
+            "product_id": "v3-girl",
+            "title": "Wilson ACE GIRL V3 CLASH 100L 280g 彩虹白",
+            "availability_state": "in_stock",
+        },
+    ]
+    expected = (
+        "本次先列出；\n"
+        "wilson Clah V3 26寸全碳素儿童拍\n"
+        "Wilson V3 NOIR CLASH 100L 280g 16*19\n"
+        "Wilson ACE GIRL V3 CLASH 100L 280g 彩虹白"
+    )
+    replies = [
+        (
+            {
+                "tool_calls": [{
+                    "id": "search-v3",
+                    "function": {
+                        "name": "product.search_products",
+                        "arguments": '{"query":"V3"}',
+                    },
+                }],
+            },
+            {},
+            200,
+            None,
+            utc_now(),
+            1,
+        ),
+        ({"content": expected}, {}, 200, None, utc_now(), 1),
+    ]
+    provider_requests = []
+
+    async def get_settings(_self):
+        return settings
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=112)
+
+    async def provider(_settings, _credential, messages, **kwargs):
+        provider_requests.append((list(messages), kwargs["tools_enabled"]))
+        return replies.pop(0)
+
+    async def tool(_run, _sequence, _name, _args, _allowed):
+        runtime._last_tool_result_summary = {
+            "result_count": len(products),
+            "products": products,
+        }
+        return {"items": products}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(
+        cookie_id="debug:9",
+        chat_id="run-489-regression",
+        buyer_id=None,
+        item_id="",
+        source_message_id="debug:run-489-regression",
+        content="v3的商品有哪些",
+        force=True,
+        debug=True,
+    )
+
+    assert result.status == "generated"
+    assert result.reply_text == expected.replace("；\n", "；", 1)
+    assert result.provider_call_count == 2
+    assert result.tool_call_count == 1
+    assert [tools_enabled for _messages, tools_enabled in provider_requests] == [True, False]
+    final_system_messages = [
+        message["content"]
+        for message in provider_requests[1][0]
+        if message["role"] == "system"
+    ]
+    assert any("商品列表片段只能包含标题行" in message for message in final_system_messages)
+    assert any("wilson Clah V3 26寸全碳素儿童拍" in message for message in final_system_messages)
+    final_events = [
+        value for value in session.added
+        if isinstance(value, AgentExecutionEvent)
+        and value.event_type == "provider_final_completed"
+    ]
+    assert final_events[-1].safe_summary_json["reply_contract_kind"] == "catalog_list"
+    assert final_events[-1].safe_summary_json["reply_contract_version"] == "agent-final-reply-v2"
+    assert final_events[-1].safe_summary_json["reply_contract_title_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_catalog_fallback_precedes_unrelated_linked_item(monkeypatch):
+    class LinkedSession(_Session):
+        async def get(self, *_args, **_kwargs):
+            return None
+
+    session = LinkedSession()
+    settings = SimpleNamespace(
+        enabled=True,
+        provider_preset="deepseek_official",
+        default_model="test-model",
+        request_timeout_seconds=12,
+        system_prompt="",
+        allowed_tools_json=["product.search_products"],
+        max_tool_rounds=1,
+    )
+    runtime = AgentRuntime(session)
+    products = [
+        {"product_id": "v3-100", "title": "Wilson V3 CLASH 100 295g"},
+        {"product_id": "v3-100l", "title": "Wilson V3 CLASH 100L 280g"},
+    ]
+    replies = [
+        (
+            {
+                "tool_calls": [{
+                    "id": "search-v3",
+                    "function": {
+                        "name": "product.search_products",
+                        "arguments": '{"query":"V3"}',
+                    },
+                }],
+            },
+            {},
+            200,
+            None,
+            utc_now(),
+            1,
+        ),
+        ({"content": "这次先给你看几款"}, {}, 200, None, utc_now(), 1),
+        ({"content": "店里有几款V3"}, {}, 200, None, utc_now(), 1),
+    ]
+    provider_messages = []
+
+    async def get_settings(_self):
+        return settings
+
+    async def conversation(*_args):
+        return SimpleNamespace(id=113)
+
+    async def linked_item(*_args):
+        return {
+            "title": "与V3目录查询无关的关联商品",
+            "item_id": "linked-item",
+            "snapshot_hash": "c" * 64,
+        }
+
+    async def no_source_snapshot(_router):
+        return None
+
+    async def no_managed_tools(*_args, **_kwargs):
+        return None
+
+    async def no_selected_policies(*_args, **_kwargs):
+        return []
+
+    async def provider(_settings, _credential, messages, **_kwargs):
+        provider_messages.append(list(messages))
+        return replies.pop(0)
+
+    async def tool(_run, _sequence, _name, _args, _allowed):
+        runtime._last_tool_result_summary = {
+            "result_count": len(products),
+            "products": products,
+        }
+        return {"items": products}, True, None
+
+    monkeypatch.setattr(runtime_module.AgentGlobalSettingsService, "get_or_create", get_settings)
+    monkeypatch.setattr(runtime_module, "AgentConversationLock", _Lock)
+    monkeypatch.setattr(runtime_module.ProductSourceRouter, "snapshot", no_source_snapshot)
+    monkeypatch.setattr(runtime_module, "resolve_managed_tool_names", no_managed_tools)
+    monkeypatch.setattr(runtime_module, "select_runtime_policies", no_selected_policies)
+    monkeypatch.setattr(runtime, "_conversation", conversation)
+    monkeypatch.setattr(runtime, "_owned_linked_item", linked_item)
+    monkeypatch.setattr(runtime, "_call_provider", provider)
+    monkeypatch.setattr(runtime, "_tool", tool)
+
+    result = await runtime.generate(
+        cookie_id="debug:9",
+        chat_id="run-489-linked-fallback",
+        buyer_id=None,
+        item_id="linked-item",
+        source_message_id="debug:run-489-linked-fallback",
+        content="v3的商品有哪些",
+        force=True,
+        debug=True,
+    )
+
+    assert result.status == "generated"
+    assert result.reply_text == (
+        "本次先列出；Wilson V3 CLASH 100 295g\n"
+        "Wilson V3 CLASH 100L 280g"
+    )
+    assert "与V3目录查询无关" not in result.reply_text
+    assert result.provider_call_count == 3
+    assert any(
+        "商品列表片段只能包含标题行" in message["content"]
+        for message in provider_messages[-1]
+        if message["role"] == "system"
+    )
+
+
+@pytest.mark.asyncio
 async def test_follow_up_provider_receives_only_persisted_grounded_product_ids(monkeypatch):
     session = _Session()
     settings = SimpleNamespace(enabled=True, provider_preset="deepseek_official", default_model="test-model", request_timeout_seconds=12, system_prompt="", allowed_tools_json=[], max_tool_rounds=0)
@@ -704,7 +928,7 @@ async def test_output_correction_tool_call_is_ignored_and_uses_grounded_list_fal
     )
 
     assert result.status == "generated"
-    assert result.reply_text == "Head Boom MP\nHead Boom JR"
+    assert result.reply_text == "本次先列出；Head Boom MP\nHead Boom JR"
     assert result.provider_call_count == 3
     assert result.tool_call_count == 1
     assert executed == ["product.search_products"]

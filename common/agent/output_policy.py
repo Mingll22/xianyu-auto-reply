@@ -18,6 +18,8 @@ from common.agent.pricing import PricingError, QuoteBoundOutputValidator, extrac
 MAX_CHAT_REPLY_LENGTH = 240
 DEFAULT_CHAT_REPLY_LENGTH = 240
 MAX_DISPLAYED_PRODUCTS = 4
+FINAL_REPLY_CONTRACT_VERSION = "agent-final-reply-v2"
+CATALOG_REPLY_MAX_LENGTH = 180
 
 
 class ChatReplyValidationError(ValueError):
@@ -82,6 +84,38 @@ class ValidationReport:
         )
 
 
+@dataclass(frozen=True)
+class CatalogReplyContract:
+    """One catalog-list contract shared by Prompt, validator and fallback."""
+
+    required: bool
+    available_titles: tuple[str, ...]
+    output_titles: tuple[str, ...]
+    minimum_titles: int
+    maximum_titles: int
+
+    def prompt_instruction(self) -> str:
+        if not self.required or not self.output_titles:
+            return ""
+        return (
+            f"本轮是商品目录或多候选查询，必须从以下可展示标题中逐字复制 "
+            f"{self.minimum_titles} 至 {self.maximum_titles} 个，不得改写、缩写或补充卖点。"
+            "严格使用“简短说明；标题列表”的结构；全角分号后的商品列表片段只能包含标题行，"
+            "每行恰好一个完整标题，不得在标题前后加入说明、序号、括号备注或追问。"
+            "可直接照抄下面的结构：\n"
+            "本次先列出；\n"
+            + "\n".join(self.output_titles)
+        )
+
+    def fallback_text(self) -> str | None:
+        if not self.required or not self.output_titles:
+            return None
+        return normalize_chat_plain_text(
+            "本次先列出；\n" + "\n".join(self.output_titles),
+            max_length=CATALOG_REPLY_MAX_LENGTH,
+        )
+
+
 _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_EMPTY": "输出一条非空的自然中文客服回复。",
     "CHAT_REPLY_STRUCTURED_OUTPUT": "删除 JSON 或其他结构化包装，只保留自然中文纯文本。",
@@ -100,7 +134,7 @@ _CORRECTION_DIRECTIVES: dict[str, str] = {
     "CHAT_REPLY_UNREQUESTED_PRICE": "买家本轮没有询价，删除金额和报价内容。",
     "CHAT_REPLY_UNSUPPORTED_PRODUCT_CLAIM": "删除无法在本轮安全商品事实中逐字核对的商品声明。",
     "CHAT_REPLY_INVENTORY_DETAIL_EXPOSED": "删除库存数量、余量和充足程度，只按已验证状态回答有货、无货；状态未知时说现在还拿不准。",
-    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "商品候选最多保留四个，全部放在一个消息片段内，每个商品单独换行；其他说明用全角分号另起片段。",
+    "CHAT_REPLY_PRODUCT_LIST_FORMAT": "商品候选最多保留四个，全部放在一个消息片段内，每行只能逐字复制一个完整标题；其他说明用全角分号另起片段。",
     "CHAT_REPLY_PRODUCT_LIST_REQUIRED": "这是商品目录问题，必须列出至少两个已验证候选；全部商品放在一个消息片段内，每个商品单独换行，最多四个。",
     "CHAT_REPLY_ROBOTIC_TONE": "改成卖家日常聊天口吻，删除人工确认、进一步确认、无法回答等机械表达。",
     "CHAT_REPLY_UNGROUNDED_ENTITY": "删除没有事实依据的品牌、型号或 SKU。",
@@ -210,6 +244,12 @@ _GLOBAL_CATALOG_NEGATIVE_RE = re.compile(
     r"(?:没有|不存在|没上架|未上架|找不到).{0,24}(?:这个|该)?(?:型号|系列)",
     re.IGNORECASE,
 )
+_CATALOG_LIST_REQUEST_RE = re.compile(
+    r"有哪些|推荐|列出|看看|有没有|有库存|现货|在售|"
+    r"有(?!(?:什么|货))[^，。！？\n]{1,24}(?:吗|么)|"
+    r"找[^，。！？\n]{1,24}(?:吗|么)",
+    re.IGNORECASE,
+)
 _PRODUCT_SPEC_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:平方英寸|英寸|克|公斤|kg|mm|毫米|cm|厘米|g)(?![A-Za-z])",
     re.IGNORECASE,
@@ -281,17 +321,55 @@ def _tool_matches(tool_summaries: Iterable[dict[str, Any]]) -> list[dict[str, An
     return matches
 
 
+def _normalized_display_title(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:40]
+
+
 def _grounded_display_titles(tool_summaries: Iterable[dict[str, Any]]) -> tuple[str, ...]:
     """Return the exact bounded product titles shared by Prompt and validator."""
     return tuple(dict.fromkeys(
         display_title
         for match in _tool_matches(tool_summaries)
-        if (display_title := re.sub(r"\s+", " ", str(match.get("title") or "")).strip()[:40])
+        if (display_title := _normalized_display_title(match.get("title")))
     ))
 
 
+def catalog_list_request_detected(value: str) -> bool:
+    """Return whether the current buyer turn requires a bounded title list."""
+    return bool(_CATALOG_LIST_REQUEST_RE.search(str(value or "")))
+
+
 def _catalog_list_requested(value: str) -> bool:
-    return any(word in str(value or "") for word in ("有哪些", "推荐", "列出", "看看", "比较", "对比"))
+    return catalog_list_request_detected(value)
+
+
+def build_catalog_reply_contract(
+    buyer_message: str,
+    tool_summaries: Iterable[dict[str, Any]],
+) -> CatalogReplyContract:
+    """Compile a bounded title-only catalog answer from safe tool summaries."""
+    titles = _grounded_display_titles(tool_summaries)
+    required = _catalog_list_requested(buyer_message) and len(titles) > 1
+    minimum = min(2, len(titles)) if required else 0
+    maximum = min(MAX_DISPLAYED_PRODUCTS, len(titles)) if required else 0
+    output_titles = titles[:maximum]
+    while output_titles:
+        candidate = "本次先列出；\n" + "\n".join(output_titles)
+        if len(candidate) <= CATALOG_REPLY_MAX_LENGTH:
+            break
+        output_titles = output_titles[:-1]
+    if required and len(output_titles) < minimum:
+        required = False
+        minimum = 0
+        maximum = 0
+        output_titles = ()
+    return CatalogReplyContract(
+        required=required,
+        available_titles=titles,
+        output_titles=output_titles,
+        minimum_titles=minimum,
+        maximum_titles=min(maximum, len(output_titles)),
+    )
 
 
 def _focused_product_clarification_allowed(
@@ -335,7 +413,7 @@ def final_reply_instruction(
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     matches = _tool_matches(summaries)
     grounded_matches = _tool_matches(grounded)
-    display_titles = _grounded_display_titles(summaries)
+    catalog_contract = build_catalog_reply_contract(buyer_message, summaries)
     brands = {str(item.get("brand")).strip() for item in matches if item.get("brand")}
     if counts and max(counts) == 0:
         evidence_rule = (
@@ -349,15 +427,7 @@ def final_reply_instruction(
         evidence_rule = "具体品牌、系列和型号只能引用客户已明确提供的内容或当前会话中已验证的商品工具结果。"
     if grounded_matches and not summaries:
         evidence_rule += " 当前没有新工具结果时，也只能沿用当前会话里已经验证过的商品依据。"
-    catalog_contract = ""
-    if _catalog_list_requested(buyer_message) and len(display_titles) > 1:
-        minimum = min(2, len(display_titles))
-        maximum = min(MAX_DISPLAYED_PRODUCTS, len(display_titles))
-        catalog_contract = (
-            f" 本轮是商品目录查询，必须从以下可展示标题中逐字复制 {minimum} 至 {maximum} 个，"
-            "不要改写、拆行或补充标题中没有的卖点；全部商品放在同一个消息片段内，每个标题单独换行：\n"
-            + "\n".join(display_titles[:8])
-        )
+    catalog_instruction = catalog_contract.prompt_instruction()
     return (
         "现在直接输出给买家的最终回复，不再调用任何能力。只输出可直接发送给买家的自然中文纯文本：不要 Markdown、JSON、链接、代码块、"
         "工具名、商品 ID、内部字段、未经报价工具确认的价格、成本、库存数字或实现说明。最多展示 4 个已验证商品；"
@@ -369,7 +439,7 @@ def final_reply_instruction(
         "成交价只能使用服务端按当前销售策略生成的有效公开 Quote；"
         "包邮、退货、售后和发货只按已注入的公开销售策略回答。"
         + evidence_rule
-        + catalog_contract
+        + (" " + catalog_instruction if catalog_instruction else "")
     )
 
 
@@ -388,7 +458,7 @@ def grounded_comparison_fallback(
     seen: set[str] = set()
     for product in _tool_matches(tool_summaries):
         product_id = str(product.get("product_id") or "")
-        title = str(product.get("title") or "").strip()
+        title = _normalized_display_title(product.get("title"))
         identity = product_id or title.casefold()
         if not title or not identity or identity in seen:
             continue
@@ -400,7 +470,7 @@ def grounded_comparison_fallback(
         return None
     facts: list[str] = []
     for product in products:
-        title = str(product.get("title") or "").strip()[:48]
+        title = _normalized_display_title(product.get("title"))
         model = str(product.get("model_or_sku") or product.get("sku") or "").strip()[:36]
         with_model = f"{title}，型号 {model}" if model else title
         # Each fact is one mobile-chat segment.  If a long public title and
@@ -427,35 +497,23 @@ def grounded_product_list_fallback(
     Inventory numbers are deliberately absent from the model-safe DTO. Missing
     specifications remain explicit instead of being inferred from a title.
     """
-    wants_spec = any(word in str(question or "") for word in ("规格", "参数", "拍面", "重量", "型号"))
-    products: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for product in _tool_matches(tool_summaries):
-        product_id = str(product.get("product_id") or "")
-        title = str(product.get("title") or "").strip()
-        identity = product_id or title.casefold()
-        if not title or not identity or identity in seen:
-            continue
-        seen.add(identity)
-        products.append(product)
+    catalog_contract = build_catalog_reply_contract(question, tool_summaries)
+    if catalog_contract.required:
+        return catalog_contract.fallback_text()
 
-    if not products:
+    wants_spec = any(word in str(question or "") for word in ("规格", "参数", "拍面", "重量", "型号"))
+    titles = _grounded_display_titles(tool_summaries)
+    if not titles:
         return None
 
     facts: list[str] = []
-    visible_facts: set[str] = set()
-    for product in products:
+    for title in titles:
         if len(facts) >= MAX_DISPLAYED_PRODUCTS:
             break
-        title = str(product.get("title") or "").strip()
-        fact = title[:40]
-        if not fact or fact.casefold() in visible_facts:
-            continue
-        candidate = "\n".join([*facts, fact])
+        candidate = "\n".join([*facts, title])
         if len(candidate) > DEFAULT_CHAT_REPLY_LENGTH - (18 if wants_spec else 0):
             break
-        facts.append(fact)
-        visible_facts.add(fact.casefold())
+        facts.append(title)
 
     if not facts:
         return "这次没找到能直接对上的"
@@ -912,8 +970,22 @@ def evaluate_final_chat_reply(
         separate_rows = bool(product_lines) and all(
             segment_product_count(line) == 1 for line in product_lines
         ) and all(any(title in line for line in product_lines) for title in displayed_titles)
-        if len(product_bubbles) != 1 or not separate_rows:
-            record("CHAT_REPLY_PRODUCT_LIST_FORMAT", check_object="商品候选消息片段", expected="全部商品位于同一片段且每个商品单独换行", checker_type="format", visibility="derived")
+        exact_catalog_rows = (
+            not catalog_list_requested
+            or (
+                len(product_lines) == len(set(product_lines))
+                and all(line in product_titles for line in product_lines)
+                and set(product_lines) == set(displayed_titles)
+            )
+        )
+        if len(product_bubbles) != 1 or not separate_rows or not exact_catalog_rows:
+            record(
+                "CHAT_REPLY_PRODUCT_LIST_FORMAT",
+                check_object="商品候选消息片段",
+                expected="全部商品位于同一片段且每行只包含一个完整标题",
+                checker_type="format",
+                visibility="derived",
+            )
 
     counts = [int(item.get("result_count") or 0) for item in summaries if "result_count" in item]
     if counts and max(counts) == 0:

@@ -11,7 +11,7 @@ from common.models.xy_catalog_item import XYCatalogItem
 from common.services.agent_global_service import AgentProviderCallRecorder, utc_now
 from common.services.agent_user_config_resolver import AgentConfigResolutionError, AgentUserConfigResolver, ResolvedAgentConfig
 from common.services.product_intelligence_service import ProductIntelligenceError, ProductIntelligenceService, normalize_product_intelligence_error_code, product_intelligence_error_summary
-from common.agent.output_policy import ChatReplyValidationError, CheckResult, ValidationReport, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
+from common.agent.output_policy import FINAL_REPLY_CONTRACT_VERSION, ChatReplyValidationError, CheckResult, ValidationReport, build_catalog_reply_contract, catalog_list_request_detected, compile_correction_prompt, evaluate_final_chat_reply, final_reply_instruction, grounded_comparison_fallback, grounded_product_list_fallback, linked_item_fact_fallback, price_confirmation_fallback, public_sales_policy_fallback, unmatched_product_identifier_fallback, validate_final_chat_reply
 from common.agent.prompts import PLATFORM_PROMPT_VERSION, safe_prompt_composition_projection
 from common.agent.pricing import PriceIntentDetector, PricingError, PricingPolicyEngine, QuoteBoundOutputValidator, extract_price_amounts, public_quote_reply, requested_quantity
 from common.agent.product_tools import ProductToolContext, ProductToolRegistry, assert_safe_product_payload, safe_historical_debug_message_content, safe_historical_product_projection
@@ -92,7 +92,7 @@ def required_product_tool_for_message(
     if any(word in text for word in (
         "有哪些", "有库存", "现货", "在售", "推荐", "比较", "对比",
         "搜索", "查找", "商品库里有", "商品库中有", "有没有", "有吗",
-    )):
+    )) or catalog_list_request_detected(text):
         return "product.search_products"
     # A buyer commonly supplies a model/specification as a separate message,
     # for example ``Head Boom`` followed by ``98s`` or ``Clash`` followed by
@@ -1201,6 +1201,9 @@ class AgentRuntime:
             previous_candidate: str | None = None
             correction_instruction: str | None = None
             last_validation_code: str | None = None
+            active_reply_contract_kind = "general"
+            active_reply_contract_hash: str | None = None
+            active_reply_contract_title_count = 0
             forced_tool_decision = False
             forced_argument_decision = False
             forced_quote_decision = False
@@ -1208,6 +1211,8 @@ class AgentRuntime:
                 nonlocal content, price_intent, required_product_tool, intent_details, search_grounding
                 nonlocal forced_tool_decision, forced_argument_decision, forced_quote_decision
                 nonlocal force_final_generation, final_instruction_added
+                nonlocal active_reply_contract_kind, active_reply_contract_hash
+                nonlocal active_reply_contract_title_count
                 nonlocal last_claimed_message_id
                 if tool_round_count >= max_tool_rounds or final_reply_retry or force_final_generation:
                     return False
@@ -1248,6 +1253,9 @@ class AgentRuntime:
                 forced_quote_decision = False
                 force_final_generation = False
                 final_instruction_added = False
+                active_reply_contract_kind = "general"
+                active_reply_contract_hash = None
+                active_reply_contract_title_count = 0
                 return True
             # 安全策略最多允许一次禁工具修正；校验不放宽，商品工具也不重跑。
             # Tool rounds, tool-choice corrections, final generation and one
@@ -1265,23 +1273,41 @@ class AgentRuntime:
                     and not price_intent
                     and required_product_tool is None
                 )
+                catalog_contract = build_catalog_reply_contract(
+                    content,
+                    current_tool_summaries,
+                )
                 request_tools = (
                     bool(allowed)
                     and tool_round_count < max_tool_rounds
                     and not final_reply_retry
                     and not force_final_generation
                     and not policy_only_question
+                    and not (
+                        catalog_contract.required
+                        and required_product_tool in called_tool_names
+                    )
                 )
                 if not request_tools and not final_reply_retry and not final_instruction_added:
+                    reply_instruction = final_reply_instruction(
+                        current_tool_summaries,
+                        grounded_tool_summaries=grounded_tool_summaries,
+                        buyer_message=content,
+                    )
                     messages.append({
                         "role": "system",
-                        "content": final_reply_instruction(
-                            current_tool_summaries,
-                            grounded_tool_summaries=grounded_tool_summaries,
-                            buyer_message=content,
-                        ),
+                        "content": reply_instruction,
                     })
                     final_instruction_added = True
+                    active_reply_contract_kind = (
+                        "catalog_list" if catalog_contract.required else "general"
+                    )
+                    active_reply_contract_hash = hashlib.sha256(
+                        reply_instruction.encode("utf-8")
+                    ).hexdigest()
+                    active_reply_contract_title_count = len(
+                        catalog_contract.output_titles
+                    )
                 # Phase is determined before the request.  A failed decision
                 # must never be projected as a final generation just because
                 # it naturally has no returned tool calls.
@@ -1290,7 +1316,7 @@ class AgentRuntime:
                 completed_event = "provider_decision_completed" if phase == "decision" else "provider_final_completed"
                 failed_event = "provider_decision_failed" if phase == "decision" else "provider_final_failed"
                 for provider_attempt in range(1, 3):
-                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "search_grounding": search_grounding, "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
+                    await self._event_writer.emit(start_event, phase=phase, status="running", summary={"provider_call_index": run.provider_call_count + 1, "operation_index": run.provider_call_count + 1, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "user_message": content[:2000], "search_grounding": search_grounding, "safe_history": self._safe_history_projection(messages), "linked_item": linked_item, "business_prompt": business_prompt_observation, "prompt_composition": prompt_composition, "system_prompt_hash": config.effective_prompt_hash, "platform_prompt_version": PLATFORM_PROMPT_VERSION, "reply_contract_kind": active_reply_contract_kind, "reply_contract_version": FINAL_REPLY_CONTRACT_VERSION, "reply_contract_hash": active_reply_contract_hash, "reply_contract_title_count": active_reply_contract_title_count, "tool_names": sorted(allowed) if request_tools else [], "tool_schema_summary": "受限商品工具 schema" if request_tools else "未启用工具", "temperature": config.temperature, "max_tokens": config.max_tokens, "tool_choice": "auto" if request_tools else "none", "timeout_seconds": config.request_timeout_seconds, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "parent_span_id": environment_span_id}, started_at=utc_now())
                     provider_attempt_timer = time.monotonic()
                     remaining_seconds = deadline - provider_attempt_timer
                     if remaining_seconds <= 0:
@@ -1320,7 +1346,7 @@ class AgentRuntime:
                     safe_assistant_content = self._safe_assistant_observation(message.get("content"))
                     safe_tool_calls = self._safe_provider_tool_calls(calls, self.tool_registry)
                     decision_type = "CORRECT_ANSWER" if phase == "output_correction" else "CALL_TOOL" if safe_tool_calls else "ANSWER" if safe_assistant_content else "CONTINUE"
-                    await self._event_writer.emit(completed_event if not error else failed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "operation_index": run.provider_call_count, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "assistant_content": safe_assistant_content, "corrected_candidate": safe_assistant_content if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "tool_calls": safe_tool_calls, "decision_type": decision_type, "finish_reason": message.get("finish_reason"), "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "cached_prompt_tokens": cached_prompt_tokens, "total_tokens": total_tokens, "retryable": self._provider_error_retryable(error), "parent_span_id": context_span_id}, started_at=started, latency_ms=latency, error_code=error)
+                    await self._event_writer.emit(completed_event if not error else failed_event, phase=phase, status="success" if not error else "failed", summary={"provider_call_index": run.provider_call_count, "operation_index": run.provider_call_count, "attempt": provider_attempt, "provider_name": config.provider, "model": config.model, "request_schema": "openai_chat_with_tools" if request_tools else "openai_chat", "response_schema": "chat_message" if not error else "error", "assistant_content": safe_assistant_content, "corrected_candidate": safe_assistant_content if phase == "output_correction" else None, "previous_candidate": previous_candidate if phase == "output_correction" else None, "correction_reason": last_validation_code if phase == "output_correction" else None, "correction_instruction": correction_instruction if phase == "output_correction" else None, "reply_contract_kind": active_reply_contract_kind, "reply_contract_version": FINAL_REPLY_CONTRACT_VERSION, "reply_contract_hash": active_reply_contract_hash, "reply_contract_title_count": active_reply_contract_title_count, "tool_calls": safe_tool_calls, "decision_type": decision_type, "finish_reason": message.get("finish_reason"), "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "cached_prompt_tokens": cached_prompt_tokens, "total_tokens": total_tokens, "retryable": self._provider_error_retryable(error), "parent_span_id": context_span_id}, started_at=started, latency_ms=latency, error_code=error)
                     if not self._provider_error_retryable(error) or provider_attempt == 2 or time.monotonic() > deadline:
                         break
                 if error:
@@ -1623,27 +1649,37 @@ class AgentRuntime:
                         validation_report.raise_for_blocking()
                         text = validation_report.text
                     except ChatReplyValidationError as exc:
-                        correction_products = []
-                        for summary in current_tool_summaries:
-                            products = summary.get("products") if isinstance(summary, dict) else None
-                            if not isinstance(products, list):
-                                continue
-                            for product in products[:8]:
-                                if not isinstance(product, dict):
-                                    continue
-                                correction_products.append({
-                                    key: product.get(key)
-                                    for key in ("title", "model_or_sku", "availability_state", "specification")
-                                    if product.get(key) not in (None, "")
-                                })
-                        correction_fact_scope = (
-                            "本轮允许逐字复述的公开商品事实仅限："
-                            + json.dumps(correction_products, ensure_ascii=False, separators=(",", ":"))
-                            + "。列表中没有 specification 就只能说具体规格现在还看不到；"
-                            "不得解释 100L、型号或商品名称的含义。"
-                            if correction_products
-                            else ""
+                        correction_catalog_contract = build_catalog_reply_contract(
+                            content,
+                            current_tool_summaries,
                         )
+                        if correction_catalog_contract.required:
+                            correction_fact_scope = (
+                                "本轮目录回复必须遵守以下精确结构，不得添加其他商品事实：\n"
+                                + correction_catalog_contract.prompt_instruction()
+                            )
+                        else:
+                            correction_products = []
+                            for summary in current_tool_summaries:
+                                products = summary.get("products") if isinstance(summary, dict) else None
+                                if not isinstance(products, list):
+                                    continue
+                                for product in products[:8]:
+                                    if not isinstance(product, dict):
+                                        continue
+                                    correction_products.append({
+                                        key: product.get(key)
+                                        for key in ("title", "model_or_sku", "availability_state", "specification")
+                                        if product.get(key) not in (None, "")
+                                    })
+                            correction_fact_scope = (
+                                "本轮允许逐字复述的公开商品事实仅限："
+                                + json.dumps(correction_products, ensure_ascii=False, separators=(",", ":"))
+                                + "。列表中没有 specification 就只能说具体规格现在还看不到；"
+                                "不得解释 100L、型号或商品名称的含义。"
+                                if correction_products
+                                else ""
+                            )
                         failed_report = ValidationReport(text=safe_candidate, results=exc.results)
                         extra_correction_context = correction_fact_scope
                         if reviewed_price_policy and price_intent:
@@ -1677,6 +1713,11 @@ class AgentRuntime:
                                 and quote_summary.get("decision") in {"approved", "counter"}
                                 and quote_summary.get("approved_price_fen") is not None
                             )
+                            catalog_reply_fallback = (
+                                correction_catalog_contract.fallback_text()
+                                if correction_catalog_contract.required
+                                else None
+                            )
                             fallback = (
                                 public_quote_reply(content, quote_summary)
                                 if price_intent and quote_has_public_amount
@@ -1690,9 +1731,12 @@ class AgentRuntime:
                                 or unmatched_product_identifier_fallback(
                                     content, current_tool_summaries
                                 )
-                                or linked_item_fact_fallback(linked_item, content)
                                 or grounded_comparison_fallback(content, current_tool_summaries)
-                                or grounded_product_list_fallback(content, current_tool_summaries)
+                                or catalog_reply_fallback
+                                or linked_item_fact_fallback(linked_item, content)
+                                or grounded_product_list_fallback(
+                                    content, current_tool_summaries
+                                )
                             )
                             if fallback is None:
                                 run.status="validation_failed";run.error_code="output_validation_failed";break
@@ -1775,6 +1819,10 @@ class AgentRuntime:
                         reply_group = normalize_reply_group(text, source_run_id=run.id, safety_rules=safety_rules)
                         text = reply_group.canonical_text
                     except ReplyGroupError as exc:
+                        reply_group_catalog_contract = build_catalog_reply_contract(
+                            content,
+                            current_tool_summaries,
+                        )
                         fallback = (
                             public_quote_reply(
                                 content,
@@ -1806,10 +1854,15 @@ class AgentRuntime:
                             or grounded_comparison_fallback(
                                 content, current_tool_summaries
                             )
+                            or (
+                                reply_group_catalog_contract.fallback_text()
+                                if reply_group_catalog_contract.required
+                                else None
+                            )
+                            or linked_item_fact_fallback(linked_item, content)
                             or grounded_product_list_fallback(
                                 content, current_tool_summaries
                             )
-                            or linked_item_fact_fallback(linked_item, content)
                         )
                         if fallback is None:
                             run.status="validation_failed";run.error_code="output_validation_failed"
