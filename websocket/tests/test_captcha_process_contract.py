@@ -227,7 +227,6 @@ class CaptchaProcessContractTest(unittest.TestCase):
         service = PlaywrightSliderService.__new__(PlaywrightSliderService)
         service.pure_user_id = "account-1"
         service._external_cdp_connected = True
-        service._external_isolated_context = False
         service.cdp_session = None
         service.page = MagicMock()
         captcha_page = service.page
@@ -244,22 +243,6 @@ class CaptchaProcessContractTest(unittest.TestCase):
         persistent_context.close.assert_not_called()
         browser_connection.close.assert_called_once_with()
         playwright_runtime.stop.assert_called_once_with()
-
-    def test_external_wsl_chrome_cleanup_closes_isolated_account_context(self):
-        service = PlaywrightSliderService.__new__(PlaywrightSliderService)
-        service.pure_user_id = "account-1"
-        service._external_cdp_connected = True
-        service._external_isolated_context = True
-        service.cdp_session = None
-        service.page = MagicMock()
-        service.context = MagicMock()
-        isolated_context = service.context
-        service.browser = MagicMock()
-        service.playwright = MagicMock()
-
-        service._cleanup()
-
-        isolated_context.close.assert_called_once_with()
 
     def test_ten_primary_failures_reach_successful_drissionpage_fallback(self):
         with (

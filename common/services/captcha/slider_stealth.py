@@ -187,7 +187,6 @@ class PlaywrightSliderService:
             headless = True
         self.headless = False if self.use_external_wsl_chrome else headless
         self._external_cdp_connected = False
-        self._external_isolated_context = False
 
         self.pure_user_id = concurrency_manager._extract_pure_user_id(user_id)
 
@@ -293,11 +292,7 @@ class PlaywrightSliderService:
         except Exception as e:
             logger.warning(f"【{self.pure_user_id}】清理 Singleton 锁文件时出错（可忽略）: {type(e).__name__}")
 
-    def init_browser(
-        self,
-        add_stealth_script: bool = True,
-        existing_cookies_str: str = "",
-    ) -> Optional[Page]:
+    def init_browser(self, add_stealth_script: bool = True) -> Optional[Page]:
         """初始化浏览器 - 使用持久化上下文（参照旧框架）
         
         Args:
@@ -331,7 +326,7 @@ class PlaywrightSliderService:
             if self.use_external_wsl_chrome:
                 websocket_url, host_header = _discover_external_cdp_websocket()
                 logger.info(
-                    f"【{self.pure_user_id}】连接可见 WSL Chrome（有头外部 CDP）"
+                    f"【{self.pure_user_id}】连接已登录的 WSL Chrome（有头外部 CDP）"
                 )
                 self.browser = self.playwright.chromium.connect_over_cdp(
                     websocket_url,
@@ -341,15 +336,15 @@ class PlaywrightSliderService:
                 # From this point cleanup must never close the persistent
                 # context, even if creating the dedicated tab fails.
                 self._external_cdp_connected = True
-                self.context = self._prepare_external_browser_context(
-                    existing_cookies_str
-                )
+                if not self.browser.contexts:
+                    raise RuntimeError("WSL Chrome 没有可复用的浏览器上下文")
+                self.context = self.browser.contexts[0]
                 self.page = self.context.new_page()
                 if not self.page:
                     raise RuntimeError("WSL Chrome 验证页面创建失败")
                 logger.info(
-                    f"【{self.pure_user_id}】WSL Chrome 验证窗口已创建；"
-                    "保留浏览器原始 UA 与语言环境"
+                    f"【{self.pure_user_id}】WSL Chrome 验证标签页已创建；"
+                    "保留浏览器原始登录态、UA 与语言环境"
                 )
                 self.element_finder = SliderElementFinder(self.page, self.user_id)
                 self.verification_checker = VerificationChecker(self.page, self.user_id)
@@ -654,86 +649,19 @@ class PlaywrightSliderService:
             logger.error(f"【{self.pure_user_id}】滑块验证异常: {type(e).__name__}")
             return False
 
-    @staticmethod
-    def _external_browser_unb(context: BrowserContext) -> Optional[str]:
-        browser_cookies = context.cookies(
+    def _validate_external_browser_identity(self, existing_cookies_str: str) -> None:
+        """Require the shared WSL browser to represent the requested account."""
+        expected_unb = trans_cookies(existing_cookies_str or "").get("unb")
+        browser_cookies = self.context.cookies(
             ["https://www.goofish.com", "https://h5api.m.goofish.com"]
         )
-        return next(
+        browser_unb = next(
             (
                 cookie.get("value")
                 for cookie in browser_cookies
                 if cookie.get("name") == "unb"
             ),
             None,
-        )
-
-    def _prepare_external_browser_context(
-        self,
-        existing_cookies_str: str,
-    ) -> BrowserContext:
-        """Select a safe account context in the visible WSL Chrome.
-
-        A matching manually logged-in persistent context is reused unchanged.
-        When the persistent profile has no Goofish identity, create a temporary
-        isolated context and seed only that context with the current account
-        cookies. A different logged-in account is always rejected.
-        """
-        expected_unb = trans_cookies(existing_cookies_str or "").get("unb")
-        if not expected_unb:
-            logger.error(
-                f"【{self.pure_user_id}】目标账号缺少 unb，"
-                "拒绝使用外部 WSL Chrome 验证"
-            )
-            raise RuntimeError("目标账号缺少平台身份")
-
-        persistent_context = (
-            self.browser.contexts[0] if self.browser.contexts else None
-        )
-        browser_unb = (
-            self._external_browser_unb(persistent_context)
-            if persistent_context is not None
-            else None
-        )
-        if browser_unb != expected_unb:
-            if browser_unb is None:
-                self.context = self.browser.new_context(
-                    no_viewport=True,
-                    locale="zh-CN",
-                    accept_downloads=True,
-                    ignore_https_errors=True,
-                    extra_http_headers={
-                        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
-                    },
-                )
-                self._external_isolated_context = True
-                self._inject_cookies_from_string(existing_cookies_str)
-                self._validate_external_browser_identity(existing_cookies_str)
-                logger.info(
-                    f"【{self.pure_user_id}】WSL Chrome 持久 Profile 未登录闲鱼；"
-                    "已创建临时隔离账号窗口，关闭后不保留项目 Cookie"
-                )
-                return self.context
-            logger.error(
-                f"【{self.pure_user_id}】WSL Chrome 当前登录账号与目标账号不一致，"
-                "拒绝跨账号执行验证"
-            )
-            raise RuntimeError("WSL Chrome 登录账号不匹配")
-
-        self._external_isolated_context = False
-        logger.info(
-            f"【{self.pure_user_id}】WSL Chrome 持久 Profile 与目标账号一致；"
-            "复用其人工登录态"
-        )
-        return persistent_context
-
-    def _validate_external_browser_identity(self, existing_cookies_str: str) -> None:
-        """Require the selected WSL browser context to match the account."""
-        expected_unb = trans_cookies(existing_cookies_str or "").get("unb")
-        browser_unb = (
-            self._external_browser_unb(self.context)
-            if self.context is not None
-            else None
         )
         if not expected_unb:
             logger.error(
@@ -743,13 +671,13 @@ class PlaywrightSliderService:
             raise RuntimeError("目标账号缺少平台身份")
         if not browser_unb:
             logger.error(
-                f"【{self.pure_user_id}】WSL Chrome 验证上下文缺少目标闲鱼账号，"
-                "拒绝继续验证"
+                f"【{self.pure_user_id}】WSL Chrome 未登录目标闲鱼账号，"
+                "请先在该浏览器完成登录"
             )
-            raise RuntimeError("WSL Chrome 验证上下文缺少目标闲鱼账号")
+            raise RuntimeError("WSL Chrome 未登录目标闲鱼账号")
         if browser_unb != expected_unb:
             logger.error(
-                f"【{self.pure_user_id}】WSL Chrome 验证上下文与目标账号不一致，"
+                f"【{self.pure_user_id}】WSL Chrome 当前登录账号与目标账号不一致，"
                 "拒绝跨账号执行验证"
             )
             raise RuntimeError("WSL Chrome 登录账号不匹配")
@@ -783,12 +711,12 @@ class PlaywrightSliderService:
         
         try:
             # 初始化浏览器
-            self.init_browser(existing_cookies_str=existing_cookies_str)
+            self.init_browser()
             if self.use_external_wsl_chrome:
                 self._validate_external_browser_identity(existing_cookies_str)
                 logger.info(
                     f"【{self.pure_user_id}】WSL Chrome 平台身份与目标账号一致；"
-                    "开始本次隔离验证"
+                    "复用其登录态且不注入项目 Cookie"
                 )
             else:
                 self._inject_cookies_from_string(existing_cookies_str)
@@ -949,27 +877,14 @@ class PlaywrightSliderService:
                             )
                             return True, None
                         if retry_url:
-                            manual_start = (
-                                browser_start_time
-                                if self.use_external_wsl_chrome
-                                else time.time()
-                            )
+                            manual_start = time.time()
                             browser_start_time = manual_start
                             page_content = _load_and_read(retry_url)
                             if page_content is not None:
-                                requested_takeover_seconds = (
-                                    float(browser_timeout)
-                                    if self.use_external_wsl_chrome
-                                    else manual_takeover_seconds
-                                )
                                 manual_cookies = self._wait_for_manual_takeover(
                                     manual_start,
-                                    (
-                                        browser_timeout
-                                        if self.use_external_wsl_chrome
-                                        else max(1, int(manual_takeover_seconds))
-                                    ),
-                                    requested_takeover_seconds,
+                                    max(1, int(manual_takeover_seconds)),
+                                    manual_takeover_seconds,
                                     manual_before,
                                 )
                                 if manual_cookies:
@@ -1020,7 +935,7 @@ class PlaywrightSliderService:
         )
         logger.info(
             f"【{self.pure_user_id}】可见浏览器已打开，预留 {wait_seconds:.0f} 秒"
-            "用于观察或人工接管滑块；窗口结束后按当前验证结果收口"
+            "用于观察或人工接管滑块；未通过后继续自动尝试"
         )
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
@@ -1578,26 +1493,9 @@ class PlaywrightSliderService:
             if "cannot switch to a different thread" not in str(e):
                 logger.warning(f"【{pure_id}】关闭页面时出错: {type(e).__name__}")
 
-        # 外部 CDP 模式若为本次账号创建了临时隔离上下文，必须关闭整个上下文，
-        # 从而同时关闭其窗口并丢弃注入的项目 Cookie。只有匹配的持久人工登录
-        # 上下文仅关闭本次标签页，不能 context.close() 结束用户会话。
+        # 外部 CDP 模式复用用户正在使用的持久浏览器上下文，只关闭本次创建的
+        # 标签页，绝不能 context.close() 结束整个 WSL Chrome 会话。
         if getattr(self, '_external_cdp_connected', False):
-            if (
-                getattr(self, '_external_isolated_context', False)
-                and getattr(self, 'context', None)
-            ):
-                try:
-                    self.context.close()
-                    logger.info(
-                        f"【{pure_id}】WSL Chrome 临时隔离账号窗口已关闭，"
-                        "项目 Cookie 未写入持久 Profile"
-                    )
-                except Exception as e:
-                    if "cannot switch to a different thread" not in str(e):
-                        logger.warning(
-                            f"【{pure_id}】关闭 WSL Chrome 临时上下文时出错: "
-                            f"{type(e).__name__}"
-                        )
             self.context = None
         else:
             try:
