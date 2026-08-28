@@ -12,7 +12,11 @@ from typing import Any, Callable, Iterator
 
 from inventory_reverse.config import DEFAULT_CATEGORY_RE, DEFAULT_INTERVAL_MINUTES, mask_secret, sanitize_text
 from inventory_reverse.parsers import FIELD_LABELS, normalize_field_label
-from inventory_reverse.schemas import CategoryNode
+from inventory_reverse.schemas import (
+    CategoryNode,
+    category_tree_node_id,
+    is_category_tree_root_parent,
+)
 
 
 NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
@@ -553,17 +557,23 @@ class DatabaseRepository:
         ).fetchall()
         for row in rows:
             category = dict(row)
-            node_id = str(category.get("node_id") or category.get("data_id") or category.get("node_key") or "")
-            parent_node_id = str(category.get("parent_node_id") or category.get("parid") or "")
+            source_node_id = str(category.get("data_id") or category.get("node_key") or "")
+            source_parent_node_id = str(category.get("parid") or "")
+            node_id = category_tree_node_id(source_node_id, category.get("node_key"))
+            parent_node_id = (
+                ""
+                if source_parent_node_id in {"", "0"}
+                else category_tree_node_id(source_parent_node_id)
+            )
             level = str(category.get("level") or category.get("leveal") or "")
             raw_json = category.get("raw_json") or json.dumps(
                 {
                     "_text": category.get("text") or "",
                     "_data": {
-                        "id": category.get("data_id") or node_id,
+                        "id": source_node_id,
                         "typeid": category.get("typeid") or "",
                         "partypeid": category.get("partypeid") or "",
-                        "parid": category.get("parid") or parent_node_id,
+                        "parid": source_parent_node_id,
                         "fullname": category.get("fullname") or category.get("text") or "",
                         "leveal": level,
                         "isclass": category.get("isclass"),
@@ -1205,7 +1215,12 @@ class DatabaseRepository:
         for row in rows:
             item = dict(row)
             item["node_id"] = str(item.get("node_id") or item.get("data_id") or item.get("node_key") or "")
-            item["parent_node_id"] = str(item.get("parent_node_id") or item.get("parid") or "")
+            persisted_parent_node_id = item.get("parent_node_id")
+            item["parent_node_id"] = str(
+                item.get("parid") or ""
+                if persisted_parent_node_id is None
+                else persisted_parent_node_id
+            )
             item["level"] = _safe_int(item.get("level") or item.get("leveal"))
             item["direct_product_count"] = _safe_int(item.get("direct_product_count"))
             item["subtree_product_count"] = _safe_int(item.get("subtree_product_count"))
@@ -1222,21 +1237,21 @@ class DatabaseRepository:
         rows = self.list_categories()
         if not rows:
             return []
-        nodes_by_id: dict[str, dict[str, Any]] = {}
+        nodes_by_tree_id: dict[str, dict[str, Any]] = {}
         roots: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
             item["children"] = []
-            item["id"] = item["node_id"]
-            nodes_by_id[item["id"]] = item
-        for item in nodes_by_id.values():
+            item["id"] = str(item.get("data_id") or item["node_id"])
+            nodes_by_tree_id[item["node_id"]] = item
+        for item in nodes_by_tree_id.values():
             parent_id = str(item.get("parent_node_id") or "")
-            parent = nodes_by_id.get(parent_id)
-            if parent is None or parent_id in {"", "0"}:
+            parent = nodes_by_tree_id.get(parent_id)
+            if parent is None or is_category_tree_root_parent(parent_id):
                 roots.append(item)
             else:
                 parent["children"].append(item)
-        for item in nodes_by_id.values():
+        for item in nodes_by_tree_id.values():
             item["children"].sort(key=lambda child: (child.get("level", 0), child.get("text", "")))
         roots.sort(key=lambda child: (child.get("level", 0), child.get("text", "")))
         if scope == "configured" and category_re.strip():
@@ -1260,7 +1275,12 @@ class DatabaseRepository:
             return None
         item = dict(row)
         item["node_id"] = str(item.get("node_id") or item.get("data_id") or item.get("node_key") or "")
-        item["parent_node_id"] = str(item.get("parent_node_id") or item.get("parid") or "")
+        persisted_parent_node_id = item.get("parent_node_id")
+        item["parent_node_id"] = str(
+            item.get("parid") or ""
+            if persisted_parent_node_id is None
+            else persisted_parent_node_id
+        )
         item["level"] = _safe_int(item.get("level") or item.get("leveal"))
         item["direct_product_count"] = _safe_int(item.get("direct_product_count"))
         item["subtree_product_count"] = _safe_int(item.get("subtree_product_count"))
@@ -1548,8 +1568,9 @@ class DatabaseRepository:
 
         by_parent: dict[str, list[dict[str, Any]]] = {}
         for row in categories:
-            node_id = str(row.get("node_id") or row.get("data_id") or row.get("node_key") or "")
-            by_parent.setdefault(str(row.get("parent_node_id") or row.get("parid") or ""), []).append(row)
+            parent_node_id = str(row.get("parent_node_id") or "")
+            if not is_category_tree_root_parent(parent_node_id):
+                by_parent.setdefault(parent_node_id, []).append(row)
 
         descendant_cache: dict[str, set[str]] = {}
 

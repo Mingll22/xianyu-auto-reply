@@ -1,0 +1,51 @@
+[
+  {
+    "_text": "未分类",
+    "_data": {
+      "fullname": "未分类",
+      "id": 0,
+      "isclass": true,
+      "leveal": 1,
+      "name": "未分类",
+      "parid": 0,
+      "partypeid": "00000",
+      "soncount": 0,
+      "sonnum": 0,
+      "typeid": "-2"
+    }
+  },
+  [
+    {
+      "_text": "运动器材",
+      "_data": {
+        "fullname": "运动器材",
+        "id": 100,
+        "isclass": true,
+        "leveal": 1,
+        "name": "运动器材",
+        "parid": 0,
+        "partypeid": "00000",
+        "soncount": 1,
+        "sonnum": 1,
+        "typeid": "00001"
+      }
+    },
+    [
+      {
+        "_text": "网球拍",
+        "_data": {
+          "fullname": "网球拍",
+          "id": 101,
+          "isclass": true,
+          "leveal": 2,
+          "name": "网球拍",
+          "parid": 100,
+          "partypeid": "00001",
+          "soncount": 0,
+          "sonnum": 0,
+          "typeid": "000010001"
+        }
+      }
+    ]
+  ]
+]
